@@ -117,23 +117,25 @@ void TcpPointCloudServer::onClientDisconnected()
     removeClient(client);
 }
 
+
+
 QByteArray TcpPointCloudServer::serializeFrame(const PointCloudFrame &frame) const
 {
     QJsonObject root;
-    root.insert(QStringLiteral("type"), QStringLiteral("point_cloud_frame"));
     root.insert(QStringLiteral("sequence"), QString::number(frame.sequence));
     root.insert(QStringLiteral("timestamp"), frame.timestamp.toString(Qt::ISODateWithMs));
     root.insert(QStringLiteral("chirpCount"), frame.chirpCount);
     root.insert(QStringLiteral("sampleCount"), frame.sampleCount);
+    root.insert(QStringLiteral("pointcloud_num"), frame.points.size());
 
     QJsonArray points;
     for (const PointCloudPoint &point : frame.points) {
         QJsonObject item;
-        item.insert(QStringLiteral("x"), point.x);
-        item.insert(QStringLiteral("y"), point.y);
-        item.insert(QStringLiteral("z"), point.z);
-        item.insert(QStringLiteral("velocity"), point.velocity);
-        item.insert(QStringLiteral("intensity"), point.intensity);
+        item.insert(QStringLiteral("x"), round2(point.x));
+        item.insert(QStringLiteral("y"), round2(point.y));
+        item.insert(QStringLiteral("z"), round2(point.z));
+        item.insert(QStringLiteral("v"), round2(point.velocity));
+        item.insert(QStringLiteral("intensity_db"), round2(10*log10(point.intensity)));
         item.insert(QStringLiteral("rangeBin"), point.rangeBin);
         item.insert(QStringLiteral("dopplerBin"), point.dopplerBin);
         points.push_back(item);

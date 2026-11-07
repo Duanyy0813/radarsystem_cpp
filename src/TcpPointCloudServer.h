@@ -34,7 +34,7 @@ private slots:
 private:
     QByteArray serializeFrame(const PointCloudFrame &frame) const;
     void removeClient(QTcpSocket *client);
-
+    static double round2(double v){ return qRound64(v * 100.0) / 100.0; }
     QTcpServer *server_ = nullptr;
     QList<QTcpSocket *> clients_;
     QString lastError_;

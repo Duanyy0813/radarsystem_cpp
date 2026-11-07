@@ -36,6 +36,9 @@ private slots:
     void sendSelectedCommand();
     void stopRadar();
     void continueRadar();
+    void loadDataFile();
+    void processLoadedData();
+    void sendNextDataChunk();
     void onSerialDataReceived(const QByteArray &data);
     void onSerialError(const QString &errorText);
     void updateRates();
@@ -73,6 +76,8 @@ private:
     QPushButton *sendCmdButton_ = nullptr;
     QPushButton *stopCmdButton_ = nullptr;
     QPushButton *continueCmdButton_ = nullptr;
+    QPushButton *loadDataButton_ = nullptr;
+    QPushButton *processDataButton_ = nullptr;
     QListWidget *commandList_ = nullptr;
     QTextEdit *logText_ = nullptr;
     QLabel *rxRateLabel_ = nullptr;
@@ -95,4 +100,7 @@ private:
     qint64 lastSentFrameSequence_ = 0;
     QQueue<QByteArray> sendQueue_;
     QTimer serialTickTimer_;
+    QTimer *dataProcessTimer_ = nullptr;
+    QByteArray loadedData_;
+    int dataSendPos_ = 0;
 };

@@ -10,7 +10,7 @@
 struct RadarFrame
 {
     QDateTime timestamp;
-    QVector<float> realSamples;
+    QVector<double> realSamples;
     int chirpCount = 0;
     int sampleCount = 0;
 };
@@ -25,7 +25,7 @@ public:
 private:
     struct ChirpData
     {
-        QVector<float> samples;
+        QVector<double> samples;
         int frameNum = 0;
     };
 

@@ -17,6 +17,16 @@ class ProcessingWorker : public QObject
     Q_OBJECT
 
 public:
+    struct FastCfarConfig
+    {
+        int guardDoppler = 5;
+        int guardRange = 3;
+        int trainDoppler = 5;
+        int trainRange = 5;
+        int rankIndex = -1;
+        double alpha = 12.0;
+    };
+
     explicit ProcessingWorker(QObject *parent = nullptr);
 
 public slots:
@@ -31,16 +41,16 @@ private:
     QImage buildRdImage(
         const RadarFrame &frame,
         std::vector<uint8_t> *outDetect = nullptr,
-        std::vector<std::complex<float>> *outDopplerCube = nullptr,
-        std::vector<float> *outRdNorm = nullptr) const;
+        std::vector<std::complex<double>> *outDopplerCube = nullptr,
+        std::vector<double> *outRdNorm = nullptr) const;
     QImage renderRdImage(
-        const std::vector<float> &rdNorm,
+        const std::vector<double> &rdNorm,
         const std::vector<uint8_t> &detect,
         int dopplerBins,
         int rangeBins) const;
     QImage buildXYCloudImage(
         const std::vector<uint8_t> &detect,
-        const std::vector<std::complex<float>> &dopplerCube,
+        const std::vector<std::complex<double>> &dopplerCube,
         int dopplerBins,
         int rangeBins,
         int virtualRx,
@@ -49,8 +59,11 @@ private:
     
     QMutex mutex_;
     QQueue<RadarFrame> frameQueue_;
+    FastCfarConfig fastCfarConfig_;
+    bool processScheduled_ = false;
 
     void init_steering();
-    std::vector<std::complex<float>> steering;
+    FastCfarConfig loadFastCfarConfig() const;
+    std::vector<std::complex<double>> steering;
 
 };

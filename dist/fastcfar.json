@@ -1,0 +1,8 @@
+{
+  "guard_doppler": 3,
+  "guard_range": 3,
+  "train_doppler": 5,
+  "train_range": 5,
+  "rank_index": -1,
+  "alpha": 10.0
+}

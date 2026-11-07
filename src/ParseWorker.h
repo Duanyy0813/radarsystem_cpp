@@ -27,4 +27,5 @@ private:
     QMutex mutex_;
     QQueue<QByteArray> byteQueue_;
     RadarParser parser_;
+    bool processScheduled_ = false;
 };

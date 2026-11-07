@@ -35,6 +35,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(sendCmdButton_, &QPushButton::clicked, this, &MainWindow::sendSelectedCommand);
     connect(stopCmdButton_, &QPushButton::clicked, this, &MainWindow::stopRadar);
     connect(continueCmdButton_, &QPushButton::clicked, this, &MainWindow::continueRadar);
+    connect(loadDataButton_, &QPushButton::clicked, this, &MainWindow::loadDataFile);
+    connect(processDataButton_, &QPushButton::clicked, this, &MainWindow::processLoadedData);
     connect(&serialManager_, &SerialManager::dataReceived, this, &MainWindow::onSerialDataReceived);
     connect(&serialManager_, &SerialManager::serialError, this, &MainWindow::onSerialError);
     connect(&serialManager_, &SerialManager::stateChanged, this, [this](bool opened) {
@@ -84,9 +86,13 @@ MainWindow::MainWindow(QWidget *parent)
     emit startTcpServer(9000);
     updateTcpStatus();
 
+    dataProcessTimer_ = new QTimer(this);
+    connect(dataProcessTimer_, &QTimer::timeout, this, &MainWindow::sendNextDataChunk);
+
     refreshPorts();
     connectButton_->setEnabled(true);
     disconnectButton_->setEnabled(false);
+    processDataButton_->setEnabled(false);
 }
 
 MainWindow::~MainWindow()
@@ -145,11 +151,15 @@ void MainWindow::buildUi()
     sendCmdButton_ = new QPushButton(QStringLiteral("Send Selected"), center);
     stopCmdButton_ = new QPushButton(QStringLiteral("Stop Radar"), center);
     continueCmdButton_ = new QPushButton(QStringLiteral("Continue Radar"), center);
+    loadDataButton_ = new QPushButton(QStringLiteral("Load Data(.dat)"), center);
+    processDataButton_ = new QPushButton(QStringLiteral("Process Data"), center);
     commandList_ = new QListWidget(center);
     cmdLayout->addWidget(loadCmdButton_);
     cmdLayout->addWidget(sendCmdButton_);
     cmdLayout->addWidget(stopCmdButton_);
     cmdLayout->addWidget(continueCmdButton_);
+    cmdLayout->addWidget(loadDataButton_);
+    cmdLayout->addWidget(processDataButton_);
     root->addLayout(cmdLayout);
     root->addWidget(commandList_);
 
@@ -340,6 +350,80 @@ void MainWindow::continueRadar()
         return;
     }
     logMessage(QStringLiteral("[Serial] 发送继续命令"));
+}
+void MainWindow::loadDataFile()
+{
+    const QString filePath = QFileDialog::getOpenFileName(this, QStringLiteral("Open Data File"), QString(), QStringLiteral("Data File (*.dat)"));
+    if (filePath.isEmpty()) {
+        return;
+    }
+
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::critical(this, QStringLiteral("Open File Failed"), file.errorString());
+        return;
+    }
+
+    loadedData_ = file.readAll();
+    file.close();
+
+    if (loadedData_.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Empty File"), QStringLiteral("The selected file is empty."));
+        return;
+    }
+
+    // 如果串口已连接，先断开以避免冲突
+    if (serialManager_.isOpen()) {
+        serialManager_.close();
+        logMessage(QStringLiteral("Serial port closed for file processing"));
+    }
+
+    dataSendPos_ = 0;
+    logMessage(QStringLiteral("Loaded data file: %1 (%2 bytes)").arg(filePath).arg(loadedData_.size()));
+    logMessage(QStringLiteral("Click 'Process Data' to start processing at controlled speed"));
+
+    // 启用处理按钮
+    processDataButton_->setEnabled(true);
+}
+void MainWindow::processLoadedData()
+{
+    if (loadedData_.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("No Data"), QStringLiteral("Please load a data file first."));
+        return;
+    }
+
+    if (!dataProcessTimer_->isActive()) {
+        // 开始处理
+        dataSendPos_ = 0;
+        logMessage(QStringLiteral("Starting controlled data processing..."));
+        dataProcessTimer_->start(10); // 10ms间隔
+        processDataButton_->setText(QStringLiteral("Stop Processing"));
+    } else {
+        // 停止处理
+        dataProcessTimer_->stop();
+        logMessage(QStringLiteral("Data processing stopped"));
+        processDataButton_->setText(QStringLiteral("Process Data"));
+    }
+}
+void MainWindow::sendNextDataChunk()
+{
+    if (dataSendPos_ >= loadedData_.size()) {
+        // 数据发送完成
+        dataProcessTimer_->stop();
+        logMessage(QStringLiteral("Data processing completed"));
+        processDataButton_->setText(QStringLiteral("Process Data"));
+        processDataButton_->setEnabled(false);
+        loadedData_.clear();
+        return;
+    }
+
+    const int chunkSize = 12*1024*10;
+    const int remaining = loadedData_.size() - dataSendPos_;
+    const int sendSize = qMin(chunkSize, remaining);
+    const QByteArray chunk = loadedData_.mid(dataSendPos_, sendSize);
+    dataSendPos_ += sendSize;
+
+    emit rawDataArrived(chunk);
 }
 void MainWindow::onSerialDataReceived(const QByteArray &data)
 {

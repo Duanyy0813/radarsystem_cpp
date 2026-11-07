@@ -158,7 +158,7 @@ bool RadarParser::parseOneChirp(const QByteArray &payload, int offset, ChirpData
     const char *sampleData = payload.constData() + offset + kChirpHeadLen;
     for (int i = 0; i < sampleNum; ++i) {
         const qint16 v = qFromBigEndian<qint16>(reinterpret_cast<const uchar *>(sampleData + i * 2));
-        chirp.samples.push_back(static_cast<float>(v));
+        chirp.samples.push_back(static_cast<double>(v));
     }
 
     const uchar *tail = reinterpret_cast<const uchar *>(payload.constData() + tailOffset);

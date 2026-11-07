@@ -1,13 +1,8 @@
 #include "ParseWorker.h"
 
-#include <QTimer>
-
 ParseWorker::ParseWorker(QObject *parent)
     : QObject(parent)
 {
-    auto *timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, &ParseWorker::processPending);
-    timer->start(2);
 }
 
 void ParseWorker::enqueueData(const QByteArray &data)
@@ -15,8 +10,20 @@ void ParseWorker::enqueueData(const QByteArray &data)
     if (data.isEmpty()) {
         return;
     }
-    QMutexLocker locker(&mutex_);
-    byteQueue_.enqueue(data);
+
+    bool needSchedule = false;
+    {
+        QMutexLocker locker(&mutex_);
+        byteQueue_.enqueue(data);
+        if (!processScheduled_) {
+            processScheduled_ = true;
+            needSchedule = true;
+        }
+    }
+
+    if (needSchedule) {
+        QMetaObject::invokeMethod(this, "processPending", Qt::QueuedConnection);
+    }
 }
 
 void ParseWorker::processPending()
@@ -27,6 +34,7 @@ void ParseWorker::processPending()
         while (!byteQueue_.isEmpty()) {
             merged.append(byteQueue_.dequeue());
         }
+        processScheduled_ = false;
     }
 
     if (merged.isEmpty()) {

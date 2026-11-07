@@ -34,6 +34,14 @@ cmake --build build
 - Parser class: `RadarParser::consume(const QByteArray &raw)`
 - Current parser is a demo protocol parser and can be replaced by your radar protocol.
 
+## Fast CFAR Config
+
+- `fastcfar` 当前使用 OS-CFAR，保护单元、训练单元、阶次和门限倍率从外部 `fastcfar.json` 加载。
+- 构建时会把 [config/fastcfar.json](/c:/msys64/home/duan/radar/radarsystem/config/fastcfar.json) 复制到运行目录 `build/fastcfar.json`。
+- 可配置字段有：`guard_doppler`、`guard_range`、`train_doppler`、`train_range`、`rank_index`、`alpha`。
+- `rank_index = -1` 表示自动取训练单元数量约 75% 位置的有序统计量。
+- 如果配置文件缺失或格式错误，程序会回退到内置默认值并输出日志。
+
 ## Main Files
 
 - `src/MainWindow.*`: UI, command loading/sending, rate display
