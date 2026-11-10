@@ -95,6 +95,59 @@ std::vector<double> hanningWindow(int n)
     return win;
 }
 
+const std::vector<double> &cachedHann(int n)
+{
+    // Per-thread cache: ProcessingWorker runs in its own thread (there can be
+    // several), so a shared mutable cache would need locking on first insert.
+    static thread_local std::unordered_map<int, std::vector<double>> cache;
+    auto it = cache.find(n);
+    if (it == cache.end()) {
+        it = cache.emplace(n, hanningWindow(n)).first;
+    }
+    return it->second;
+}
+
+// Fixed radar geometry: every complete frame is exactly 128 doppler loops x
+// 24 virtual antennas = 3072 chirps, 128 samples per chirp. The frame length
+// is a hardware constant (RadarProtocol::kChirpsPerFrame) and is NOT learned
+// from the data, so the DSP geometry is fixed as well.
+// chirps_data.reshape(dopplerBins, virtualRx, rangeSamples):
+//   * virtualRx   = 24   (fixed 3 TX x 8 RX hardware array);
+//   * dopplerBins = 128   (fixed, = kChirpsPerFrame / virtualRx);
+//   * rangeSamples = sampleCount (decoded from the chirp packet header);
+//   * rangeFft    = 2*rangeSamples (Python fft(..., n=256) zero padding),
+//     rangeBins   = rangeSamples   (positive-frequency half).
+// For the standard 3072x128 frame this yields 128/24/128/256/128.
+struct FrameGeometry
+{
+    int dopplerBins = RadarProtocol::kDopplerLoops;
+    int virtualRx = RadarProtocol::kVirtualRx;
+    int rangeSamples = 128;
+    int rangeFft = 256;
+    int rangeBins = 128;
+    bool valid = false;
+};
+
+FrameGeometry geometryFor(const RadarFrame &frame)
+{
+    FrameGeometry geo;
+    geo.virtualRx = RadarProtocol::kVirtualRx;
+    geo.dopplerBins = RadarProtocol::kDopplerLoops;
+    // The parser only emits frames with exactly kChirpsPerFrame chirps; a
+    // frame that violates the fixed geometry cannot be reshaped and is
+    // rejected here as a final safety net.
+    if (frame.chirpCount != RadarProtocol::kChirpsPerFrame || frame.sampleCount <= 0) {
+        return geo;
+    }
+    geo.rangeSamples = frame.sampleCount;
+    geo.rangeFft = 2 * geo.rangeSamples;
+    geo.rangeBins = geo.rangeSamples;
+    // CFAR needs at least a guard+train margin on the doppler axis; a frame
+    // shorter than that cannot produce detections but must not crash.
+    geo.valid = geo.dopplerBins >= 8 && geo.rangeBins >= 8;
+    return geo;
+}
+
 void fftwForward(const std::vector<Complex> &in, int outN, std::vector<Complex> &out)
 {
     out.assign(outN, Complex(0.0, 0.0));
@@ -135,61 +188,187 @@ void fftwForwardReal(const std::vector<double> &in, int outN, std::vector<Comple
     }
 }
 
+// OS-CFAR 虚警概率解析式（指数型杂波、平方律检波）：
+//   Pfa(T) = ∏_{i=0}^{k-1} (N - i) / (N - i + T)
+// N 为参考单元数，k 为所取顺序统计量的阶次（1 起算），T 为门限系数。
+// 该式对 T 严格单调递减，因此可用几何二分反解目标 Pfa 对应的 T，
+// 使门限系数只由「虚警率 + 阶次 + 参考单元数」决定，而不依赖经验常数。
+double osCfarPfa(int n, int k, double t)
+{
+    double logPfa = 0.0;
+    for (int i = 0; i < k; ++i) {
+        logPfa += std::log((static_cast<double>(n) - i) / (static_cast<double>(n) - i + t));
+    }
+    return std::exp(logPfa);
+}
+
+double osCfarThresholdFactor(int n, int k, double pfa)
+{
+    n = std::max(1, n);
+    k = std::clamp(k, 1, n);
+    if (!(pfa > 0.0) || pfa >= 1.0) {
+        return 1.0;
+    }
+    double lo = 1e-4;
+    double hi = 1e4;
+    for (int it = 0; it < 100; ++it) {
+        const double mid = std::sqrt(lo * hi);
+        if (osCfarPfa(n, k, mid) > pfa) {
+            lo = mid; // 门限过低，虚警超过目标
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+// CA-CFAR 的闭式门限系数，仅用于与 OS 对比：T = N * (Pfa^(-1/N) - 1)
+double caCfarThresholdFactor(int n, double pfa)
+{
+    n = std::max(1, n);
+    if (!(pfa > 0.0) || pfa >= 1.0) {
+        return static_cast<double>(n);
+    }
+    return static_cast<double>(n) * (std::pow(pfa, -1.0 / static_cast<double>(n)) - 1.0);
+}
+
+// 二维 CFAR。输入为线性功率图（不是归一化幅度），输出逐单元 0/1 判决。
+//
+// 与早期简化实现的差别：
+//   1. 门限系数由目标 Pfa 解析反解（或配置显式覆盖），不再依赖手调的 alpha；
+//   2. 多普勒维按循环处理（fftShift 后该轴是周期的），消除了两侧各 winD 个
+//      bin 的盲区；距离维非周期，边界处窗口自然截断；
+//   3. 边界 CUT 不再整体跳过，只要有效训练单元数达标（minTrainRatio）就正常
+//      判决，并按实际 N、k 重新计算门限系数；
+//   4. 支持四子窗"各自取 OS 后取最大"（OSGO）模式，抑制强目标对邻近单元的遮蔽。
 std::vector<uint8_t> fastCfar2D(
-    const std::vector<double> &rdNorm,
+    const std::vector<double> &power,
     int dopplerBins,
     int rangeBins,
     const ProcessingWorker::FastCfarConfig &config)
 {
-    // 2D OS-CFAR: collect training cells around CUT, select the ordered statistic,
-    // and scale it by alpha to form the detection threshold.
+    using CfarMethod = ProcessingWorker::CfarMethod;
+    const size_t total = static_cast<size_t>(std::max(0, dopplerBins)) * std::max(0, rangeBins);
     const int gD = std::max(0, config.guardDoppler);
     const int gR = std::max(0, config.guardRange);
     const int tD = std::max(1, config.trainDoppler);
     const int tR = std::max(1, config.trainRange);
-    const double alpha = std::max(0.0, config.alpha);
+    const int winR = gR + tR;
+    if (dopplerBins <= 0 || rangeBins <= 0 || power.size() < total) {
+        return std::vector<uint8_t>(total, 0);
+    }
+    // 多普勒维按循环取值，窗口半宽不得超过半周长，否则同一单元会被重复计入。
+    const int winD = std::min(gD + tD, std::max(1, (dopplerBins - 1) / 2));
 
-    auto idx = [=](int d, int r) { return d * rangeBins + r; };
-    std::vector<uint8_t> detect(dopplerBins * rangeBins, 0);
+    const int nominalCells =
+        (2 * winD + 1) * (2 * winR + 1) - (2 * gD + 1) * (2 * gR + 1);
+    if (nominalCells < 2) {
+        return std::vector<uint8_t>(total, 0);
+    }
+    const int minCells =
+        std::max(2, static_cast<int>(std::ceil(config.minTrainRatio * nominalCells)));
 
-    const int outerH = 2 * (gD + tD) + 1;
-    const int outerW = 2 * (gR + tR) + 1;
-    const int guardH = 2 * gD + 1;
-    const int guardW = 2 * gR + 1;
-    const int outerCells = outerH * outerW;
-    const int guardCells = guardH * guardW;
-    const int trainCells = outerCells - guardCells;
-    if (trainCells <= 0) {
-        return detect;
+    auto idx = [=](int d, int r) { return static_cast<size_t>(d) * rangeBins + r; };
+    std::vector<uint8_t> detect(total, 0);
+
+    // 一次扫描内 (N, k) 组合很少（只有距离边界会退化），缓存门限系数避免重复二分。
+    std::unordered_map<long long, double> factorCache;
+    auto thresholdFactor = [&](int n, int k) -> double {
+        if (config.alpha > 0.0) {
+            return config.alpha; // 配置显式覆盖，便于与旧结果对齐
+        }
+        if (config.method == CfarMethod::Ca) {
+            return caCfarThresholdFactor(n, config.pfa);
+        }
+        const long long key = (static_cast<long long>(n) << 32) | static_cast<unsigned>(k);
+        auto it = factorCache.find(key);
+        if (it != factorCache.end()) {
+            return it->second;
+        }
+        const double factor = osCfarThresholdFactor(n, k, config.pfa);
+        factorCache.emplace(key, factor);
+        return factor;
+    };
+
+    std::vector<double> ring;
+    std::vector<double> quad[4];
+    ring.reserve(static_cast<size_t>(nominalCells));
+    for (auto &q : quad) {
+        q.reserve(static_cast<size_t>(nominalCells / 4 + 4));
     }
 
-    const int requestedRank = config.rankIndex;
-    const int rank = std::clamp(
-        requestedRank >= 0 ? requestedRank : (trainCells * 3) / 4,
-        0,
-        trainCells - 1);
-    std::vector<double> trainingCells;
-    trainingCells.reserve(trainCells);
+    // k 为 1 起算的阶次，第 k 小值位于下标 k-1
+    auto orderStatistic = [](std::vector<double> &v, int k) {
+        std::nth_element(v.begin(), v.begin() + (k - 1), v.end());
+        return v[static_cast<size_t>(k - 1)];
+    };
 
-    for (int d = tD + gD; d < dopplerBins - (tD + gD); ++d) {
-        for (int r = tR + gR; r < rangeBins - (tR + gR); ++r) {
-            trainingCells.clear();
-            for (int dd = d - (tD + gD); dd <= d + (tD + gD); ++dd) {
-                for (int rr = r - (tR + gR); rr <= r + (tR + gR); ++rr) {
-                    const bool inGuardD = std::abs(dd - d) <= gD;
-                    const bool inGuardR = std::abs(rr - r) <= gR;
-                    if (inGuardD && inGuardR) {
-                        continue;
-                    }
-                    trainingCells.push_back(rdNorm[idx(dd, rr)]);
+    for (int d = 0; d < dopplerBins; ++d) {
+        for (int r = 0; r < rangeBins; ++r) {
+            const int rrLo = std::max(0, r - winR);
+            const int rrHi = std::min(rangeBins - 1, r + winR);
+            const bool useQuad = config.perQuadrant && config.method == CfarMethod::Os;
+            ring.clear();
+            if (useQuad) {
+                for (auto &q : quad) {
+                    q.clear();
                 }
             }
 
-            auto nth = trainingCells.begin() + rank;
-            std::nth_element(trainingCells.begin(), nth, trainingCells.end());
-            const double noise = *nth;
-            const double threshold = alpha * noise;
-            if (rdNorm[idx(d, r)] > threshold) {
+            for (int kd = -winD; kd <= winD; ++kd) {
+                // 多普勒维循环：dd 始终落在 [0, dopplerBins)
+                const int dd = ((d + kd) % dopplerBins + dopplerBins) % dopplerBins;
+                const int base = dd * rangeBins;
+                for (int rr = rrLo; rr <= rrHi; ++rr) {
+                    if (std::abs(kd) <= gD && std::abs(rr - r) <= gR) {
+                        continue; // CUT 与保护单元不参与噪声估计
+                    }
+                    const double v = power[static_cast<size_t>(base) + rr];
+                    ring.push_back(v);
+                    if (useQuad) {
+                        quad[(kd < 0 ? 0 : 1) * 2 + (rr < r ? 0 : 1)].push_back(v);
+                    }
+                }
+            }
+
+            const int valid = static_cast<int>(ring.size());
+            if (valid < minCells) {
+                continue; // 训练单元不足，宁可不判也不给不可靠的门限
+            }
+
+            const int k = config.rankIndex > 0
+                              ? std::clamp(config.rankIndex, 1, valid)
+                              : std::clamp(static_cast<int>(std::lround(config.rankRatio * valid)),
+                                           1,
+                                           valid);
+
+            double noise = 0.0;
+            if (config.method == CfarMethod::Ca) {
+                double sum = 0.0;
+                for (double v : ring) {
+                    sum += v;
+                }
+                noise = sum / static_cast<double>(valid);
+            } else if (useQuad) {
+                int used = 0;
+                for (auto &q : quad) {
+                    const int qn = static_cast<int>(q.size());
+                    if (qn < 2) {
+                        continue;
+                    }
+                    const int qk =
+                        std::clamp(static_cast<int>(std::lround(config.rankRatio * qn)), 1, qn);
+                    noise = std::max(noise, orderStatistic(q, qk));
+                    ++used;
+                }
+                if (used == 0) {
+                    continue;
+                }
+            } else {
+                noise = orderStatistic(ring, k);
+            }
+
+            if (power[idx(d, r)] > thresholdFactor(valid, k) * noise) {
                 detect[idx(d, r)] = 1;
             }
         }
@@ -248,19 +427,28 @@ void ProcessingWorker::processPending()
     std::vector<Complex> dopplerCube;
     std::vector<double> rdNorm;
     const QImage rawRd = buildRdImage(frame, &detect, &dopplerCube, &rdNorm);
+    // Same fixed geometry for every frame (128 doppler loops x 24 virtual
+    // antennas); recomputing is cheap and keeps the downstream CFAR /
+    // beamformer in sync with the parser's constant frame length.
+    const FrameGeometry geo = geometryFor(frame);
     PointCloudFrame pointCloud;
     pointCloud.sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
     pointCloud.timestamp = frame.timestamp;
     pointCloud.chirpCount = frame.chirpCount;
     pointCloud.sampleCount = frame.sampleCount;
     std::vector<uint8_t> selectedDetect;
-    const QImage xy = buildXYCloudImage(detect, dopplerCube, 128, 128, 24, &pointCloud, &selectedDetect);
+    const QImage xy = buildXYCloudImage(detect, dopplerCube, geo.dopplerBins,
+                                        geo.rangeBins, geo.virtualRx,
+                                        &pointCloud, &selectedDetect);
     QImage rd = rawRd;
     if (rdNorm.size() == detect.size() && selectedDetect.size() == detect.size()) {
-        rd = renderRdImage(rdNorm, selectedDetect, 128, 128);
+        rd = renderRdImage(rdNorm, selectedDetect, geo.dopplerBins, geo.rangeBins);
     }
     emit pointCloudReady(pointCloud);
-    emit frameProcessed(pointCloud.points.size(), rd, xy);
+    // 时间戳 = 雷达帧完整到达串口时的墙钟时刻（RadarParser 打的戳），
+    // UI 用它在摄像头缓冲里找同一时刻的画面，抵消解析+DSP 的管线延迟
+    emit frameProcessed(pointCloud.points.size(), rd, xy,
+                        pointCloud.timestamp.toMSecsSinceEpoch());
 
     bool needsContinue = false;
     {
@@ -281,30 +469,25 @@ QImage ProcessingWorker::buildRdImage(
     std::vector<Complex> *outDopplerCube,
     std::vector<double> *outRdNorm) const
 {
-    constexpr int kDoppler = 128;
-    constexpr int kVirtualRx = 24;
-    constexpr int kRangeSamples = 128;
-    constexpr int kRangeFft = 256;
-    constexpr int kRangeBins = 128;
-    constexpr int kNeedChirps = kDoppler * kVirtualRx;
-
-    if (frame.chirpCount < kNeedChirps || frame.sampleCount < kRangeSamples) {
+    const FrameGeometry geo = geometryFor(frame);
+    if (!geo.valid) {
         QImage debugImg(640, 320, QImage::Format_RGB32);
         debugImg.fill(qRgb(30, 10, 10));
         QPainter p(&debugImg);
         p.setPen(Qt::white);
-        p.drawText(20, 40, QStringLiteral("Invalid frame for range profile"));
-        p.drawText(20, 70, QStringLiteral("chirpCount=%1 need=%2").arg(frame.chirpCount).arg(kNeedChirps));
-        p.drawText(20, 100, QStringLiteral("sampleCount=%1 need=%2").arg(frame.sampleCount).arg(kRangeSamples));
+        p.drawText(20, 40, QStringLiteral("Invalid frame geometry (fixed 128x24=3072 expected)"));
+        p.drawText(20, 70, QStringLiteral("chirpCount=%1 sampleCount=%2").arg(frame.chirpCount).arg(frame.sampleCount));
+        p.drawText(20, 100, QStringLiteral("dopplerBins=%1 rangeBins=%2 virtualRx=%3")
+                                .arg(geo.dopplerBins).arg(geo.rangeBins).arg(geo.virtualRx));
+        p.drawText(20, 130, QStringLiteral("chirpCount 必须恰好等于固定值 %1")
+                                .arg(RadarProtocol::kChirpsPerFrame));
         p.end();
         static int invalidLogCounter = 0;
         ++invalidLogCounter;
         if ((invalidLogCounter % 100) == 1) {
-            qWarning().noquote() << QStringLiteral("[RangeProfile] invalid frame: chirpCount=%1/%2 sampleCount=%3/%4 (log throttled)")
+            qWarning().noquote() << QStringLiteral("[RangeProfile] invalid frame: chirpCount=%1 sampleCount=%2 (log throttled)")
                                         .arg(frame.chirpCount)
-                                        .arg(kNeedChirps)
-                                        .arg(frame.sampleCount)
-                                        .arg(kRangeSamples);
+                                        .arg(frame.sampleCount);
         }
         if (outRdNorm) {
             outRdNorm->clear();
@@ -312,19 +495,25 @@ QImage ProcessingWorker::buildRdImage(
         return debugImg;
     }
 
+    const int kDoppler = geo.dopplerBins;
+    const int kVirtualRx = geo.virtualRx;
+    const int kRangeSamples = geo.rangeSamples;
+    const int kRangeFft = geo.rangeFft;
+    const int kRangeBins = geo.rangeBins;
+
     // Python-equivalent pipeline:
-    // chirps_data.reshape(128,24,128)
+    // chirps_data.reshape(dopplerBins, virtualRx, rangeSamples)
     // * range_win
-    // rangeFFT = fft(..., n=256, axis=-1)[:,:,:128]
+    // rangeFFT = fft(..., n=2*rangeSamples, axis=-1)[:,:,:rangeSamples]
     // rangeFFT -= mean(rangeFFT, axis=0, keepdims=True)
     // * doppler_win
-    // dopplerFFT = fftshift(fft(rangeFFT, axis=0, n=128), axes=0)
+    // dopplerFFT = fftshift(fft(rangeFFT, axis=0, n=dopplerBins), axes=0)
     // RDmap = sum(abs(dopplerFFT)^2, axis=1)
     // RDmap /= max(RDmap)
-    // static const std::vector<float> rangeWin = hammingWindow(kRangeSamples);
-    // static const std::vector<float> dopplerWin = hammingWindow(kDoppler);
-    static const std::vector<double> rangeWin = hanningWindow(kRangeSamples);
-    static const std::vector<double> dopplerWin = hanningWindow(kDoppler);
+    // Geometry is derived from the actual frame (see geometryFor()), so both
+    // the FFT sizes and the windows follow the loaded commond/*.txt.
+    const std::vector<double> &rangeWin = cachedHann(kRangeSamples);
+    const std::vector<double> &dopplerWin = cachedHann(kDoppler);
     std::vector<Complex> rangeFft(kDoppler * kVirtualRx * kRangeBins, Complex(0.0, 0.0));
     auto rfIndex = [=](int d, int vr, int r) {
         return ((d * kVirtualRx + vr) * kRangeBins + r);
@@ -421,7 +610,9 @@ QImage ProcessingWorker::buildRdImage(
         }
     }
 
-    const std::vector<uint8_t> detect = fastCfar2D(rdNorm, kDoppler, kRangeBins, fastCfarConfig_);
+    // CFAR 直接作用在线性功率图上：门限系数由 Pfa 反解，与量纲无关，
+    // 若先按全局最大值归一化，强目标会压低整幅图的判决裕量。
+    const std::vector<uint8_t> detect = fastCfar2D(rdMap, kDoppler, kRangeBins, fastCfarConfig_);
     if (outDetect) {
         *outDetect = detect;
     }
@@ -554,17 +745,60 @@ ProcessingWorker::FastCfarConfig ProcessingWorker::loadFastCfarConfig() const
     config.trainDoppler = std::max(1, root.value(QStringLiteral("train_doppler")).toInt(config.trainDoppler));
     config.trainRange = std::max(1, root.value(QStringLiteral("train_range")).toInt(config.trainRange));
     config.rankIndex = root.value(QStringLiteral("rank_index")).toInt(config.rankIndex);
-    config.alpha = std::max(0.0, static_cast<double>(root.value(QStringLiteral("alpha")).toDouble(config.alpha)));
+    config.rankRatio = std::clamp(
+        root.value(QStringLiteral("rank_ratio")).toDouble(config.rankRatio), 0.1, 1.0);
+    config.alpha = std::max(0.0, root.value(QStringLiteral("alpha")).toDouble(config.alpha));
+    config.pfa = root.value(QStringLiteral("pfa")).toDouble(config.pfa);
+    if (!(config.pfa > 0.0) || config.pfa >= 1.0) {
+        qWarning().noquote() << QStringLiteral("[CFAR] pfa=%1 out of range, fall back to 1e-4").arg(config.pfa);
+        config.pfa = 1e-4;
+    }
+    config.minTrainRatio = std::clamp(
+        root.value(QStringLiteral("min_train_ratio")).toDouble(config.minTrainRatio), 0.0, 1.0);
+    config.perQuadrant = root.value(QStringLiteral("per_quadrant")).toBool(config.perQuadrant);
+
+    const QString method = root.value(QStringLiteral("method")).toString(QStringLiteral("os")).trimmed().toLower();
+    if (method == QStringLiteral("ca") || method == QStringLiteral("ca-cfar")) {
+        config.method = ProcessingWorker::CfarMethod::Ca;
+    } else {
+        config.method = ProcessingWorker::CfarMethod::Os;
+        if (method != QStringLiteral("os") && method != QStringLiteral("os-cfar")) {
+            qWarning().noquote()
+                << QStringLiteral("[CFAR] unknown method '%1', using OS-CFAR").arg(method);
+        }
+    }
+
+    const int nominalCells = (2 * (config.guardDoppler + config.trainDoppler) + 1)
+                                 * (2 * (config.guardRange + config.trainRange) + 1)
+                             - (2 * config.guardDoppler + 1) * (2 * config.guardRange + 1);
+    const int nominalRank = config.rankIndex > 0
+                                ? std::clamp(config.rankIndex, 1, std::max(1, nominalCells))
+                                : std::clamp(static_cast<int>(std::lround(config.rankRatio * nominalCells)),
+                                             1,
+                                             std::max(1, nominalCells));
+    const double effectiveFactor =
+        config.alpha > 0.0
+            ? config.alpha
+            : (config.method == ProcessingWorker::CfarMethod::Ca
+                   ? caCfarThresholdFactor(nominalCells, config.pfa)
+                   : osCfarThresholdFactor(nominalCells, nominalRank, config.pfa));
 
     qInfo().noquote()
-        << QStringLiteral("[CFAR] loaded %1 guard=(%2,%3) train=(%4,%5) rank=%6 alpha=%7")
+        << QStringLiteral("[CFAR] loaded %1 method=%2 guard=(%3,%4) train=(%5,%6) N=%7 k=%8 "
+                          "pfa=%9 alpha=%10(min_train_ratio=%11, per_quadrant=%12)")
                .arg(configPath)
+               .arg(config.method == ProcessingWorker::CfarMethod::Ca ? QStringLiteral("CA")
+                                                                   : QStringLiteral("OS"))
                .arg(config.guardDoppler)
                .arg(config.guardRange)
                .arg(config.trainDoppler)
                .arg(config.trainRange)
-               .arg(config.rankIndex)
-               .arg(config.alpha);
+               .arg(nominalCells)
+               .arg(nominalRank)
+               .arg(config.pfa, 0, 'e', 2)
+               .arg(effectiveFactor, 0, 'f', 3)
+               .arg(config.minTrainRatio)
+               .arg(config.perQuadrant ? QStringLiteral("true") : QStringLiteral("false"));
     return config;
 }
 QImage ProcessingWorker::buildXYCloudImage(
@@ -603,7 +837,11 @@ QImage ProcessingWorker::buildXYCloudImage(
 
     constexpr double rRes = 0.08;
     constexpr double vRes = 0.07;
-    constexpr double maxRange = 128*rRes;
+    // Range axis length follows the frame: a 10fps commond that changes the
+    // sample count must move the outer ring accordingly, not stay at 128 bins.
+    const double maxRange = rangeBins * rRes;
+    const double dopplerCenter = dopplerBins * 0.5;
+    const double maxSpeed = std::max(1e-6, dopplerCenter * vRes);
     auto sIdx = [](int i, int j, int n) { return ((i * gridN + j) * 24 + n); };
     struct DetectionCell { int d; int r; };
     std::vector<DetectionCell> candidates;
@@ -666,7 +904,7 @@ QImage ProcessingWorker::buildXYCloudImage(
                 }
                 
                 const double rr = r * rRes;
-                const double v = (d - 64.0) * vRes;
+                const double v = (d - dopplerCenter) * vRes;
                 const double azi = (-searchAngle + bestI * angleStep) * static_cast<double>(M_PI) / 180.0;
                 const double ele = (-searchAngle + bestJ * angleStep) * static_cast<double>(M_PI) / 180.0;
                 // 去除边缘角度 abs(俯仰) or abs(俯仰) > 60 不计算点
@@ -683,7 +921,8 @@ QImage ProcessingWorker::buildXYCloudImage(
                 const float ny = std::clamp(y / maxRange, -1.0, 1.0);
                 const int px = 320 + static_cast<int>(nx * 270.0f);
                 const int py = 320 - static_cast<int>(ny * 270.0f);
-                const int speedColor = static_cast<int>(std::clamp((v + 64.0) / 128.0, 0.0, 1.0) * 255.0);
+                const int speedColor = static_cast<int>(
+                    std::clamp((v + maxSpeed) / (2.0 * maxSpeed), 0.0, 1.0) * 255.0);
                 PointCloudPoint point;
                 point.x = x;
                 point.y = y;

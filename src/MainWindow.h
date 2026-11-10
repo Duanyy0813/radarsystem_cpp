@@ -7,9 +7,15 @@
 #include <QTimer>
 #include <QVector>
 
+#include "CommandSequencer.h"
 #include "RadarParser.h"
 #include "SerialManager.h"
 #include "TcpPointCloudServer.h"
+
+class CameraSyncController;
+class RecordingManager;
+class PointCloud3DView;
+class QSpinBox;
 
 class QComboBox;
 class QLabel;
@@ -33,6 +39,12 @@ private slots:
     void onConnectClicked();
     void onDisconnectClicked();
     void loadCommandsFromFile();
+    // 从指定路径加载命令文件（支持 #delay <ms> 时序标注）；失败弹窗并返回 false
+    bool loadCommandFile(const QString &filePath);
+    void startCommandSequence();
+    // 一键完整配置：加载随程序分发的 commond_official.txt（官方流程逐帧提取）
+    // 并立即按锁步 + 时序下发，等价于官方上位机的 Start 按钮
+    void startOfficialConfig();
     void sendSelectedCommand();
     void stopRadar();
     void continueRadar();
@@ -42,8 +54,13 @@ private slots:
     void onSerialDataReceived(const QByteArray &data);
     void onSerialError(const QString &errorText);
     void updateRates();
-    void processSerialTick();
-    void onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage);
+    void onCommandItemStarted(int index, const QString &label);
+    void onCommandItemFinished(int index, bool ok, int status, int retries);
+    void refreshCameraList();
+    void onCameraStartClicked();
+    void onCameraError(const QString &text);
+    void onStartRecordClicked();
+    void onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs);
     void onFrameParsed(const RadarFrame &frame);
     void onParserSpeedUpdated(double fps);
     void onTcpStatusChanged(bool listening, quint16 port, int clientCount, const QString &lastError);
@@ -58,7 +75,8 @@ private:
     void buildUi();
     void logMessage(const QString &message);
 
-    SerialManager serialManager_;
+    SerialManager *serialManager_ = nullptr;
+    QThread *serialThread_ = nullptr;
     QThread parseThread_;
     QThread tcpThread_;
     ParseWorker *parseWorker_ = nullptr;
@@ -73,6 +91,8 @@ private:
     QPushButton *connectButton_ = nullptr;
     QPushButton *disconnectButton_ = nullptr;
     QPushButton *loadCmdButton_ = nullptr;
+    QPushButton *sendSequenceButton_ = nullptr;
+    QPushButton *officialConfigButton_ = nullptr;
     QPushButton *sendCmdButton_ = nullptr;
     QPushButton *stopCmdButton_ = nullptr;
     QPushButton *continueCmdButton_ = nullptr;
@@ -86,7 +106,25 @@ private:
     QLabel *tcpStatusLabel_ = nullptr;
     QLabel *currentFrameLabel_ = nullptr;
     QLabel *rdMapLabel_ = nullptr;
-    QLabel *xyCloudLabel_ = nullptr;
+    // 3D 点云视图（Q3DScatter）：显示时经 RadarPose 把雷达本地坐标映射到全局坐标
+    PointCloud3DView *pointCloudView_ = nullptr;
+    QLabel *cameraLabel_ = nullptr;
+    QLabel *cameraStatusLabel_ = nullptr;
+    QComboBox *cameraCombo_ = nullptr;
+    QPushButton *cameraStartButton_ = nullptr;
+
+    // 摄像头与雷达帧的时间对齐（详见 CameraSync.h 的同步模型说明）
+    CameraSyncController *cameraSync_ = nullptr;
+    QTimer cameraLiveTimer_;          // 雷达停流时回退为实时显示
+    qint64 lastRadarFrameTsMs_ = 0;   // 最近一帧雷达帧的采集时间戳
+    qint64 lastSyncDisplayTsMs_ = 0;  // 最近一次按同步模式刷新画面的时刻
+    bool cameraSyncedMode_ = false;  // true=跟随雷达帧，false=实时直通
+
+    // 定时采集（原始字节 + 每帧 RD/点云/对齐视频，详见 RecordingManager.h）
+    RecordingManager *recorder_ = nullptr;
+    QSpinBox *captureSecondsSpin_ = nullptr;
+    QPushButton *recordButton_ = nullptr;
+    QLabel *recStatusLabel_ = nullptr;
 
     QTimer rateTimer_;
     qint64 rxBytesThisSecond_ = 0;
@@ -98,8 +136,8 @@ private:
     int tcpClientCount_ = 0;
     QString tcpLastError_;
     qint64 lastSentFrameSequence_ = 0;
-    QQueue<QByteArray> sendQueue_;
-    QTimer serialTickTimer_;
+    CommandSequencer commandSequencer_;
+    QVector<CommandSequencer::Item> pendingCommands_;
     QTimer *dataProcessTimer_ = nullptr;
     QByteArray loadedData_;
     int dataSendPos_ = 0;

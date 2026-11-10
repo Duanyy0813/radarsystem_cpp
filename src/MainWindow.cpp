@@ -1,9 +1,16 @@
 #include "MainWindow.h"
+#include "CameraSync.h"
+#include "LogManager.h"
 #include "ParseWorker.h"
+#include "PointCloud3DView.h"
 #include "ProcessingWorker.h"
+#include "RecordingManager.h"
 
 #include <QComboBox>
+#include <QColor>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -16,10 +23,42 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSerialPortInfo>
+#include <QSpinBox>
 #include <QTextEdit>
 #include <QtGlobal>
 #include <QVBoxLayout>
 #include <QWidget>
+
+namespace
+{
+const QByteArray kCmdHeader = QByteArray::fromHex("FDFCFBFA");
+const QByteArray kCmdTrailer = QByteArray::fromHex("04030201");
+
+bool isRadarCommandFrame(const QByteArray &bytes)
+{
+    return bytes.size() >= 10 && bytes.startsWith(kCmdHeader) && bytes.endsWith(kCmdTrailer);
+}
+
+// 生成日志用的命令描述，例如 cmd=0x0012 sub=0x0001
+QString describeCommandFrame(const QByteArray &bytes)
+{
+    if (!isRadarCommandFrame(bytes)) {
+        return QStringLiteral("text");
+    }
+    const quint16 cmd = static_cast<quint8>(bytes.at(6))
+                        | (static_cast<quint8>(bytes.at(7)) << 8);
+    QString label = QStringLiteral("cmd=0x%1").arg(cmd, 4, 16, QLatin1Char('0'));
+    // 这几个命令的载荷首字是子参数号，写进日志便于定位是哪一条配置
+    const bool hasSubId = cmd == 0x0001 || cmd == 0x0012 || cmd == 0x0014 || cmd == 0x0016
+                          || cmd == 0x0020;
+    if (hasSubId && bytes.size() >= 12) {
+        const quint16 sub = static_cast<quint8>(bytes.at(8))
+                            | (static_cast<quint8>(bytes.at(9)) << 8);
+        label += QStringLiteral(" sub=0x%1").arg(sub, 4, 16, QLatin1Char('0'));
+    }
+    return label;
+}
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -28,26 +67,136 @@ MainWindow::MainWindow(QWidget *parent)
     qRegisterMetaType<PointCloudFrame>("PointCloudFrame");
     buildUi();
 
+    // 串口收发放专用线程：雷达推流速率极高，readyRead 若在主线程处理，
+    // 主线程被 3D 渲染等阻塞几毫秒驱动缓冲就会溢出丢字节（表现为
+    // ICLT 尾错风暴、帧永远凑不齐、完全无点云），必须与 UI 隔离。
+    serialThread_ = new QThread(this);
+    serialManager_ = new SerialManager();
+    serialManager_->moveToThread(serialThread_);
+    QObject::connect(serialThread_, &QThread::finished, serialManager_, &QObject::deleteLater);
+    serialThread_->start();
+
+    // 界面日志由 LogManager 统一驱动：同一行同时落文件和显示，
+    // 不会出现"界面有、文件没有"的情况。
+    connect(&LogManager::instance(), &LogManager::lineWritten, this,
+            [this](const QString &category, const QString &text) {
+                if (!logText_) {
+                    return;
+                }
+                const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+                logText_->append(QStringLiteral("[%1] [%2] %3").arg(ts, category, text));
+                // 长时间运行不能无限增长：超过 6000 行先丢掉最旧的 1000 行
+                if (logText_->document()->blockCount() > 6000) {
+                    QTextCursor cursor(logText_->document());
+                    cursor.movePosition(QTextCursor::Start);
+                    cursor.movePosition(QTextCursor::Down, QTextCursor::KeepAnchor, 1000);
+                    cursor.removeSelectedText();
+                }
+            });
+
     connect(refreshButton_, &QPushButton::clicked, this, &MainWindow::refreshPorts);
     connect(connectButton_, &QPushButton::clicked, this, &MainWindow::onConnectClicked);
     connect(disconnectButton_, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
     connect(loadCmdButton_, &QPushButton::clicked, this, &MainWindow::loadCommandsFromFile);
+    connect(officialConfigButton_, &QPushButton::clicked, this, &MainWindow::startOfficialConfig);
+    connect(sendSequenceButton_, &QPushButton::clicked, this, &MainWindow::startCommandSequence);
     connect(sendCmdButton_, &QPushButton::clicked, this, &MainWindow::sendSelectedCommand);
     connect(stopCmdButton_, &QPushButton::clicked, this, &MainWindow::stopRadar);
     connect(continueCmdButton_, &QPushButton::clicked, this, &MainWindow::continueRadar);
     connect(loadDataButton_, &QPushButton::clicked, this, &MainWindow::loadDataFile);
     connect(processDataButton_, &QPushButton::clicked, this, &MainWindow::processLoadedData);
-    connect(&serialManager_, &SerialManager::dataReceived, this, &MainWindow::onSerialDataReceived);
-    connect(&serialManager_, &SerialManager::serialError, this, &MainWindow::onSerialError);
-    connect(&serialManager_, &SerialManager::stateChanged, this, [this](bool opened) {
+    connect(cameraStartButton_, &QPushButton::clicked, this, &MainWindow::onCameraStartClicked);
+    connect(recordButton_, &QPushButton::clicked, this, &MainWindow::onStartRecordClicked);
+    connect(serialManager_, &SerialManager::dataReceived, this, &MainWindow::onSerialDataReceived);
+    connect(serialManager_, &SerialManager::serialError, this, &MainWindow::onSerialError);
+    connect(serialManager_, &SerialManager::stateChanged, this, [this](bool opened) {
         connectButton_->setEnabled(!opened);
         disconnectButton_->setEnabled(opened);
     });
 
     connect(&rateTimer_, &QTimer::timeout, this, &MainWindow::updateRates);
     rateTimer_.start(1000);
-    connect(&serialTickTimer_, &QTimer::timeout, this, &MainWindow::processSerialTick);
-    serialTickTimer_.start(100);
+
+    // 命令下发：严格锁步，收到 ACK 才发下一条；超时先清缓存再重发
+    commandSequencer_.setInterCommandDelayMs(2);
+    commandSequencer_.setTimeoutMs(300);
+    commandSequencer_.setMaxRetries(3);
+    // 雷达返回错误码也重试：寄存器没写进去时数据流照样会起来，但参数是旧的，
+    // 表现就是“雷达启动了、结果不对”，必须让它有机会重写一次。
+    commandSequencer_.setRetryOnStatusError(true);
+    commandSequencer_.setRetryDelayMs(60);
+    connect(&commandSequencer_, &CommandSequencer::writeRequested, this, [this](const QByteArray &bytes) {
+        LogManager::instance().writeHex(QStringLiteral("TX"), bytes);
+        QString err;
+        if (!serialManager_->sendBytes(bytes, &err)) {
+            logMessage(QStringLiteral("[CFG] 发送失败: %1，序列中止").arg(err));
+            commandSequencer_.abort();
+        }
+    });
+    connect(&commandSequencer_, &CommandSequencer::drainRequested,
+            serialManager_, &SerialManager::clearInputBuffer);
+    connect(&commandSequencer_, &CommandSequencer::logLine, this, &MainWindow::logMessage);
+    connect(&commandSequencer_, &CommandSequencer::itemStarted,
+            this, &MainWindow::onCommandItemStarted);
+    connect(&commandSequencer_, &CommandSequencer::itemFinished,
+            this, &MainWindow::onCommandItemFinished);
+    // 读命令的响应内容：官方流程里 ReadVersion/ReadModuleName 会带回固件信息，
+    // 解析出来直接写日志，配置时能立刻确认连的是不是预期的雷达
+    connect(&commandSequencer_, &CommandSequencer::readResponse, this,
+            [this](int index, const QByteArray &payload) {
+        if (payload.size() < 2 || index < 0 || index >= pendingCommands_.size()) {
+            return;
+        }
+        const QByteArray &cmdBytes = pendingCommands_.at(index).bytes;
+        if (cmdBytes.size() < 8) {
+            return;
+        }
+        const quint16 cmdId = quint8(cmdBytes.at(6)) | (quint8(cmdBytes.at(7)) << 8);
+        // 实测响应负载格式（LogFile ReadVersion/ReadModuleName 的 ACK）:
+        //   [保留 0x00][len(2, LE)][data...]，len == 剩余字节数
+        // 兼容没有保留字节的形式 [len(2, LE)][data...]
+        QByteArray data = payload;
+        if (data.size() >= 3 && data.at(0) == 0x00
+            && (quint8(data.at(1)) | (quint8(data.at(2)) << 8)) == data.size() - 3) {
+            data = data.mid(3);
+        } else if (data.size() >= 2
+                   && (quint8(data.at(0)) | (quint8(data.at(1)) << 8)) == data.size() - 2) {
+            data = data.mid(2);
+        }
+        QString text = QString::fromLatin1(data);
+        for (QChar &ch : text) {
+            if (ch.isPrint() == false) {
+                ch = QLatin1Char('.');
+            }
+        }
+        switch (cmdId) {
+        case 0x0000:
+            logMessage(QStringLiteral("[CFG] 雷达版本: %1").arg(text.trimmed()));
+            break;
+        case 0x0005:
+            logMessage(QStringLiteral("[CFG] 模块名称: %1").arg(text.trimmed()));
+            break;
+        case 0x0011:
+            logMessage(QStringLiteral("[CFG] 序列号: %1").arg(text.trimmed()));
+            break;
+        default:
+            logMessage(QStringLiteral("[CFG] 命令 0x%1 响应: %2")
+                           .arg(cmdId, 4, 16, QLatin1Char('0'))
+                           .arg(QString::fromLatin1(data.toHex(' '))));
+            break;
+        }
+    });
+    // 配置阶段收到的都是命令 ACK，数据阶段才开始推 ICLH 帧。切换时复位解析器：
+    // 清掉缓冲里的 ACK 字节和配置前的半帧（帧长固定 3072 chirps，无需学习）。
+    connect(&commandSequencer_, &CommandSequencer::sequenceFinished,
+            this, [this](int sent, int failed) {
+                QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+                logMessage(QStringLiteral("[CFG] 配置下发完成（成功 %1 / 失败 %2），解析器已复位，"
+                                          "等待数据流 (固定帧长 %3 chirps)")
+                               .arg(sent)
+                               .arg(failed)
+                               .arg(RadarProtocol::kChirpsPerFrame));
+            });
 
     parseWorker_ = new ParseWorker();
     parseWorker_->moveToThread(&parseThread_);
@@ -57,6 +206,15 @@ MainWindow::MainWindow(QWidget *parent)
     connect(this, &MainWindow::rawDataArrived, parseWorker_, &ParseWorker::enqueueData, Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::frameParsed, this, &MainWindow::onFrameParsed, Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::parserSpeedUpdated, this, &MainWindow::onParserSpeedUpdated, Qt::QueuedConnection);
+    connect(parseWorker_, &ParseWorker::parserDiagnostics, this, [this](const QString &text) {
+        const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            logMessage(line);
+        }
+    }, Qt::QueuedConnection);
+    connect(parseWorker_, &ParseWorker::parserStatsUpdated, this, [this](const QString &text) {
+        logMessage(QStringLiteral("[Parser] 统计 %1").arg(text));
+    }, Qt::QueuedConnection);
 
     parseThread_.start();
 
@@ -69,6 +227,26 @@ MainWindow::MainWindow(QWidget *parent)
     connect(tcpPointCloudServer_, &TcpPointCloudServer::frameSent, this, &MainWindow::onTcpFrameSent, Qt::QueuedConnection);
     tcpThread_.start();
 
+    // ---- 定时采集管理器（必须在创建 ProcessingWorker 之前，才能接上 pointCloudReady）----
+    recorder_ = new RecordingManager(this);
+    connect(recorder_, &RecordingManager::statusChanged, this, [this](const QString &text) {
+        logMessage(text);
+        if (text.startsWith(QStringLiteral("[采集] 剩余"))) {
+            recStatusLabel_->setText(text);
+        } else if (text.startsWith(QStringLiteral("[采集] 开始"))) {
+            recStatusLabel_->setText(QStringLiteral("REC: running"));
+        }
+    });
+    connect(recorder_, &RecordingManager::recordingFinished, this,
+            [this](const QString &dirPath, int framesSaved, qint64 rawBytes) {
+                recordButton_->setText(QStringLiteral("Record"));
+                recStatusLabel_->setText(QStringLiteral("REC: %1 frames").arg(framesSaved));
+                logMessage(QStringLiteral("[采集] 完成：帧 %1，原始 %2 MB，目录 %3")
+                               .arg(framesSaved)
+                               .arg(rawBytes / (1024.0 * 1024.0), 0, 'f', 2)
+                               .arg(QDir::toNativeSeparators(dirPath)));
+            });
+
     const int ideal = QThread::idealThreadCount();
     const int processWorkerCount = qBound(1, ideal - 2, 6);
     for (int i = 0; i < processWorkerCount; ++i) {
@@ -78,18 +256,61 @@ MainWindow::MainWindow(QWidget *parent)
         connect(thread, &QThread::finished, worker, &QObject::deleteLater);
         connect(worker, &ProcessingWorker::frameProcessed, this, &MainWindow::onFrameProcessed, Qt::QueuedConnection);
         connect(worker, &ProcessingWorker::pointCloudReady, tcpPointCloudServer_, &TcpPointCloudServer::broadcastFrame, Qt::QueuedConnection);
+        // 采集：点云数据按时间戳喂给采集管理器，与 frameProcessed 配对
+        if (recorder_) {
+            connect(worker, &ProcessingWorker::pointCloudReady, recorder_, &RecordingManager::onPointCloudReady, Qt::QueuedConnection);
+        }
+        // 3D 点云显示：帧到达即刷新（视图内部按 RadarPose 做本地->全局坐标映射）
+        connect(worker, &ProcessingWorker::pointCloudReady, pointCloudView_, &PointCloud3DView::updatePointCloud, Qt::QueuedConnection);
         thread->start();
         processThreads_.push_back(thread);
         processingWorkers_.push_back(worker);
     }
     logMessage(QStringLiteral("Processing workers started: %1").arg(processingWorkers_.size()));
+    if (LogManager::instance().isOpen()) {
+        logMessage(QStringLiteral("本次运行日志: %1").arg(LogManager::instance().filePath()));
+    } else {
+        logMessage(QStringLiteral("警告: 日志文件创建失败，本次运行只在界面显示"));
+    }
     emit startTcpServer(9000);
     updateTcpStatus();
 
     dataProcessTimer_ = new QTimer(this);
     connect(dataProcessTimer_, &QTimer::timeout, this, &MainWindow::sendNextDataChunk);
 
+    // ---- 摄像头同步 ----
+    cameraSync_ = new CameraSyncController(this);
+    connect(cameraSync_, &CameraSyncController::cameraError,
+            this, &MainWindow::onCameraError);
+    connect(cameraSync_, &CameraSyncController::cameraInfo, this, [this](const QString &text) {
+        logMessage(QStringLiteral("[Camera] %1").arg(text));
+    });
+    // live 回退直通的刷新间隔：面板缩放一帧只要 ~0.5ms，66ms(~15fps) 足够流畅
+    cameraLiveTimer_.setInterval(66);
+    connect(&cameraLiveTimer_, &QTimer::timeout, this, [this]() {
+        // 雷达帧超过 2 秒没来（未启动 / Stop / 串口断开）→ 退化为实时直通显示。
+        // onFrameProcessed 每次同步刷新都会更新 lastSyncDisplayTsMs_，
+        // 雷达数据恢复时 radarStale 自动变 false，切回同步模式。
+        if (!cameraSync_ || !cameraSync_->isRunning()) {
+            return;
+        }
+        const bool radarStale =
+            (lastSyncDisplayTsMs_ == 0)
+            || (QDateTime::currentMSecsSinceEpoch() - lastSyncDisplayTsMs_ > 2000);
+        if (radarStale) {
+            qint64 ts = 0;
+            const QImage img = cameraSync_->latestFrame(&ts);
+            if (!img.isNull()) {
+                cameraLabel_->setPixmap(QPixmap::fromImage(img).scaled(
+                    cameraLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+                cameraStatusLabel_->setText(QStringLiteral("Cam: live"));
+            }
+        }
+    });
+    cameraLiveTimer_.start();
+
     refreshPorts();
+    refreshCameraList();
     connectButton_->setEnabled(true);
     disconnectButton_->setEnabled(false);
     processDataButton_->setEnabled(false);
@@ -97,6 +318,17 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    // 串口线程先收尾：close() 需要 blocking 投递到串口线程执行，
+    // 必须在 quit() 之前调用；之后 finished→deleteLater 释放 SerialManager。
+    if (serialManager_) {
+        serialManager_->close();
+    }
+    if (serialThread_) {
+        serialThread_->quit();
+        serialThread_->wait();
+    }
+    serialManager_ = nullptr;
+
     if (tcpPointCloudServer_ && tcpThread_.isRunning()) {
         QMetaObject::invokeMethod(tcpPointCloudServer_, "stop", Qt::BlockingQueuedConnection);
         tcpThread_.quit();
@@ -122,7 +354,7 @@ MainWindow::~MainWindow()
 void MainWindow::buildUi()
 {
     setWindowTitle(QStringLiteral("Radar Realtime Detection System"));
-    resize(900, 650);
+    resize(1300, 650);
 
     auto *center = new QWidget(this);
     auto *root = new QVBoxLayout(center);
@@ -131,7 +363,9 @@ void MainWindow::buildUi()
     portCombo_ = new QComboBox(center);
     baudCombo_ = new QComboBox(center);
     baudCombo_->addItems({QStringLiteral("115200"), QStringLiteral("256000"), QStringLiteral("460800"), QStringLiteral("921600")});
-    baudCombo_->setCurrentText(QStringLiteral("115200"));
+    // 官方上位机固定用 256000 打开雷达串口（LogFile_2026_11_10_19_29_24.txt）。
+    // USB CDC 口会忽略波特率，但普通串口必须一致，默认对齐官方。
+    baudCombo_->setCurrentText(QStringLiteral("256000"));
 
     refreshButton_ = new QPushButton(QStringLiteral("Refresh Ports"), center);
     connectButton_ = new QPushButton(QStringLiteral("Connect"), center);
@@ -147,14 +381,18 @@ void MainWindow::buildUi()
     root->addLayout(serialLayout);
 
     auto *cmdLayout = new QHBoxLayout();
+    officialConfigButton_ = new QPushButton(QStringLiteral("Official Config (一键配置)"), center);
     loadCmdButton_ = new QPushButton(QStringLiteral("Load Commands(.txt)"), center);
+    sendSequenceButton_ = new QPushButton(QStringLiteral("Send Sequence (ACK)"), center);
     sendCmdButton_ = new QPushButton(QStringLiteral("Send Selected"), center);
     stopCmdButton_ = new QPushButton(QStringLiteral("Stop Radar"), center);
     continueCmdButton_ = new QPushButton(QStringLiteral("Continue Radar"), center);
     loadDataButton_ = new QPushButton(QStringLiteral("Load Data(.dat)"), center);
     processDataButton_ = new QPushButton(QStringLiteral("Process Data"), center);
     commandList_ = new QListWidget(center);
+    cmdLayout->addWidget(officialConfigButton_);
     cmdLayout->addWidget(loadCmdButton_);
+    cmdLayout->addWidget(sendSequenceButton_);
     cmdLayout->addWidget(sendCmdButton_);
     cmdLayout->addWidget(stopCmdButton_);
     cmdLayout->addWidget(continueCmdButton_);
@@ -177,20 +415,51 @@ void MainWindow::buildUi()
     root->addLayout(rateLayout);
 
     auto *vizLayout = new QHBoxLayout();
+    // 显示区从左到右：视频、RD Map、3D 点云。
+    // 两个 QLabel 面板固定尺寸：QLabel 显示 pixmap 后 sizeHint 会变成图像大小，
+    // 把布局/窗口撑大又缩回（开关摄像头、首帧到达时窗口跳变的主因）。
+    // 固定后窗口大小稳定，图像经 KeepAspectRatio 缩放到面板内显示。
+    cameraLabel_ = new QLabel(center);
+    cameraLabel_->setFixedSize(384, 384);
+    cameraLabel_->setAlignment(Qt::AlignCenter);
+    cameraLabel_->setStyleSheet(QStringLiteral("background:#fff; color:#bbb; border:1px solid #cac9c9;"));
+    cameraLabel_->setText(QStringLiteral("Camera (synced)"));
+    vizLayout->addWidget(cameraLabel_);
+
     rdMapLabel_ = new QLabel(center);
-    rdMapLabel_->setMinimumSize(384, 384);
+    rdMapLabel_->setFixedSize(384, 384);
     rdMapLabel_->setAlignment(Qt::AlignCenter);
     rdMapLabel_->setStyleSheet(QStringLiteral("background:#fff; color:#bbb; border:1px solid #cac9c9;"));
     rdMapLabel_->setText(QStringLiteral("RD Map"));
     vizLayout->addWidget(rdMapLabel_);
 
-    xyCloudLabel_ = new QLabel(center);
-    xyCloudLabel_->setMinimumSize(384, 384);
-    xyCloudLabel_->setAlignment(Qt::AlignCenter);
-    xyCloudLabel_->setStyleSheet(QStringLiteral("background:#fff; color:#bbb; border:1px solid #cac9c9;"));
-    xyCloudLabel_->setText(QStringLiteral("2D XY Point Cloud"));
-    vizLayout->addWidget(xyCloudLabel_);
-    root->addLayout(vizLayout);
+    // 3D 点云视图（Q3DScatter）：pointCloudReady 直达；显示时经 RadarPose
+    // 把雷达本地坐标映射到全局坐标（config/radar_pose.json），红色标记雷达位置
+    pointCloudView_ = new PointCloud3DView(center);
+    vizLayout->addWidget(pointCloudView_, 1);
+    root->addLayout(vizLayout, 1);
+
+    auto *cameraLayout = new QHBoxLayout();
+    cameraLayout->addWidget(new QLabel(QStringLiteral("Camera:"), center));
+    cameraCombo_ = new QComboBox(center);
+    cameraStartButton_ = new QPushButton(QStringLiteral("Start Camera"), center);
+    cameraStatusLabel_ = new QLabel(QStringLiteral("Cam: off"), center);
+    cameraLayout->addWidget(cameraCombo_);
+    cameraLayout->addWidget(cameraStartButton_);
+    cameraLayout->addWidget(cameraStatusLabel_);
+    cameraLayout->addStretch();
+
+    captureSecondsSpin_ = new QSpinBox(center);
+    captureSecondsSpin_->setRange(1, 3600);
+    captureSecondsSpin_->setValue(5);
+    captureSecondsSpin_->setSuffix(QStringLiteral(" s"));
+    recordButton_ = new QPushButton(QStringLiteral("Record"), center);
+    recStatusLabel_ = new QLabel(QStringLiteral("REC: off"), center);
+    cameraLayout->addWidget(new QLabel(QStringLiteral("Capture:"), center));
+    cameraLayout->addWidget(captureSecondsSpin_);
+    cameraLayout->addWidget(recordButton_);
+    cameraLayout->addWidget(recStatusLabel_);
+    root->addLayout(cameraLayout);
 
     logText_ = new QTextEdit(center);
     logText_->setReadOnly(true);
@@ -222,7 +491,7 @@ void MainWindow::onConnectClicked()
     }
 
     QString err;
-    if (!serialManager_.open(portCombo_->currentText(), baudCombo_->currentText().toInt(), &err)) {
+    if (!serialManager_->open(portCombo_->currentText(), baudCombo_->currentText().toInt(), &err)) {
         QMessageBox::critical(this, QStringLiteral("Open Failed"), err);
         return;
     }
@@ -230,11 +499,14 @@ void MainWindow::onConnectClicked()
     logMessage(QStringLiteral("Serial opened: %1 @ %2")
                    .arg(portCombo_->currentText())
                    .arg(baudCombo_->currentText()));
+    // 新一次连接可能换了雷达/换了配置，之前学到的帧长一律作废。
+    QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
 }
 
 void MainWindow::onDisconnectClicked()
 {
-    serialManager_.close();
+    commandSequencer_.abort();
+    serialManager_->close();
     logMessage(QStringLiteral("Serial closed."));
 }
 
@@ -244,20 +516,45 @@ void MainWindow::loadCommandsFromFile()
     if (filePath.isEmpty()) {
         return;
     }
+    loadCommandFile(filePath);
+}
 
+bool MainWindow::loadCommandFile(const QString &filePath)
+{
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         QMessageBox::critical(this, QStringLiteral("Open File Failed"), file.errorString());
-        return;
+        return false;
     }
 
     commandList_->clear();
-    sendQueue_.clear();
+    pendingCommands_.clear();
+    commandSequencer_.abort();
     int hexCount = 0;
     int textCount = 0;
+    int frameCount = 0;
+    int pendingDelayMs = 0;
+    int delayCount = 0;
     while (!file.atEnd()) {
         QString line = QString::fromUtf8(file.readLine()).trimmed();
-        if (line.isEmpty() || line.startsWith('#')) {
+        if (line.isEmpty()) {
+            continue;
+        }
+
+        // #delay <ms>：下一条命令发送前等待 <ms> 毫秒。
+        // 官方流程在校准寄存器写完后有 ~125ms 的寄存器生效等待（commond_official.txt 已标注），
+        // 其余命令 0-1ms 连发；用 per-item 标注而不是全局放慢，避免整个序列被拖慢。
+        if (line.startsWith(QStringLiteral("#delay"))) {
+            bool okNum = false;
+            const int ms = line.mid(6).trimmed().toInt(&okNum);
+            if (okNum && ms >= 0) {
+                pendingDelayMs = ms;
+                ++delayCount;
+            }
+            continue;
+        }
+
+        if (line.startsWith('#')) {
             continue;
         }
 
@@ -288,21 +585,36 @@ void MainWindow::loadCommandsFromFile()
             ++textCount;
         }
 
-        auto *item = new QListWidgetItem(line);
-        item->setData(Qt::UserRole, raw);
-        commandList_->addItem(item);
-        sendQueue_.enqueue(raw);
+        auto *listItem = new QListWidgetItem(line);
+        listItem->setData(Qt::UserRole, raw);
+        commandList_->addItem(listItem);
+
+        CommandSequencer::Item cmd;
+        cmd.bytes = raw;
+        cmd.label = describeCommandFrame(raw);
+        cmd.expectAck = isRadarCommandFrame(raw);
+        cmd.preDelayMs = pendingDelayMs;
+        pendingDelayMs = 0;
+        if (cmd.expectAck) {
+            ++frameCount;
+        }
+        pendingCommands_.append(cmd);
     }
 
-    logMessage(QStringLiteral("[Serial] 命令加载完成，队列长度: %1, hex: %2, text: %3")
-                   .arg(sendQueue_.size())
-                   .arg(hexCount)
-                   .arg(textCount));
+    logMessage(QStringLiteral("[CFG] 命令加载完成（%1），共 %2 条（命令帧 %3，文本 %4，延时标注 %5 处）；"
+                              "点击 \"Send Sequence (ACK)\" 开始逐条下发")
+                   .arg(QDir::toNativeSeparators(filePath))
+                   .arg(pendingCommands_.size())
+                   .arg(frameCount)
+                   .arg(textCount)
+                   .arg(delayCount));
+    Q_UNUSED(hexCount)
+    return true;
 }
 
 void MainWindow::sendSelectedCommand()
 {
-    if (!serialManager_.isOpen()) {
+    if (!serialManager_->isOpen()) {
         QMessageBox::warning(this, QStringLiteral("Serial Not Open"), QStringLiteral("Please connect serial first."));
         return;
     }
@@ -315,7 +627,7 @@ void MainWindow::sendSelectedCommand()
 
     QString err;
     const QByteArray bytes = item->data(Qt::UserRole).toByteArray();
-    if (!serialManager_.sendBytes(bytes, &err)) {
+    if (!serialManager_->sendBytes(bytes, &err)) {
         QMessageBox::critical(this, QStringLiteral("Send Failed"), err);
         return;
     }
@@ -323,33 +635,31 @@ void MainWindow::sendSelectedCommand()
 }
 void MainWindow::stopRadar()
 {
-    if (!serialManager_.isOpen()) {
+    if (!serialManager_->isOpen()) {
         QMessageBox::warning(this, QStringLiteral("Serial Not Open"), QStringLiteral("Please connect serial first."));
         return;
     }
 
-   const QByteArray stopCmd = QByteArray::fromHex("FD FC FB FA 04 00 FF 00 02 00 04 03 02 01");
-    QString err;
-    if (!serialManager_.sendBytes(stopCmd, &err)) {
-        QMessageBox::critical(this, QStringLiteral("Send Failed"), err);
-        return;
-    }
-    logMessage(QStringLiteral("[Serial] 发送停止命令"));
+    // 单条也走锁步序列：官方日志里 OpenCmdMode 第一次经常被数据流冲掉，
+    // 盲发会以为已经停下，实际雷达还在推流。
+    CommandSequencer::Item item;
+    item.bytes = QByteArray::fromHex("FD FC FB FA 04 00 FF 00 02 00 04 03 02 01");
+    item.label = QStringLiteral("OpenCmdMode (停止雷达)");
+    item.expectAck = true;
+    commandSequencer_.start({item});
 }
 void MainWindow::continueRadar()
 {
-    if (!serialManager_.isOpen()) {
+    if (!serialManager_->isOpen()) {
         QMessageBox::warning(this, QStringLiteral("Serial Not Open"), QStringLiteral("Please connect serial first."));
         return;
     }
 
-   const QByteArray continueCmd = QByteArray::fromHex("FD FC FB FA 02 00 FE 00 04 03 02 01");
-    QString err;
-    if (!serialManager_.sendBytes(continueCmd, &err)) {
-        QMessageBox::critical(this, QStringLiteral("Send Failed"), err);
-        return;
-    }
-    logMessage(QStringLiteral("[Serial] 发送继续命令"));
+    CommandSequencer::Item item;
+    item.bytes = QByteArray::fromHex("FD FC FB FA 02 00 FE 00 04 03 02 01");
+    item.label = QStringLiteral("CloseCmdMode (继续雷达)");
+    item.expectAck = true;
+    commandSequencer_.start({item});
 }
 void MainWindow::loadDataFile()
 {
@@ -373,8 +683,8 @@ void MainWindow::loadDataFile()
     }
 
     // 如果串口已连接，先断开以避免冲突
-    if (serialManager_.isOpen()) {
-        serialManager_.close();
+    if (serialManager_->isOpen()) {
+        serialManager_->close();
         logMessage(QStringLiteral("Serial port closed for file processing"));
     }
 
@@ -393,9 +703,11 @@ void MainWindow::processLoadedData()
     }
 
     if (!dataProcessTimer_->isActive()) {
-        // 开始处理
+        // 开始处理：复位解析器清掉上次的半帧；帧长固定 3072，无需重新学习。
         dataSendPos_ = 0;
-        logMessage(QStringLiteral("Starting controlled data processing..."));
+        QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+        logMessage(QStringLiteral("Starting controlled data processing... (parser reset, fixed frame length %1 chirps)")
+                       .arg(RadarProtocol::kChirpsPerFrame));
         dataProcessTimer_->start(10); // 10ms间隔
         processDataButton_->setText(QStringLiteral("Stop Processing"));
     } else {
@@ -428,6 +740,14 @@ void MainWindow::sendNextDataChunk()
 void MainWindow::onSerialDataReceived(const QByteArray &data)
 {
     rxBytesThisSecond_ += data.size();
+    // 只有启动时带 --log-serial 才逐字节落盘，否则推流会迅速把日志撑大
+    LogManager::instance().writeHex(QStringLiteral("RX"), data);
+    // 采集：串口原始字节流式写盘（含命令 ACK 字节，回放时解析器会自动重同步）
+    if (recorder_ && recorder_->isRecording()) {
+        recorder_->onRawSerial(data);
+    }
+    // 先让命令序列挑走 ACK 帧；雷达数据帧（ICLH）不会被识别为响应，继续交给解析器
+    commandSequencer_.onBytesReceived(data);
     emit rawDataArrived(data);
 }
 
@@ -449,29 +769,103 @@ void MainWindow::updateRates()
     framesThisSecond_ = 0;
 }
 
-void MainWindow::processSerialTick()
+void MainWindow::startCommandSequence()
 {
-    if (!serialManager_.isOpen()) {
+    if (!serialManager_->isOpen()) {
+        QMessageBox::warning(this, QStringLiteral("Serial Not Open"),
+                             QStringLiteral("请先打开串口再下发配置。"));
+        return;
+    }
+    if (pendingCommands_.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("No Commands"),
+                                 QStringLiteral("请先加载命令文件。"));
+        return;
+    }
+    for (int i = 0; i < commandList_->count() && i < pendingCommands_.size(); ++i) {
+        if (QListWidgetItem *item = commandList_->item(i)) {
+            item->setText(QStringLiteral("%1. %2").arg(i + 1).arg(
+                QString::fromLatin1(pendingCommands_.at(i).bytes.toHex(' ').toUpper())));
+        }
+    }
+    commandSequencer_.start(pendingCommands_);
+}
+
+void MainWindow::startOfficialConfig()
+{
+    if (!serialManager_->isOpen()) {
+        QMessageBox::warning(this, QStringLiteral("Serial Not Open"),
+                             QStringLiteral("请先打开串口，再执行一键配置。"));
         return;
     }
 
-    if (!sendQueue_.isEmpty()) {
-        const QByteArray data = sendQueue_.dequeue();
-        QString err;
-        if (!serialManager_.sendBytes(data, &err)) {
-            logMessage(QStringLiteral("Send failed: %1").arg(err));
-            return;
+    // commond_official.txt 由官方上位机日志逐帧提取（含 #delay 时序标注），
+    // 构建时复制到运行目录；找不到时再退回源码目录 commond/。
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    QStringList candidates;
+    candidates << QDir(exeDir).filePath(QStringLiteral("commond_official.txt"))
+               << QDir(exeDir).filePath(QStringLiteral("commond/commond_official.txt"));
+    QString path;
+    for (const QString &candidate : candidates) {
+        if (QFile::exists(candidate)) {
+            path = candidate;
+            break;
         }
+    }
+    if (path.isEmpty()) {
+        QMessageBox::critical(this, QStringLiteral("Config File Missing"),
+                              QStringLiteral("未找到 commond_official.txt（官方完整配置序列），"
+                                             "请把它放到程序目录后重试。"));
+        return;
+    }
+
+    if (!loadCommandFile(path)) {
+        return;
+    }
+    logMessage(QStringLiteral("[CFG] 一键配置：使用官方完整序列（7 阶段：命令模式 -> 芯片/接口初始化 -> "
+                              "通道/设备信息 -> 环境寄存器 -> 校准寄存器(含125ms生效等待) -> "
+                              "停止/配置寄存器 -> 数据传输启动）"));
+    startCommandSequence();
+}
+
+void MainWindow::onCommandItemStarted(int index, const QString &label)
+{
+    if (QListWidgetItem *item = commandList_->item(index)) {
+        commandList_->setCurrentItem(item);
+        item->setBackground(QColor(255, 245, 200));
+    }
+    logMessage(QStringLiteral("[CFG] -> #%1 %2").arg(index + 1).arg(label));
+}
+
+void MainWindow::onCommandItemFinished(int index, bool ok, int status, int retries)
+{
+    if (QListWidgetItem *item = commandList_->item(index)) {
+        item->setBackground(ok ? QColor(226, 246, 226) : QColor(255, 225, 225));
+        const QString prefix = ok ? QStringLiteral("[OK] ") : QStringLiteral("[FAIL] ");
+        QString text = item->text();
+        if (text.startsWith(QStringLiteral("[OK] ")) || text.startsWith(QStringLiteral("[FAIL] "))) {
+            text = text.mid(text.indexOf(' ')).trimmed();
+        }
+        item->setText(prefix + text);
+    }
+    if (ok) {
+        logMessage(QStringLiteral("[CFG] <- ACK #%1%2")
+                       .arg(index + 1)
+                       .arg(retries > 0 ? QStringLiteral("（重试 %1 次）").arg(retries) : QString()));
+    } else {
+        logMessage(QStringLiteral("[CFG] <- #%1 %2")
+                       .arg(index + 1)
+                       .arg(status >= 0 ? QStringLiteral("错误码 0x%1").arg(status, 2, 16, QLatin1Char('0'))
+                                        : QStringLiteral("无响应，已跳过")));
     }
 }
 
 void MainWindow::logMessage(const QString &message)
 {
-    const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
-    logText_->append(QStringLiteral("[%1] %2").arg(ts, message));
+    // 落文件 + 显示界面，两件事由 LogManager 一次完成
+    LogManager::instance().write(QStringLiteral("APP"), message);
 }
 
-void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage)
+void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs)
 {
     ++framesThisSecond_;
     lastFramePointCount_ = pointCount;
@@ -479,9 +873,41 @@ void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, const Q
         rdMapLabel_->setPixmap(QPixmap::fromImage(rdImage).scaled(
             rdMapLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
     }
-    if (!xyCloudImage.isNull()) {
-        xyCloudLabel_->setPixmap(QPixmap::fromImage(xyCloudImage).scaled(
-            xyCloudLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+    // 点云不再走 2D 渲染图：pointCloudReady 已直连 PointCloud3DView，
+    // 显示时按 config/radar_pose.json 的位姿把本地坐标映射到全局坐标
+
+    // ---- 摄像头同步显示 ----
+    // frameTimestampMs 是雷达帧完整到达串口时的墙钟时刻。此时该帧已经过
+    // 解析 + DSP（几十到几百毫秒的管线延迟），而摄像头缓冲里保存着同一
+    // 时刻轴上的历史画面 —— 直接取最近邻即可与雷达帧对齐。
+    QImage camImage;
+    QByteArray camJpeg;
+    QSize camJpegSize;
+    bool hasCam = false;
+    qint64 camOffsetMs = 0;
+    if (cameraSync_ && cameraSync_->isRunning()) {
+        camImage = cameraSync_->frameNearest(frameTimestampMs, &camOffsetMs,
+                                              &camJpeg, &camJpegSize);
+        if (!camImage.isNull()) {
+            hasCam = true;
+            cameraLabel_->setPixmap(QPixmap::fromImage(camImage).scaled(
+                cameraLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+            cameraStatusLabel_->setText(
+                QStringLiteral("Cam: sync Δ%1ms (buf %2)")
+                    .arg(camOffsetMs >= 0 ? QStringLiteral("+") + QString::number(camOffsetMs)
+                                          : QString::number(camOffsetMs))
+                    .arg(cameraSync_->bufferedCount()));
+            lastSyncDisplayTsMs_ = QDateTime::currentMSecsSinceEpoch();
+            cameraSyncedMode_ = true;
+        }
+    }
+    lastRadarFrameTsMs_ = frameTimestampMs;
+
+    // ---- 采集：把该帧完整数据（点云/对齐视频）打包送写线程 ----
+    if (recorder_ && recorder_->isRecording()) {
+        recorder_->onRadarFrameProcessed(pointCount, frameTimestampMs,
+                                        camJpeg, camJpegSize.width(), camJpegSize.height(),
+                                        hasCam, camOffsetMs);
     }
 }
 
@@ -493,6 +919,85 @@ void MainWindow::onFrameParsed(const RadarFrame &frame)
     ProcessingWorker *worker = processingWorkers_[nextProcessWorkerIndex_];
     nextProcessWorkerIndex_ = (nextProcessWorkerIndex_ + 1) % processingWorkers_.size();
     QMetaObject::invokeMethod(worker, "enqueueFrame", Qt::QueuedConnection, Q_ARG(RadarFrame, frame));
+}
+
+void MainWindow::refreshCameraList()
+{
+    const QString previous = cameraCombo_->currentText();
+    cameraCombo_->clear();
+    const QStringList names = CameraSyncController::cameraNames();
+    cameraCombo_->addItems(names);
+    if (names.isEmpty()) {
+        cameraCombo_->addItem(QStringLiteral("(no camera)"));
+        cameraStartButton_->setEnabled(false);
+    } else {
+        cameraStartButton_->setEnabled(true);
+        const int idx = cameraCombo_->findText(previous);
+        if (idx >= 0) {
+            cameraCombo_->setCurrentIndex(idx);
+        }
+    }
+}
+
+void MainWindow::onCameraStartClicked()
+{
+    if (cameraSync_->isRunning()) {
+        cameraSync_->stop();
+        cameraStartButton_->setText(QStringLiteral("Start Camera"));
+        cameraStatusLabel_->setText(QStringLiteral("Cam: off"));
+        cameraLabel_->setText(QStringLiteral("Camera (synced)"));
+        cameraSyncedMode_ = false;
+        logMessage(QStringLiteral("[Camera] 摄像头已停止"));
+        return;
+    }
+
+    refreshCameraList(); // 热插拔后重枚举
+    const int idx = cameraCombo_->currentIndex();
+    if (cameraSync_->start(idx)) {
+        cameraStartButton_->setText(QStringLiteral("Stop Camera"));
+        cameraStatusLabel_->setText(QStringLiteral("Cam: starting..."));
+        logMessage(QStringLiteral("[Camera] 摄像头已启动: %1，实际格式: %2（缓冲保留 5 s，"
+                                  "雷达帧到达后按采集时间自动对齐）")
+                       .arg(cameraCombo_->currentText())
+                       .arg(cameraSync_->activeFormatText()));
+    }
+}
+
+void MainWindow::onCameraError(const QString &text)
+{
+    logMessage(QStringLiteral("[Camera] 错误: %1").arg(text));
+    if (cameraSync_ && !cameraSync_->isRunning()) {
+        cameraStartButton_->setText(QStringLiteral("Start Camera"));
+        cameraStatusLabel_->setText(QStringLiteral("Cam: error"));
+    }
+}
+
+void MainWindow::onStartRecordClicked()
+{
+    if (recorder_->isRecording()) {
+        logMessage(QStringLiteral("[采集] 手动提前停止，已采集内容仍然完整落盘"));
+        recorder_->stop();
+        return;
+    }
+
+    if (!serialManager_->isOpen()) {
+        logMessage(QStringLiteral("[采集] 警告：串口未连接，本次只会保存摄像头与空数据帧"));
+    }
+
+    QStringList notes;
+    notes.append(QStringLiteral("串口: %1 @ %2")
+                     .arg(serialManager_->isOpen() ? portCombo_->currentText() : QStringLiteral("(未连接)"))
+                     .arg(baudCombo_->currentText()));
+    if (cameraSync_ && cameraSync_->isRunning()) {
+        notes.append(QStringLiteral("相机格式: %1").arg(cameraSync_->activeFormatText()));
+    } else {
+        notes.append(QStringLiteral("相机: 未开启（本次采集无视频帧）"));
+    }
+
+    const int seconds = captureSecondsSpin_->value();
+    if (recorder_->start(seconds, notes)) {
+        recordButton_->setText(QStringLiteral("Stop Record"));
+    }
 }
 
 void MainWindow::onParserSpeedUpdated(double fps)

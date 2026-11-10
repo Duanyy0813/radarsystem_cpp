@@ -2,95 +2,159 @@
 
 SerialManager::SerialManager(QObject *parent)
     : QObject(parent)
+    // 作为本对象的子对象一起 moveToThread；必须用指针而非值成员，
+    // 否则 QSerialPort 留在创建线程里，readyRead 仍会被 UI 阻塞拖垮。
+    , serial_(new QSerialPort(this))
 {
-    connect(&serial_, &QSerialPort::readyRead, this, &SerialManager::onReadyRead);
-    connect(&serial_, &QSerialPort::errorOccurred, this, &SerialManager::onErrorOccurred);
+    connect(serial_, &QSerialPort::readyRead, this, &SerialManager::onReadyRead);
+    connect(serial_, &QSerialPort::errorOccurred, this, &SerialManager::onErrorOccurred);
 }
+
+SerialManager::~SerialManager() = default;
 
 bool SerialManager::open(const QString &portName, qint32 baudRate, QString *errorMessage)
 {
-    if (serial_.isOpen()) {
-        serial_.close();
+    if (QThread::currentThread() == thread()) {
+        return openImpl(portName, baudRate, errorMessage);
     }
-
-    serial_.setPortName(portName);
-    serial_.setBaudRate(baudRate);
-    serial_.setDataBits(QSerialPort::Data8);
-    serial_.setParity(QSerialPort::NoParity);
-    serial_.setStopBits(QSerialPort::OneStop);
-    serial_.setFlowControl(QSerialPort::NoFlowControl);
-
-    if (!serial_.open(QIODevice::ReadWrite)) {
-        if (errorMessage) {
-            *errorMessage = serial_.errorString();
-        }
-        return false;
+    bool ok = false;
+    QString err;
+    QMetaObject::invokeMethod(this, [this, &portName, baudRate, &ok, &err]() {
+        ok = openImpl(portName, baudRate, &err);
+    }, Qt::BlockingQueuedConnection);
+    if (errorMessage) {
+        *errorMessage = err;
     }
-
-    emit stateChanged(true);
-    return true;
+    return ok;
 }
 
 void SerialManager::close()
 {
-    if (!serial_.isOpen()) {
+    if (QThread::currentThread() == thread()) {
+        closeImpl();
         return;
     }
-    serial_.close();
-    emit stateChanged(false);
+    QMetaObject::invokeMethod(this, [this]() {
+        closeImpl();
+    }, Qt::BlockingQueuedConnection);
 }
 
 bool SerialManager::isOpen() const
 {
-    return serial_.isOpen();
+    // 原子标志：主线程随时可查，不跨线程调 QSerialPort
+    return opened_.load(std::memory_order_acquire);
 }
 
 bool SerialManager::sendLine(const QString &line, QString *errorMessage)
 {
-    if (!serial_.isOpen()) {
-        if (errorMessage) {
-            *errorMessage = QStringLiteral("Serial port is not open");
-        }
-        return false;
-    }
-
     QByteArray bytes = line.toUtf8();
     if (!bytes.endsWith('\n')) {
         bytes.append('\n');
     }
-
-    const qint64 written = serial_.write(bytes);
-    if (written < 0) {
-        if (errorMessage) {
-            *errorMessage = serial_.errorString();
-        }
-        return false;
-    }
-    return true;
+    return sendBytes(bytes, errorMessage);
 }
 
 bool SerialManager::sendBytes(const QByteArray &data, QString *errorMessage)
 {
-    if (!serial_.isOpen()) {
+    if (QThread::currentThread() == thread()) {
+        return sendImpl(data, errorMessage);
+    }
+    bool ok = false;
+    QString err;
+    QMetaObject::invokeMethod(this, [this, data, &ok, &err]() {
+        ok = sendImpl(data, &err);
+    }, Qt::BlockingQueuedConnection);
+    if (errorMessage) {
+        *errorMessage = err;
+    }
+    return ok;
+}
+
+void SerialManager::clearInputBuffer()
+{
+    if (QThread::currentThread() == thread()) {
+        clearInputImpl();
+        return;
+    }
+    QMetaObject::invokeMethod(this, [this]() {
+        clearInputImpl();
+    }, Qt::BlockingQueuedConnection);
+}
+
+// ---- 以下实现只运行在串口线程 ----
+
+bool SerialManager::openImpl(const QString &portName, qint32 baudRate, QString *errorMessage)
+{
+    if (serial_->isOpen()) {
+        serial_->close();
+    }
+
+    serial_->setPortName(portName);
+    serial_->setBaudRate(baudRate);
+    serial_->setDataBits(QSerialPort::Data8);
+    serial_->setParity(QSerialPort::NoParity);
+    serial_->setStopBits(QSerialPort::OneStop);
+    serial_->setFlowControl(QSerialPort::NoFlowControl);
+
+    if (!serial_->open(QIODevice::ReadWrite)) {
+        opened_.store(false, std::memory_order_release);
+        if (errorMessage) {
+            *errorMessage = serial_->errorString();
+        }
+        return false;
+    }
+
+    opened_.store(true, std::memory_order_release);
+    emit stateChanged(true);
+    return true;
+}
+
+void SerialManager::closeImpl()
+{
+    if (!serial_->isOpen()) {
+        opened_.store(false, std::memory_order_release);
+        return;
+    }
+    serial_->close();
+    opened_.store(false, std::memory_order_release);
+    emit stateChanged(false);
+}
+
+bool SerialManager::sendImpl(const QByteArray &bytes, QString *errorMessage)
+{
+    if (!serial_->isOpen()) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Serial port is not open");
         }
         return false;
     }
 
-    const qint64 written = serial_.write(data);
+    const qint64 written = serial_->write(bytes);
     if (written < 0) {
         if (errorMessage) {
-            *errorMessage = serial_.errorString();
+            *errorMessage = serial_->errorString();
         }
         return false;
     }
     return true;
 }
 
+void SerialManager::clearInputImpl()
+{
+    if (!serial_->isOpen()) {
+        return;
+    }
+    // 只清驱动缓冲是不够的：已经读进 Qt 内部缓冲、但 readyRead 还没派发的
+    // 旧 ACK 仍会在下一次事件循环里冒出来，被当成当前命令的响应。
+    // 所以先把 Qt 缓冲掏空丢弃，再清驱动缓冲，再掏一次。
+    serial_->readAll();
+    serial_->clear(QSerialPort::Input);
+    serial_->readAll();
+}
+
 void SerialManager::onReadyRead()
 {
-    const QByteArray data = serial_.readAll();
+    const QByteArray data = serial_->readAll();
     if (!data.isEmpty()) {
         emit dataReceived(data);
     }
@@ -101,5 +165,5 @@ void SerialManager::onErrorOccurred(QSerialPort::SerialPortError error)
     if (error == QSerialPort::NoError) {
         return;
     }
-    emit serialError(serial_.errorString());
+    emit serialError(serial_->errorString());
 }

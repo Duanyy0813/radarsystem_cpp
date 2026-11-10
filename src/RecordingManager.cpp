@@ -1,0 +1,578 @@
+#include "RecordingManager.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+// 小端字节辅助：AVI/BITMAPINFOHEADER 均为小端
+void appendU32(QByteArray &ba, quint32 v)
+{
+    const quint32 le = qToLittleEndian(v);
+    ba.append(reinterpret_cast<const char *>(&le), 4);
+}
+
+void appendU16(QByteArray &ba, quint16 v)
+{
+    const quint16 le = qToLittleEndian(v);
+    ba.append(reinterpret_cast<const char *>(&le), 2);
+}
+
+void appendFourcc(QByteArray &ba, const char *c)
+{
+    ba.append(c, 4);
+}
+
+void patchU32(QFile &file, qint64 pos, quint32 v)
+{
+    if (!file.seek(pos)) {
+        return;
+    }
+    const quint32 le = qToLittleEndian(v);
+    file.write(reinterpret_cast<const char *>(&le), 4);
+}
+} // namespace
+
+// ---------- MjpegAviWriter ----------
+
+bool MjpegAviWriter::open(const QString &path, int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    file_.setFileName(path);
+    if (!file_.open(QIODevice::ReadWrite)) {
+        return false;
+    }
+    width_ = width;
+    height_ = height;
+    frames_ = 0;
+    maxChunkSize_ = 0;
+    firstTsMs_ = -1;
+    lastTsMs_ = -1;
+    fps_ = 10.0;
+    idx_.clear();
+
+    // 固定 224 字节头（布局见头文件常量），回填点先写 0，close() 时补
+    QByteArray h;
+    h.reserve(224);
+    appendFourcc(h, "RIFF");
+    appendU32(h, 0);                       // riffSize（回填）
+    appendFourcc(h, "AVI ");
+    appendFourcc(h, "LIST");
+    appendU32(h, 192);                     // hdrl LIST 尺寸（固定）
+    appendFourcc(h, "hdrl");
+    appendFourcc(h, "avih");
+    appendU32(h, 56);                      // avih 尺寸
+    appendU32(h, 0);                       // dwMicroSecPerFrame（回填）
+    appendU32(h, 0);                       // dwMaxBytesPerSec
+    appendU32(h, 0);                       // dwPaddingGranularity
+    appendU32(h, 0x10);                    // dwFlags = AVIF_HASINDEX
+    appendU32(h, 0);                       // dwTotalFrames（回填）
+    appendU32(h, 0);                       // dwInitialFrames
+    appendU32(h, 1);                       // dwStreams
+    appendU32(h, 0);                       // dwSuggestedBufferSize（回填）
+    appendU32(h, quint32(width_));         // dwWidth
+    appendU32(h, quint32(height_));       // dwHeight
+    for (int i = 0; i < 4; ++i) {
+        appendU32(h, 0);                   // dwReserved[4]
+    }
+    appendFourcc(h, "LIST");
+    appendU32(h, 116);                     // strl LIST 尺寸（固定）
+    appendFourcc(h, "strl");
+    appendFourcc(h, "strh");
+    appendU32(h, 56);                      // strh 尺寸
+    appendFourcc(h, "vids");
+    appendFourcc(h, "MJPG");
+    appendU32(h, 0);                       // dwFlags
+    appendU16(h, 0);                       // wPriority
+    appendU16(h, 0);                       // wLanguage
+    appendU32(h, 0);                       // dwInitialFrames
+    appendU32(h, 1000);                    // dwScale（回填，fps = rate/scale）
+    appendU32(h, 0);                       // dwRate（回填）
+    appendU32(h, 0);                       // dwStart
+    appendU32(h, 0);                       // dwLength（回填 = 帧数）
+    appendU32(h, 0);                       // dwSuggestedBufferSize（回填）
+    appendU32(h, 0xFFFFFFFF);              // dwQuality
+    appendU32(h, 0);                       // dwSampleSize
+    appendU16(h, 0);                       // rcFrame left
+    appendU16(h, 0);                       // rcFrame top
+    appendU16(h, quint16(width_));         // rcFrame right
+    appendU16(h, quint16(height_));        // rcFrame bottom
+    appendFourcc(h, "strf");
+    appendU32(h, 40);                      // BITMAPINFOHEADER 尺寸
+    appendU32(h, 40);                      // biSize
+    appendU32(h, quint32(width_));         // biWidth
+    appendU32(h, quint32(height_));        // biHeight
+    appendU16(h, 1);                       // biPlanes
+    appendU16(h, 24);                      // biBitCount
+    appendFourcc(h, "MJPG");               // biCompression
+    appendU32(h, quint32(width_) * quint32(height_) * 3); // biSizeImage
+    appendU32(h, 0);                       // biXPelsPerMeter
+    appendU32(h, 0);                       // biYPelsPerMeter
+    appendU32(h, 0);                       // biClrUsed
+    appendU32(h, 0);                       // biClrImportant
+    appendFourcc(h, "LIST");
+    appendU32(h, 0);                       // movi LIST 尺寸（回填）
+    appendFourcc(h, "movi");
+    Q_ASSERT(h.size() == 224);
+    return file_.write(h) == h.size();
+}
+
+int MjpegAviWriter::addFrame(const QByteArray &jpeg, qint64 tsMs)
+{
+    // JPEG 字节流直接入 AVI：不解码、不重编码，保持摄像头采集的原始分辨率
+    if (!file_.isOpen() || jpeg.size() < 2
+        || quint8(jpeg[0]) != 0xFF || quint8(jpeg[1]) != 0xD8) { // SOI 校验
+        return -1;
+    }
+
+    const qint64 chunkFourccPos = file_.pos();
+    QByteArray hdr;
+    hdr.reserve(8);
+    appendFourcc(hdr, "00dc");
+    appendU32(hdr, quint32(jpeg.size()));
+    file_.write(hdr);
+    file_.write(jpeg);
+    if (jpeg.size() & 1) {
+        file_.write("\0", 1); // chunk 必须偶数对齐
+    }
+
+    idx_.append({quint32(chunkFourccPos - kMoviFourccPos), quint32(jpeg.size())});
+    maxChunkSize_ = qMax(maxChunkSize_, quint32(jpeg.size()));
+    if (firstTsMs_ < 0) {
+        firstTsMs_ = tsMs;
+    }
+    lastTsMs_ = tsMs;
+    return frames_++;
+}
+
+bool MjpegAviWriter::close()
+{
+    if (!file_.isOpen()) {
+        return true;
+    }
+    if (frames_ == 0) {
+        file_.close();
+        file_.remove(); // 没有视频帧，不产出空视频
+        return true;
+    }
+
+    if (frames_ >= 2 && lastTsMs_ > firstTsMs_) {
+        fps_ = (frames_ - 1) * 1000.0 / double(lastTsMs_ - firstTsMs_);
+    }
+    fps_ = std::clamp(fps_, 1.0, 120.0);
+    const quint32 rate = quint32(std::lround(fps_ * 1000.0));
+    const quint32 microSecPerFrame = quint32(std::lround(1.0e6 / fps_));
+
+    // movi LIST 尺寸 = 'movi' fourcc + 全部帧 chunk（含奇数补齐字节）
+    const qint64 moviEnd = file_.pos();
+    const quint32 moviSize = quint32(moviEnd - kMoviFourccPos);
+    patchU32(file_, kMoviListSizePos, moviSize);
+
+    patchU32(file_, kAvihMicroSecPerFramePos, microSecPerFrame);
+    patchU32(file_, kAvihTotalFramesPos, quint32(frames_));
+    patchU32(file_, kAvihSuggestedBufferPos, maxChunkSize_ + 8);
+    patchU32(file_, kStrhScalePos, 1000);
+    patchU32(file_, kStrhRatePos, rate);
+    patchU32(file_, kStrhLengthPos, quint32(frames_));
+    patchU32(file_, kStrhSuggestedBufferPos, maxChunkSize_ + 8);
+
+    // idx1 索引（表项偏移相对 'movi' fourcc 起点）
+    file_.seek(moviEnd);
+    QByteArray idx;
+    idx.reserve(8 + idx_.size() * 16);
+    appendFourcc(idx, "idx1");
+    appendU32(idx, quint32(idx_.size() * 16));
+    for (const IdxEntry &e : idx_) {
+        appendFourcc(idx, "00dc");
+        appendU32(idx, 0x10); // AVIIF_KEYFRAME，MJPEG 全关键帧
+        appendU32(idx, e.offset);
+        appendU32(idx, e.size);
+    }
+    file_.write(idx);
+
+    // RIFF 总尺寸（写完 idx1 后即最终文件尺寸）
+    patchU32(file_, kRiffSizePos, quint32(file_.size() - 8));
+
+    file_.flush();
+    file_.close();
+    return true;
+}
+
+// ---------- RecordingWriter ----------
+
+bool RecordingWriter::start(const QString &dirPath)
+{
+    dirPath_ = dirPath;
+    framesSaved_ = 0;
+    video_.close(); // 上一次采集残留（正常为已关闭状态）
+
+    QDir dir(dirPath_);
+    if (!dir.mkpath(QStringLiteral("."))) {
+        emit ioError(QStringLiteral("无法创建采集目录: %1").arg(dirPath_));
+        return false;
+    }
+
+    framesCsv_.setFileName(dir.filePath(QStringLiteral("frames.csv")));
+    if (!framesCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        emit ioError(QStringLiteral("无法创建 frames.csv: %1").arg(framesCsv_.errorString()));
+        return false;
+    }
+    framesCsv_.write("index,sequence,radarTsMs,camTsMs,camOffsetMs,camFrameIdx,"
+                     "pointCount,chirpCount,sampleCount\n");
+
+    pointsJsonl_.setFileName(dir.filePath(QStringLiteral("points.jsonl")));
+    if (!pointsJsonl_.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        emit ioError(QStringLiteral("无法创建 points.jsonl: %1").arg(pointsJsonl_.errorString()));
+        return false;
+    }
+    return true;
+}
+
+void RecordingWriter::saveBundle(const RecordBundle &b)
+{
+    if (!framesCsv_.isOpen()) {
+        return;
+    }
+
+    QDir dir(dirPath_);
+
+    // 视频帧 -> camera.avi（首帧打开文件并定分辨率）
+    QString camFrameIdx;
+    if (b.hasCam && !b.camJpeg.isEmpty()) {
+        if (!video_.isOpen()
+            && !video_.open(dir.filePath(QStringLiteral("camera.avi")),
+                            b.camWidth, b.camHeight)) {
+            emit ioError(QStringLiteral("无法创建 camera.avi"));
+        }
+        if (video_.isOpen()) {
+            const int idx = video_.addFrame(b.camJpeg, b.radarTsMs + b.camOffsetMs);
+            if (idx >= 0) {
+                camFrameIdx = QString::number(idx);
+            }
+        }
+    }
+
+    // 点云 JSON Lines：一行 = 一帧的点云
+    if (pointsJsonl_.isOpen()) {
+        QJsonObject line;
+        line[QStringLiteral("index")] = b.index;
+        line[QStringLiteral("sequence")] = qint64(b.sequence);
+        line[QStringLiteral("radarTsMs")] = b.radarTsMs;
+        line[QStringLiteral("pointCount")] = b.pointCount;
+        line[QStringLiteral("chirpCount")] = b.chirpCount;
+        line[QStringLiteral("sampleCount")] = b.sampleCount;
+        QJsonArray pts;
+        for (const PointCloudPoint &p : b.points) {
+            QJsonObject o;
+            o[QStringLiteral("x")] = double(p.x);
+            o[QStringLiteral("y")] = double(p.y);
+            o[QStringLiteral("z")] = double(p.z);
+            o[QStringLiteral("velocity")] = double(p.velocity);
+            o[QStringLiteral("intensity")] = double(p.intensity);
+            o[QStringLiteral("rangeBin")] = p.rangeBin;
+            o[QStringLiteral("dopplerBin")] = p.dopplerBin;
+            pts.append(o);
+        }
+        line[QStringLiteral("points")] = pts;
+        pointsJsonl_.write(QJsonDocument(line).toJson(QJsonDocument::Compact));
+        pointsJsonl_.write("\n");
+    }
+
+    const bool hasCamRow = !camFrameIdx.isEmpty();
+    framesCsv_.write(QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9\n")
+                         .arg(b.index)
+                         .arg(b.sequence)
+                         .arg(b.radarTsMs)
+                         .arg(hasCamRow ? QString::number(b.radarTsMs + b.camOffsetMs)
+                                        : QString())
+                         .arg(hasCamRow ? QString::number(b.camOffsetMs) : QString())
+                         .arg(camFrameIdx)
+                         .arg(b.pointCount)
+                         .arg(b.chirpCount)
+                         .arg(b.sampleCount)
+                         .toUtf8());
+    ++framesSaved_;
+}
+
+void RecordingWriter::finish(const QJsonObject &meta)
+{
+    framesCsv_.close();
+    pointsJsonl_.close();
+    video_.close();
+
+    QJsonObject root = meta;
+    root[QStringLiteral("framesSaved")] = framesSaved_;
+
+    // 点云格式说明
+    QJsonObject cloudInfo;
+    cloudInfo[QStringLiteral("file")] = QStringLiteral("points.jsonl");
+    cloudInfo[QStringLiteral("format")] = QStringLiteral(
+        "JSON Lines: one JSON object per line = one frame's point cloud");
+    root[QStringLiteral("pointCloud")] = cloudInfo;
+
+    // 视频信息（无帧则不写字段）
+    if (video_.frameCount() > 0) {
+        QJsonObject v;
+        v[QStringLiteral("file")] = QStringLiteral("camera.avi");
+        v[QStringLiteral("codec")] = QStringLiteral("MJPEG");
+        v[QStringLiteral("frames")] = video_.frameCount();
+        v[QStringLiteral("fps")] = video_.fps();
+        v[QStringLiteral("width")] = video_.width();
+        v[QStringLiteral("height")] = video_.height();
+        v[QStringLiteral("frameMapping")] = QStringLiteral(
+            "frames.csv 的 camFrameIdx 列 = 该雷达帧对应 video 中的帧序号");
+        root[QStringLiteral("video")] = v;
+    }
+
+    QFile metaFile(QDir(dirPath_).filePath(QStringLiteral("metadata.json")));
+    if (metaFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        metaFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        metaFile.close();
+    }
+
+    emit finished(dirPath_, framesSaved_);
+}
+
+// ---------- RecordingManager ----------
+
+RecordingManager::RecordingManager(QObject *parent)
+    : QObject(parent)
+{
+    qRegisterMetaType<RecordBundle>("RecordBundle");
+
+    expireTimer_.setSingleShot(true);
+    connect(&expireTimer_, &QTimer::timeout, this, [this]() { finalize(); });
+
+    ticker_.setInterval(1000);
+    connect(&ticker_, &QTimer::timeout, this, &RecordingManager::onSecondTick);
+}
+
+RecordingManager::~RecordingManager()
+{
+    if (recording_) {
+        finalize();
+    }
+}
+
+bool RecordingManager::isRecording() const
+{
+    return recording_;
+}
+
+bool RecordingManager::start(int durationSec, const QStringList &metaNotes)
+{
+    if (recording_) {
+        return false;
+    }
+    if (durationSec <= 0) {
+        emit statusChanged(QStringLiteral("采集时长必须大于 0 秒"));
+        return false;
+    }
+
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString stamp = now.toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
+    const QDir base(QCoreApplication::applicationDirPath() + QStringLiteral("/captures"));
+    dirPath_ = base.filePath(QStringLiteral("capture_%1").arg(stamp));
+    metaNotes_ = metaNotes;
+
+    // 写线程
+    writer_ = new RecordingWriter();
+    writer_->moveToThread(&writerThread_);
+    connect(this, &RecordingManager::bundleReady,
+            writer_, &RecordingWriter::saveBundle, Qt::QueuedConnection);
+    connect(this, &RecordingManager::writerFinishRequested,
+            writer_, &RecordingWriter::finish, Qt::QueuedConnection);
+    connect(writer_, &RecordingWriter::finished,
+            this, &RecordingManager::onWriterFinished, Qt::QueuedConnection);
+    connect(writer_, &RecordingWriter::ioError, this, [this](const QString &text) {
+        emit statusChanged(QStringLiteral("[采集] 写入错误: %1").arg(text));
+    });
+    connect(&writerThread_, &QThread::finished, writer_, &QObject::deleteLater);
+    writerThread_.start();
+
+    // 跨线程调用 start（写线程事件循环已启动，阻塞等待返回值）
+    bool writerOk = false;
+    QMetaObject::invokeMethod(writer_, "start", Qt::BlockingQueuedConnection,
+                              Q_RETURN_ARG(bool, writerOk),
+                              Q_ARG(QString, dirPath_));
+    if (!writerOk) {
+        // start 在主线程直接调（写线程还没喂过事件，无竞争）；
+        // 失败则不进入采集状态
+        writerThread_.quit();
+        writerThread_.wait();
+        writer_ = nullptr;
+        return false;
+    }
+
+    // 串口原始字节
+    rawBytes_ = 0;
+    rawFile_.setFileName(QDir(dirPath_).filePath(QStringLiteral("raw_serial.dat")));
+    if (!rawFile_.open(QIODevice::WriteOnly)) {
+        emit statusChanged(QStringLiteral("[采集] 无法创建 raw_serial.dat: %1")
+                                .arg(rawFile_.errorString()));
+        writerThread_.quit();
+        writerThread_.wait();
+        writer_ = nullptr;
+        return false;
+    }
+
+    pendingCloudByTs_.clear();
+    bundlesSent_ = 0;
+    startedAt_ = now;
+    expireAt_ = now.addSecs(durationSec);
+    recording_ = true;
+
+    expireTimer_.start(qMax(1, durationSec) * 1000);
+    ticker_.start();
+
+    emit statusChanged(QStringLiteral("[采集] 开始：时长 %1 s，目录 %2")
+                           .arg(durationSec)
+                           .arg(QDir::toNativeSeparators(dirPath_)));
+    return true;
+}
+
+void RecordingManager::stop()
+{
+    if (recording_) {
+        finalize();
+    }
+}
+
+void RecordingManager::onRawSerial(const QByteArray &data)
+{
+    if (!recording_ || !rawFile_.isOpen() || data.isEmpty()) {
+        return;
+    }
+    rawFile_.write(data);
+    const qint64 before = rawBytes_;
+    rawBytes_ += data.size();
+    // 每跨过 1 MB 边界 flush 一次，崩溃时最多丢尾部 1 MB
+    if ((before >> 20) != (rawBytes_ >> 20)) {
+        rawFile_.flush();
+    }
+}
+
+void RecordingManager::pruneStalePending()
+{
+    // 清掉明显配不上对的陈旧项（正常配对延迟 < 1s；10s 兜底防泄漏）
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - kPairTimeoutMs;
+    for (auto it = pendingCloudByTs_.begin(); it != pendingCloudByTs_.end();) {
+        if (it.key() < cutoff) {
+            it = pendingCloudByTs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void RecordingManager::onPointCloudReady(const PointCloudFrame &frame)
+{
+    if (!recording_) {
+        return;
+    }
+    const qint64 ts = frame.timestamp.toMSecsSinceEpoch();
+    pendingCloudByTs_.insert(ts, frame);
+    if (pendingCloudByTs_.size() > 8) {
+        pruneStalePending();
+    }
+}
+
+void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
+                                             const QByteArray &camJpeg,
+                                             int camWidth, int camHeight,
+                                             bool hasCam, qint64 camOffsetMs)
+{
+    if (!recording_) {
+        return;
+    }
+
+    RecordBundle bundle;
+    bundle.index = bundlesSent_;
+    bundle.radarTsMs = frameTsMs;
+    bundle.camJpeg = camJpeg;
+    bundle.camWidth = camWidth;
+    bundle.camHeight = camHeight;
+    bundle.hasCam = hasCam;
+    bundle.camOffsetMs = camOffsetMs;
+    bundle.pointCount = pointCount;
+
+    // 配对点云（pointCloudReady 携带完整 points/sequence/chirp）
+    const auto it = pendingCloudByTs_.find(frameTsMs);
+    if (it != pendingCloudByTs_.end()) {
+        bundle.sequence = it->sequence;
+        bundle.chirpCount = it->chirpCount;
+        bundle.sampleCount = it->sampleCount;
+        bundle.points = it->points;
+        pendingCloudByTs_.erase(it);
+    }
+
+    ++bundlesSent_;
+    emit bundleReady(bundle);
+
+    // 已经收到的时间超过窗口，提前收尾（数据流可能比定时器快）
+    if (QDateTime::currentDateTime() >= expireAt_) {
+        finalize();
+    }
+}
+
+void RecordingManager::onSecondTick()
+{
+    if (!recording_) {
+        return;
+    }
+    const qint64 remainMs = QDateTime::currentDateTime().msecsTo(expireAt_);
+    const double rawMB = rawBytes_ / (1024.0 * 1024.0);
+    emit statusChanged(QStringLiteral("[采集] 剩余 %1 s | 已存 %2 帧 | 原始 %3 MB")
+                           .arg(qMax<qint64>(0, remainMs / 1000))
+                           .arg(bundlesSent_)
+                           .arg(rawMB, 0, 'f', 2));
+}
+
+void RecordingManager::finalize()
+{
+    if (!recording_) {
+        return;
+    }
+    recording_ = false;
+    expireTimer_.stop();
+    ticker_.stop();
+
+    // 串口原始字节收尾（主线程）
+    rawFile_.flush();
+    rawFile_.close();
+
+    const double actualSec = startedAt_.msecsTo(QDateTime::currentDateTime()) / 1000.0;
+
+    QJsonObject meta;
+    meta[QStringLiteral("startTime")] = startedAt_.toString(Qt::ISODateWithMs);
+    meta[QStringLiteral("actualDurationSec")] = actualSec;
+    meta[QStringLiteral("rawSerialBytes")] = qint64(rawBytes_);
+    meta[QStringLiteral("rawSerialFile")] = QStringLiteral("raw_serial.dat");
+    QStringList notes = metaNotes_;
+    notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
+                                "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
+    notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
+                                "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));
+    meta[QStringLiteral("notes")] = QJsonArray::fromStringList(notes);
+
+    // 让写线程收尾（排队）；实际原始字节数此时已知，一并写入 metadata
+    emit writerFinishRequested(meta);
+    pendingCloudByTs_.clear();
+}
+
+void RecordingManager::onWriterFinished(const QString &dirPath, int framesSaved)
+{
+    writerThread_.quit();
+    writerThread_.wait();
+    writer_ = nullptr;
+
+    emit recordingFinished(dirPath, framesSaved, rawBytes_);
+}

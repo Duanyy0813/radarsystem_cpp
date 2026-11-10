@@ -58,3 +58,25 @@ ui_*.h
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# 每次运行生成的日志（RadarLog_*.txt），不入库
+logs/
+dist/logs/
+captures/
+dist/captures/
+
+# 官方上位机导出的日志
+LogFile_*.txt
+
+# dist 运行时副本：内容与 commond//config/ 下的源文件一致，
+# dist/ 仅跟踪真机调参版 fastcfar.json
+dist/commond_official.txt
+dist/radar_pose.json
+
+# WorkBuddy 工作目录（含记忆/日志，与代码仓库无关）
+.workbuddy/
+
+# 排查用的临时脚本与草稿目录（分析 .dat、验证协议用，不属于交付物）
+analyze_dat*.py
+simulate_parser.py
+scratch_*/

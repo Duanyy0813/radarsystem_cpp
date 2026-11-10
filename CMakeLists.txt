@@ -11,7 +11,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets SerialPort Network)
+find_package(Qt6 REQUIRED COMPONENTS Widgets SerialPort Network Multimedia DataVisualization)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
 
@@ -21,6 +21,10 @@ add_executable(RadarSystem
     src/MainWindow.cpp
     src/SerialManager.h
     src/SerialManager.cpp
+    src/CommandSequencer.h
+    src/CommandSequencer.cpp
+    src/LogManager.h
+    src/LogManager.cpp
     src/DataBuffer.h
     src/RadarParser.h
     src/RadarParser.cpp
@@ -29,17 +33,30 @@ add_executable(RadarSystem
     src/ProcessingWorker.h
     src/ProcessingWorker.cpp
     src/PointCloudTypes.h
+    src/RadarPose.h
+    src/RadarPose.cpp
+    src/PointCloud3DView.h
+    src/PointCloud3DView.cpp
     src/TcpPointCloudServer.h
     src/TcpPointCloudServer.cpp
-
+    src/CameraSync.h
+    src/CameraSync.cpp
+    src/RecordingManager.h
+    src/RecordingManager.cpp
 )
 
 configure_file(config/fastcfar.json ${CMAKE_BINARY_DIR}/fastcfar.json COPYONLY)
+# 3D 点云显示的雷达安装位姿（位置 + 朝向）
+configure_file(config/radar_pose.json ${CMAKE_BINARY_DIR}/radar_pose.json COPYONLY)
+# 官方完整配置序列（含 #delay 时序标注），供 "Official Config" 一键加载
+configure_file(commond/commond_official.txt ${CMAKE_BINARY_DIR}/commond_official.txt COPYONLY)
 
 target_link_libraries(RadarSystem
     PRIVATE
         Qt6::Widgets
         Qt6::SerialPort
         Qt6::Network
+        Qt6::Multimedia
+        Qt6::DataVisualization
         PkgConfig::FFTW3
 )

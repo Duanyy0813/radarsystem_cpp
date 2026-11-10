@@ -1,0 +1,137 @@
+#pragma once
+
+#include <QByteArray>
+#include <QImage>
+#include <QMutex>
+#include <QObject>
+#include <QSize>
+#include <QStringList>
+#include <QThread>
+#include <QVector>
+#include <atomic>
+
+class QCamera;
+class QCameraFormat;
+class QMediaCaptureSession;
+class QVideoSink;
+class QVideoFrame;
+
+// 视频帧转换工作对象：QVideoFrame::toImage() 对 1080p 帧要几毫秒，
+// 30fps 全部堆在主线程会持续阻塞 UI 事件循环（界面卡顿的主因）。
+// 本对象 moveToThread 到独立线程，经排队连接收帧，产出两份数据：
+//   - preview：缩到 kStoreWidth 的预览图（UI 显示，省内存）
+//   - jpeg：原始分辨率 JPEG（数据采集合成视频用；MJPEG AVI 直接纳
+//     JPEG 字节，无需解码重编码，全程不损失采集分辨率）
+class CameraFrameConverter : public QObject
+{
+    Q_OBJECT
+
+public slots:
+    // frame 拷贝是浅拷贝（引用共享），跨线程传帧代价可忽略
+    void convert(const QVideoFrame &frame, qint64 tsMs);
+
+signals:
+    void converted(qint64 tsMs, const QImage &preview,
+                   const QByteArray &jpeg, const QSize &imageSize);
+};
+
+// 摄像头采集 + 时间戳环形缓冲。
+//
+// 同步模型（与雷达帧对齐的核心）：
+// - 摄像头帧到达时立刻用系统墙钟打时间戳（QDateTime::currentMSecsSinceEpoch，
+//   与 RadarParser 给雷达帧打的 QDateTime 同源），按时间升序存入环形缓冲。
+// - 雷达帧从串口解析（打戳）到 UI 显示结果之间有处理管线延迟（解析 + DSP，
+//   通常几十到几百毫秒），而摄像头帧几乎实时。
+//   因此 UI 在"处理结果"到达时，用雷达帧的【采集时间戳】去缓冲里找时间上
+//   最接近的摄像头帧 —— 匹配发生在采集时刻轴上，管线延迟被天然抵消。
+// - 频率失配（摄像头 30fps vs 雷达 ~10fps）由最近邻匹配吸收：最坏偏差是
+//   半个摄像头帧周期（~17ms），远小于雷达帧周期。
+//
+// 线程模型：
+// - onVideoFrame（主线程）只打戳 + 判积压，然后把 QVideoFrame 引用投递给
+//   独立线程的 CameraFrameConverter 做 toImage + 缩放；主线程零像素拷贝。
+// - 转换积压超过 kMaxPending 时丢帧（保时间戳语义，宁可少帧不可滞后——
+//   滞后的视频帧对齐到雷达帧会系统性偏移）。
+class CameraSyncController : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit CameraSyncController(QObject *parent = nullptr);
+    ~CameraSyncController() override;
+
+    // 枚举系统摄像头（每次调用重新枚举，支持热插拔后刷新）
+    static QStringList cameraNames();
+
+    // 打开指定索引的摄像头（优先 1920x1080@30fps 格式）；失败返回 false 并发 cameraError
+    bool start(int deviceIndex);
+    void stop();
+    bool isRunning() const;
+
+    // 取与 tsMs（墙钟毫秒）最接近的缓冲帧；offsetMsOut 返回 (帧时间 - tsMs)。
+    // jpegOut/jpegSizeOut（可选）返回该帧的原始分辨率 JPEG 及尺寸（录制用）
+    QImage frameNearest(qint64 tsMs, qint64 *offsetMsOut = nullptr,
+                        QByteArray *jpegOut = nullptr, QSize *jpegSizeOut = nullptr);
+
+    // 缓冲入口：转换线程完成后调这里入库（主线程执行）。
+    // 单独暴露成 public 是为了在无摄像头的机器上对匹配/淘汰逻辑做单元测试。
+    // jpeg/jpegSize 传空表示该帧无全分辨率副本（storeFrame 测试钩子路径）
+    void storeFrame(qint64 tsMs, const QImage &image,
+                     const QByteArray &jpeg = QByteArray(),
+                     const QSize &jpegSize = QSize());
+
+    // 取最新一帧（雷达停流时的实时回退显示）
+    QImage latestFrame(qint64 *tsMsOut = nullptr);
+
+    // 当前缓冲帧数（诊断用）
+    int bufferedCount() const;
+
+    // 启动后实际生效的采集格式描述（诊断/日志用）
+    QString activeFormatText() const;
+
+signals:
+    // 每收到一帧入缓冲后发一次
+    void frameCaptured(qint64 tsMs);
+    void cameraError(const QString &text);
+    void cameraInfo(const QString &text);
+    // 内部：主线程 -> 转换线程
+    void convertRequested(const QVideoFrame &frame, qint64 tsMs);
+
+private slots:
+    void onVideoFrame(const QVideoFrame &frame);
+    void onConverted(qint64 tsMs, const QImage &preview,
+                     const QByteArray &jpeg, const QSize &imageSize);
+
+private:
+    void pruneLocked();
+
+    QCamera *camera_ = nullptr;
+    QMediaCaptureSession *session_ = nullptr;
+    QVideoSink *sink_ = nullptr;
+    QThread convertThread_;
+    CameraFrameConverter *converter_ = nullptr;
+
+    struct Entry
+    {
+        qint64 tsMs = 0;
+        QImage image;        // kStoreWidth 宽的预览（UI 显示）
+        QByteArray jpeg;     // 原始分辨率 JPEG（录制合成视频用；空=无）
+        QSize jpegSize;
+    };
+    // 共享给 UI 线程读取：onVideoFrame 与 UI 都在主线程，但加锁保险
+    QVector<Entry> buffer_; // 时间升序
+    mutable QMutex mutex_;
+    int framesStored_ = 0;       // 启动以来累计入库帧数（诊断）
+    std::atomic<int> pending_{0}; // 已投递未完成转换的帧数（积压控制）
+    qint64 droppedByBacklog_ = 0; // 因积压丢弃的帧数
+    QString activeFormatText_;
+
+    // 缓冲上限：按时间（秒）与数量双重限制
+    static constexpr qint64 kMaxAgeMs = 5000;
+    static constexpr int kMaxFrames = 450;   // 5 s @ 30fps 有余量
+    // 入库预览图缩放宽度：显示区域只有几百像素；全分辨率以 JPEG 形式存
+    // 每帧约 200KB（5 s 仅 ~30MB），不占大头
+    static constexpr int kStoreWidth = 640;
+    // 转换积压上限：超过即丢帧。30fps 下允许 ~100ms 的转换滞后
+    static constexpr int kMaxPending = 3;
+};

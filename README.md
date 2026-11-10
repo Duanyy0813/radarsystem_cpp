@@ -9,6 +9,225 @@ This project provides a C++/Qt skeleton for:
 - Displaying receive/processing rates in UI
 - Broadcasting each processed point-cloud frame through TCP
 
+## 配置命令下发（ACK 锁步）
+
+命令文件（`commond/*.txt`）每行一条完整命令帧，`Send Sequence (ACK)` 按下面的规则逐条下发：
+
+- **发一条、等一条 ACK**：只有收到该命令的响应帧才发下一条，不再依赖固定定时器。
+- 响应帧格式：`FD FC FB FA | len(2,LE) | cmdLow, 0x01, status | 04 03 02 01`，
+  `status == 0` 为成功，非 0 是雷达返回的错误码。
+- **超时重发**：`timeout` 内没有 ACK 就先清空串口接收缓存再重发（最多 3 次）。
+  这一步是必须的：雷达处于推流状态时，第一条 `OpenCmdMode` 的响应会被数据流淹没，
+  官方上位机同样是「清 12 KB 缓存后重发」才成功。
+- **每条命令发送前都清残留**：协议没有序号，`0x0001`（寄存器块写）在一份命令文件里出现
+  十几次。若上一条的迟到 ACK 被当成本条的结果，之后每条都会错位一格，界面却全部显示
+  `[OK]`，雷达实际拿到的配置是错的。所以发送前必须清空软件缓冲与驱动缓冲。
+- **错误码也重试**：雷达返回非 0 错误码（例如 `SetRxChannelBit(0x0020)` 的 `0001`）
+  意味着这条寄存器没写进去。寄存器没写进去数据流照样会启动，但波形/通道参数是旧的，
+  表现就是「雷达启动了、结果不对」。因此所有命令的错误码都会清缓存、等 `retryDelay`
+  （默认 60 ms）后重发，最多 3 次；仍失败才标记并跳过。
+  `0x00FF`/`0x00FE`（进/出命令模式）失败时后续写入全部白做，日志会单独标注。
+- 结束时会打印 `成功/失败（错误码 N 条，无响应 M 条）` 汇总，并逐条列出仍然失败的命令。
+- 命令帧的判定与解析在 `src/CommandSequencer.*`，与串口解耦，只通过
+  `writeRequested` / `drainRequested` 信号交互，可单独做单元测试。
+- **读命令内容直接进日志**：`ReadVersion(0x0000)` / `ReadModuleName(0x0005)` /
+  `ReadSerialNumber(0x0011)` 的响应负载（`[保留 00][len(2,LE)][ASCII]`）会解码显示，
+  例如 `[CFG] 雷达版本: M1_D.6.4_P`、`[CFG] 模块名称: AD05(C)`。
+
+## 一键完整配置（Official Config）
+
+`Official Config (一键配置)` 按钮等价于官方上位机的 Start：加载随程序分发的
+`commond_official.txt` 并立即按锁步 + 时序下发。该文件是从官方日志
+`LogFile_2026_11_10_19_29_24.txt` **逐帧提取**的 42 条命令（与 `commond.txt` 字节相同，
+但去掉了重复的 `OpenCmdMode`，并补上了时序标注）。
+
+官方流程共 7 个阶段：
+
+```
+1. OpenCmdMode 进入命令模式
+2. 芯片/接口初始化: SetChipCount/ChipAddress/InterfaceType/I2CBaudrate/CascadingMode/
+   MCUDSRate/RegisterBitType/MCUDataWrapper/SPIProtocolMode/SPIChannels/LVDSChannels
+3. 通道与设备信息: SetRxChannelBit(此固件固定返回 0001, 官方同样失败, 不影响)/
+   ReadVersion/ReadSerialNumber/ReadModuleName
+4. 芯片环境寄存器 seg=0, 62 条, 写两遍 (0x26 初值 / 0x24 修正值)
+5. 调制校准寄存器 seg=16, 60 条, 写两遍; ★每次写完后官方等 125ms 让寄存器生效
+6. 停止寄存器 seg=1 (9 条 × 2 遍) + 配置寄存器 seg=2 (143 条 × 2 遍, 分块)
+7. PrepareDataTransfer + 启动寄存器 seg=3 (8 条 × 2 遍) + CloseCmdMode → 开始推流
+```
+
+时序要点（对齐官方抓包）：
+
+- 两处 **125 ms 等待**都在校准寄存器之后（`30.306→30.431`、`30.431→30.555`），
+  其余命令 0–1 ms 连发。用命令文件里的 `#delay 125` 行标注，
+  `CommandSequencer::Item::preDelayMs` 按条生效，不影响其它命令的速度。
+- 官方串口固定 **256000** 波特率，界面默认值已对齐（USB CDC 口会忽略波特率，
+  但普通串口必须一致）。
+- `commond.txt` 与官方序列逐字节比对**完全一致**（42 条对齐后 0 处差异），
+  寄存器值本身没有问题；如果配置后结果仍不对，方向应放在数据侧而不是命令侧。
+
+生成方式：`python gen_official_cmds.py`（从官方日志重新提取，含 `#delay` 标注）。
+
+## 固定帧长（3072 chirps）
+
+雷达每帧固定为 `128 doppler × 24 virtual-Rx = 3072` 个 chirp、每 chirp 128 采样，
+是硬件常量（`RadarProtocol::kChirpsPerFrame`），**不再从数据中学习**：
+
+- `RadarParser` 收到恰好 3072 chirps 的组立即输出，无需等待确认帧；chirp 数
+  凑不齐 3072 的组（中途接入的半帧、链路丢包、frameNum 跳变）直接丢弃。
+- `ProcessingWorker` 的 `geometryFor(frame)` 使用固定几何：
+  `dopplerBins = 128`、`rangeBins = sampleCount`、`rangeFft = 2 × sampleCount`。
+- 串口连接、命令序列结束、加载 `.dat` 回放三处仍会调用
+  `ParseWorker::resetParser()`，目的是清掉配置阶段的 ACK 字节和半帧，
+  与帧长无关。
+- 日志每 5 秒打印一次统计：`包/尾错/负载错/帧出/帧弃 (chirp / 固定帧长)`。
+  若「帧弃」一直增长而「帧出」为 0，说明链路丢包导致每帧凑不齐 3072。
+
+## 串口专用线程（丢字节的根治方案）
+
+雷达推流速率极高（USB CDC 下 ~10 MB/s），`readyRead → readAll` 必须在驱动
+缓冲溢出前被及时处理。串口对象曾经运行在主线程，3D 点云视图（OpenGL 持续
+渲染）加入后，主线程只要阻塞几毫秒驱动缓冲就溢出丢字节，表现为
+ICLT 尾错风暴、帧永远凑不齐、完全无点云（真机日志显示：无 3D 的会话尾错
+< 40/数百万包，带 3D 的会话尾错 2000+/20 万包）。
+
+- `SerialManager` 现在 `moveToThread` 到专用 `QThread`（`MainWindow` 构造），
+  `QSerialPort` 作为其子对象一并迁移；readyRead 与串口写全部在串口线程。
+- 公开方法可从任意线程调用：跨线程时自动 `BlockingQueuedConnection` 投递，
+  结果与错误信息同步带回；`isOpen()` 读原子标志。
+- `drainRequested → clearInputBuffer` 经排队连接投递到串口线程，与后续
+  写命令的 FIFO 顺序天然保证「先清缓存后发送」。
+
+实测节奏对比（43 条命令）：
+
+| 方式 | 耗时 |
+| --- | --- |
+| 旧：100 ms 定时轮询 | ≈ 4300 ms，且不保证雷达已处理完上一条 |
+| 新：ACK 锁步 | ≈ 200–400 ms（取决于大块寄存器写入的响应时间） |
+
+## 运行日志
+
+每次启动都会新建一个日志文件，退出时写入结束标记：
+
+```
+<exe目录>/logs/RadarLog_2026_11_10_16_43_01.txt
+```
+
+- 文件头记录启动时间、exe 路径、Qt 版本、命令行参数、串口原始记录开关。
+- 每行格式 `[yyyy-MM-dd HH:mm:ss.zzz] [类别] 内容`，类别有
+  `APP`（业务流程）、`CFG`（命令下发与 ACK）、`TX`/`RX`（串口原始字节）、
+  `INFO`/`WARN`/`CRIT`（Qt 自身的 qInfo/qWarning，含 `[CFAR] loaded`、`[RangeProfile]` 等）。
+- 每条写入立即 flush，程序崩溃最多丢最后一行。
+- 单文件上限 128 MB，超过后停止写入并在文件末尾留说明；启动时只保留最近 30 个日志文件。
+- 界面日志与文件同源，不会出现“界面有、文件没有”。
+- exe 目录不可写时（例如装在 Program Files）自动回退到用户 AppData 目录。
+
+**排查串口问题**时用 `RadarSystem.exe --log-serial` 启动，会逐字节记录收发
+（格式 `[TX] 发 (+0) FD FC FB FA ...`，每行 32 字节）。默认关闭，因为
+256000 baud 推流约 25 KB/s，一小时接近 100 MB。
+
+## 摄像头与雷达帧时间对齐
+
+`Camera` 下拉框选择摄像头 → `Start Camera` 打开采集，左侧面板显示与
+当前雷达帧时间对齐的画面。状态标签实时显示对齐情况：`Cam: sync Δ+12ms`
+（同步模式，Δ 为匹配到的摄像头帧与雷达帧采集时刻的偏差）、`Cam: live`
+（实时直通）、`Cam: off`。
+
+同步模型（`src/CameraSync.*`）：
+
+- **同一时钟打戳**：摄像头帧到达即用 `QDateTime::currentMSecsSinceEpoch()`
+  打戳入库；雷达帧由 `RadarParser` 在完整到达时用同一墙钟打戳。
+- **采集时刻轴匹配**：雷达帧从解析到出结果有几十~几百毫秒管线延迟，而摄像头
+  几乎实时。UI 收到处理结果时，拿雷达帧的【采集时间戳】去摄像头缓冲里做
+  最近邻查找——匹配发生在采集时刻轴上，管线延迟被天然抵消。
+- **频率失配**：摄像头 30fps vs 雷达 ~10fps，最近邻匹配的最坏偏差是半个
+  摄像头帧周期（~17ms），远小于雷达帧周期，无需插值。
+- **缓冲管理**：只保留最近 5 秒（双上限：450 帧 / 5 s），旧帧自动淘汰。
+- **回退策略**：雷达帧超过 2 秒未到（未启动 / Stop / 断开）自动退化为
+  实时直通显示，雷达恢复后自动切回同步模式。
+
+已知边界：两路时钟同为本机墙钟，若运行期间系统时间被 NTP 大幅跳变，
+匹配偏差会体现在 `Δ` 标签上（正常情况 ±17ms 以内）。
+
+依赖：`Qt6::Multimedia`（Windows 上摄像头走 WMF 后端插件，播放后端为
+FFmpeg），`dist/` 已随附 `Qt6Multimedia.dll`、`multimedia/` 插件目录及
+FFmpeg 运行库。MSYS2 安装：`pacman -S mingw-w64-ucrt-x86_64-qt6-multimedia
+mingw-w64-ucrt-x86_64-qt6-multimedia-wmf`。
+
+性能与格式：
+
+- **采集格式**：启动时枚举设备支持的格式，打分优先选 `1920x1080 @ 30fps`
+  （帧率权重高于分辨率），并避开 MJPG（`toImage` 要软解码，慢）。选不到
+  1080p 时自动降级到最接近的格式，实际生效值打印在启动日志里
+  （`[Camera] 采集格式: 1920x1080 @ 30fps (NV12)`）。
+- **转换不在主线程**：`QVideoFrame::toImage()` 对 1080p 帧耗时几毫秒，
+  30fps 全部堆在主线程会持续阻塞 UI 事件循环（界面卡顿主因）。帧到达后
+  主线程只打戳，`QVideoFrame` 浅拷贝投递给独立转换线程（缩到 640 宽入库）。
+- **积压丢帧**：转换线程滞后超过 3 帧（~100ms）就丢新帧而不是排队——
+  滞后的视频帧入库会让时间戳语义失真，宁可少一帧。持续丢帧时日志会
+  提示 `转换积压，已丢帧 N`。
+- live 回退直通模式以 ~15fps 刷新面板（面板缩放一帧 ~0.5ms，开销可忽略）。
+
+## 3D 点云显示（雷达位姿 → 全局坐标）
+
+显示区从左到右依次为：**视频（同步对齐）、RD Map、3D 点云**。点云面板基于
+Qt Data Visualization（Q3DScatter）实现（`src/PointCloud3DView.*`），替代原 2D
+XY 渲染图：左键拖拽旋转、滚轮缩放、下拉框切换预设视角、「重载位姿」热加载配置、
+「积累帧数」把最近 N 帧点云叠加显示运动轨迹。
+
+**雷达坐标 → 全局坐标转换**（`src/RadarPose.*`）：点云管线输出的是雷达本地坐标
+（+X 横向、+Y 俯仰、+Z 视轴/距离），显示前按安装位姿映射到全局坐标（右手 XYZ，
++Z 朝上，地面为 Z=0，单位米），配置文件 `<exe>/radar_pose.json`：
+
+```json
+"position": [0.0, 0.0, 3.0],   // 雷达在全局坐标中的安装位置
+"direction": [0.0, 0.0, -1.0], // 视轴朝向（无需单位化），(0,0,-1)=垂直向下照射
+"up": [0.0, 1.0, 0.0]          // 可选：滚转参考（本地 +Y 尽量贴近该方向）
+```
+
+例：吊顶安装 `position=(0,0,3)`、`direction=(0,0,-1)` 时，2 米处回波显示在
+高度 1 m 的正确位置；桌面水平朝向则用 `position=(0,0,0), direction=(0,0,1)`。
+绕视轴的滚转（吊顶下横向轴落在全局 -X 还是 +X）由 `up` 或 `lateral` 调整。
+3D 场景中雷达安装位置以**红色标记点**绘制；全局高度 Z<0（地面以下）的点视为
+穿地幽灵点滤除，仅影响显示，点云数据/TCP JSON 输出仍是雷达本地坐标。
+
+部署注意：运行需要 `Qt6DataVisualization.dll` 与 `Qt6OpenGL.dll`（dist 已包含）。
+
+## 定时数据采集
+
+`Capture` 输入框指定时长（秒，默认 5），点 `Record` 开始；到时自动收尾，
+中途再点一次（按钮变 `Stop Record`）可提前停止，已采集内容同样完整落盘。
+状态标签实时显示剩余秒数 / 已存帧数 / 原始数据量。
+
+每次采集生成一个目录 `<exe>/captures/capture_<时间>/`：
+
+```
+raw_serial.dat         录制窗口内的串口原始字节（含 ICLH 帧，可用 Load Data 回放）
+frames.csv             每帧索引/时间戳/视频对齐偏差/点数（一行一帧）
+points.jsonl           点云（JSON Lines，一行 = 一帧的点云，含每点 x,y,z,velocity,
+                       intensity,rangeBin,dopplerBin 与帧级 sequence/时间戳）
+camera.avi             全部视频帧合成的 MJPEG AVI 视频（相机未开启则无此文件），
+                       分辨率与摄像头采集格式一致（如 1920x1080）；
+                       frames.csv 的 camFrameIdx 列 = 该雷达帧在视频中的帧序号
+metadata.json          采集元信息（时长、帧数、原始字节数、视频格式说明）
+```
+
+设计要点（`src/RecordingManager.*`）：
+
+- **原始字节流式落盘**：主线程直接追加 `raw_serial.dat`（写入小、开销可忽略），
+  每 1 MB flush 一次，回放兼容现有 `Load Data` 链路。
+- **其余产物走独立写线程**：JSONL 与视频追加全在主线程会重新引入卡顿。
+  主线程只做配对和打包（`QByteArray` 浅拷贝），`RecordingWriter` 在写线程
+  串行保存所有帧数据与 `frames.csv`，收尾时写 `metadata.json`。
+- **帧配对**：`pointCloudReady`（点云）与 `frameProcessed`（结果）对同一帧
+  用相同时间戳先后到达，按时间戳哈希配对；多处理线程乱序完成不受影响。
+- **视频零转码、原始分辨率**：摄像头帧在转换线程即编码为原始分辨率 JPEG
+  （q90）存入同步缓冲，录制时该 JPEG 字节流直接追加进 `camera.avi`
+  （纯 Qt 实现的 MJPEG AVI，无外部依赖），不解码不重编码、不经缩放，
+  视频清晰度与摄像头采集分辨率完全一致；收尾时按首末帧时间戳回填实测帧率。
+  保存的视频帧与界面同步显示是同一帧（最近邻匹配），`camOffsetMs` 列记录
+  二者的时间偏差，空表示采集时相机未开启。
+- 注意：`raw_serial.dat` 只覆盖串口实时流；`Load Data` 回放过程不会被录制。
+
 ## Build (MSYS2 UCRT64)
 
 Run these commands inside **MSYS2 UCRT64 shell**:
@@ -36,10 +255,28 @@ cmake --build build
 
 ## Fast CFAR Config
 
-- `fastcfar` 当前使用 OS-CFAR，保护单元、训练单元、阶次和门限倍率从外部 `fastcfar.json` 加载。
+- 检测器为二维 OS-CFAR（有序统计 CFAR），参数从运行目录的 `fastcfar.json` 加载。
 - 构建时会把 [config/fastcfar.json](/c:/msys64/home/duan/radar/radarsystem/config/fastcfar.json) 复制到运行目录 `build/fastcfar.json`。
-- 可配置字段有：`guard_doppler`、`guard_range`、`train_doppler`、`train_range`、`rank_index`、`alpha`。
-- `rank_index = -1` 表示自动取训练单元数量约 75% 位置的有序统计量。
+- 门限系数不再手调，而是由目标虚警率 `pfa` 按 OS-CFAR 解析式反解：
+  `Pfa(T) = ∏_{i=0}^{k-1} (N-i)/(N-i+T)`，用几何二分求 `T`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `method` | `os`（默认）或 `ca`。`ca` 仅用于对比，门限用 `T = N(Pfa^(-1/N) - 1)` |
+| `guard_doppler` / `guard_range` | 多普勒向 / 距离向保护单元数 |
+| `train_doppler` / `train_range` | 单侧训练单元数，参考单元总数 `N = (2(g+t)+1)² - (2g+1)²` |
+| `rank_index` | 显式指定阶次（1 起算），`-1` 表示由 `rank_ratio` 推导 |
+| `rank_ratio` | `k = round(rank_ratio · N)`，默认 0.75 |
+| `pfa` | 目标虚警概率，默认 `1e-4` |
+| `alpha` | `>0` 时直接作为门限系数，覆盖 `pfa` 推导值（用于与旧结果对齐） |
+| `min_train_ratio` | 边界处有效训练单元占比下限，低于该值不做判决 |
+| `per_quadrant` | `true` 时四个子窗各自取 OS 后取最大（OSGO，抗强目标遮蔽） |
+
+实现要点：
+- 多普勒维经 `fftShift` 后是周期轴，边界按循环取值，消除两侧各 `winD` 个 bin 的盲区；距离维非周期，窗口在边界自然截断。
+- 边界 CUT 只要有效训练单元达标就照常判决，并按实际的 `N`、`k` 重新计算门限系数。
+- CFAR 作用在线性功率图上，不使用按全局最大值归一化的显示数据。
+- 启动时日志会打印 `N`、`k` 和实际生效的门限系数，便于核对。
 - 如果配置文件缺失或格式错误，程序会回退到内置默认值并输出日志。
 
 ## Main Files

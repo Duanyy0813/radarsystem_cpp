@@ -17,14 +17,27 @@ class ProcessingWorker : public QObject
     Q_OBJECT
 
 public:
+    // CFAR 检测器类型。Os 为二维有序统计 OS-CFAR（默认），Ca 为单元平均 CA-CFAR，
+    // 保留 CA 仅用于对比调参。
+    enum class CfarMethod
+    {
+        Os,
+        Ca
+    };
+
     struct FastCfarConfig
     {
-        int guardDoppler = 5;
-        int guardRange = 3;
-        int trainDoppler = 5;
-        int trainRange = 5;
-        int rankIndex = -1;
-        double alpha = 12.0;
+        int guardDoppler = 3;   // 多普勒向保护单元数
+        int guardRange = 3;     // 距离向保护单元数
+        int trainDoppler = 5;   // 多普勒向单侧训练单元数
+        int trainRange = 5;     // 距离向单侧训练单元数
+        int rankIndex = -1;     // 显式指定阶次 k（1 起算），<0 表示由 rankRatio 推导
+        double rankRatio = 0.75; // k = round(rankRatio * N)，OS-CFAR 典型取 3/4 抗多目标
+        double alpha = 0.0;     // >0 时直接作为门限系数，覆盖 Pfa 推导值
+        double pfa = 1e-4;      // 目标虚警概率，用于反解门限系数
+        double minTrainRatio = 0.5; // 边界处有效训练单元占比下限，低于该值不做检测
+        bool perQuadrant = false;   // true: 四个子窗分别取 OS 后取最大（OSGO 抗遮蔽）
+        CfarMethod method = CfarMethod::Os;
     };
 
     explicit ProcessingWorker(QObject *parent = nullptr);
@@ -34,7 +47,7 @@ public slots:
     void processPending();
 
 signals:
-    void frameProcessed(int chirpCount, const QImage &rdImage, const QImage &xyCloudImage);
+    void frameProcessed(int chirpCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs);
     void pointCloudReady(const PointCloudFrame &frame);
 
 private:

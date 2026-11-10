@@ -1,0 +1,338 @@
+#include "CameraSync.h"
+
+#include <QCamera>
+#include <QCameraDevice>
+#include <QCameraFormat>
+#include <QMediaCaptureSession>
+#include <QMediaDevices>
+#include <QVideoFrame>
+#include <QVideoFrameFormat>
+#include <QVideoSink>
+
+#include <QDateTime>
+#include <QBuffer>
+#include <QImage>
+
+// ---------- CameraFrameConverter ----------
+
+void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
+{
+    QImage img = frame.toImage();
+    if (img.isNull()) {
+        return;
+    }
+    // 原始分辨率 JPEG：录制合成 MJPEG AVI 时直接使用该字节流，
+    // 不经缩放/重编码，视频清晰度与摄像头采集分辨率一致
+    QByteArray jpeg;
+    QBuffer buf(&jpeg);
+    buf.open(QIODevice::WriteOnly);
+    if (!img.save(&buf, "JPG", 90)) {
+        jpeg.clear();
+    }
+    // 预览图供 UI 显示
+    QImage preview = img;
+    if (img.width() > 640) {
+        preview = img.scaledToWidth(640, Qt::SmoothTransformation);
+    }
+    emit converted(tsMs, preview, jpeg, img.size());
+}
+
+// ---------- CameraSyncController ----------
+
+CameraSyncController::CameraSyncController(QObject *parent)
+    : QObject(parent)
+{
+    qRegisterMetaType<QVideoFrame>("QVideoFrame");
+}
+
+CameraSyncController::~CameraSyncController()
+{
+    stop();
+}
+
+QStringList CameraSyncController::cameraNames()
+{
+    QStringList names;
+    const auto inputs = QMediaDevices::videoInputs();
+    names.reserve(inputs.size());
+    for (const QCameraDevice &device : inputs) {
+        names.append(device.description());
+    }
+    return names;
+}
+
+namespace {
+
+// 从设备支持的格式里挑采集格式。目标：1920x1080 @ 30fps，且避开 MJPG
+// （toImage 对 MJPG 要先软解码，转换线程也会被拖慢）。
+// 打分制：分辨率接近 1080p、帧率接近 30 得高分；MJPG 罚分；
+// 分辨率超过 1080p 也罚分（720p 的清晰度在 640 宽显示下没有差别，
+// 转换开销却更大）。
+struct FormatScore
+{
+    QCameraFormat format;
+    double score = -1.0e9;
+};
+
+FormatScore pickBestFormat(const QCameraDevice &device)
+{
+    FormatScore best;
+    const auto formats = device.videoFormats();
+    for (const QCameraFormat &f : formats) {
+        const QSize res = f.resolution();
+        const double fps = f.maxFrameRate();
+        const double dw = std::abs(res.width() - 1920.0);
+        const double dh = std::abs(res.height() - 1080.0);
+        const double dfps = std::abs(fps - 30.0);
+
+        double score = 0.0;
+        score -= dw * 1.0;            // 每差 1px 宽 -1
+        score -= dh * 1.0;            // 每差 1px 高 -1
+        score -= dfps * 50.0;         // 帧率权重高于分辨率
+        if (f.pixelFormat() == QVideoFrameFormat::Format_Jpeg) {
+            score -= 5000.0;         // MJPG：软解码慢，尽量避开
+        }
+        if (score > best.score) {
+            best.format = f;
+            best.score = score;
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+bool CameraSyncController::start(int deviceIndex)
+{
+    if (deviceIndex < 0) {
+        emit cameraError(QStringLiteral("摄像头索引无效: %1").arg(deviceIndex));
+        return false;
+    }
+
+    const auto inputs = QMediaDevices::videoInputs();
+    if (deviceIndex >= inputs.size()) {
+        emit cameraError(QStringLiteral("摄像头 %1 不存在（共 %2 个）")
+                             .arg(deviceIndex)
+                             .arg(inputs.size()));
+        return false;
+    }
+
+    stop();
+
+    const QCameraDevice &device = inputs.at(deviceIndex);
+
+    camera_ = new QCamera(device, this);
+    session_ = new QMediaCaptureSession(this);
+    sink_ = new QVideoSink(this);
+
+    session_->setCamera(camera_);
+    session_->setVideoSink(sink_);
+
+    // ---- 采集格式：优先 1080P@30fps ----
+    const FormatScore picked = pickBestFormat(device);
+    if (!picked.format.isNull()) {
+        camera_->setCameraFormat(picked.format);
+        activeFormatText_ = QStringLiteral("%1x%2 @ %3fps (%4)")
+                                .arg(picked.format.resolution().width())
+                                .arg(picked.format.resolution().height())
+                                .arg(picked.format.maxFrameRate())
+                                .arg(QVideoFrameFormat::pixelFormatToString(picked.format.pixelFormat()));
+        emit cameraInfo(QStringLiteral("采集格式: %1").arg(activeFormatText_));
+    } else {
+        activeFormatText_ = QStringLiteral("device default");
+    }
+
+    // ---- 转换线程 ----
+    converter_ = new CameraFrameConverter();
+    converter_->moveToThread(&convertThread_);
+    connect(this, &CameraSyncController::convertRequested,
+            converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
+    connect(converter_, &CameraFrameConverter::converted,
+            this, &CameraSyncController::onConverted, Qt::QueuedConnection);
+    connect(&convertThread_, &QThread::finished,
+            converter_, &QObject::deleteLater);
+    convertThread_.start();
+
+    connect(sink_, &QVideoSink::videoFrameChanged,
+            this, &CameraSyncController::onVideoFrame);
+    connect(camera_, &QCamera::errorOccurred, this,
+            [this](QCamera::Error, const QString &errorString) {
+                emit cameraError(errorString);
+            });
+
+    {
+        QMutexLocker lock(&mutex_);
+        buffer_.clear();
+        framesStored_ = 0;
+    }
+    pending_ = 0;
+    droppedByBacklog_ = 0;
+
+    camera_->start();
+    return true;
+}
+
+void CameraSyncController::stop()
+{
+    if (camera_) {
+        camera_->stop();
+    }
+    if (session_) {
+        session_->setVideoSink(nullptr);
+        session_->setCamera(nullptr);
+    }
+    // 先停采集再停转换线程，避免还有未完成的投递
+    if (convertThread_.isRunning()) {
+        convertThread_.quit();
+        convertThread_.wait();
+    }
+    delete sink_;
+    sink_ = nullptr;
+    delete session_;
+    session_ = nullptr;
+    delete camera_;
+    camera_ = nullptr;
+    converter_ = nullptr; // 由 QThread::finished 的 deleteLater 回收
+    activeFormatText_.clear();
+}
+
+bool CameraSyncController::isRunning() const
+{
+    return camera_ != nullptr && camera_->isActive();
+}
+
+void CameraSyncController::onVideoFrame(const QVideoFrame &frame)
+{
+    if (!frame.isValid()) {
+        return;
+    }
+
+    // 积压控制：转换线程还在忙就丢帧。宁可少存一帧，也不能让视频
+    // 相对打戳时间产生系统性滞后（对齐精度取决于时间戳语义的纯净）。
+    if (pending_.load(std::memory_order_relaxed) >= kMaxPending) {
+        ++droppedByBacklog_;
+        if ((droppedByBacklog_ % 300) == 1) {
+            emit cameraInfo(QStringLiteral("转换积压，已丢帧 %1（正常情况下应为 0；"
+                                           "持续增长说明 CPU 跟不上 30fps 转换）")
+                                .arg(droppedByBacklog_));
+        }
+        return;
+    }
+
+    // 帧到达即打戳 —— 时间戳必须与雷达帧同源（都是本机墙钟），
+    // 匹配才在"采集时刻轴"上成立
+    const qint64 tsMs = QDateTime::currentMSecsSinceEpoch();
+    pending_.fetch_add(1, std::memory_order_relaxed);
+    emit convertRequested(frame, tsMs); // QVideoFrame 浅拷贝跨线程，开销可忽略
+}
+
+void CameraSyncController::onConverted(qint64 tsMs, const QImage &preview,
+                                      const QByteArray &jpeg, const QSize &imageSize)
+{
+    pending_.fetch_sub(1, std::memory_order_relaxed);
+    storeFrame(tsMs, preview, jpeg, imageSize);
+}
+
+void CameraSyncController::storeFrame(qint64 tsMs, const QImage &image,
+                                      const QByteArray &jpeg,
+                                      const QSize &jpegSize)
+{
+    if (image.isNull()) {
+        return;
+    }
+    QMutexLocker lock(&mutex_);
+    buffer_.append({tsMs, image, jpeg, jpegSize});
+    ++framesStored_;
+    pruneLocked();
+    lock.unlock();
+    emit frameCaptured(tsMs);
+}
+
+void CameraSyncController::pruneLocked()
+{
+    // 数量上限
+    while (buffer_.size() > kMaxFrames) {
+        buffer_.removeFirst();
+    }
+    // 时间上限：只保留最近 kMaxAgeMs
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - kMaxAgeMs;
+    int drop = 0;
+    while (drop < buffer_.size() && buffer_.at(drop).tsMs < cutoff) {
+        ++drop;
+    }
+    if (drop > 0) {
+        buffer_.remove(0, drop);
+    }
+}
+
+QImage CameraSyncController::frameNearest(qint64 tsMs, qint64 *offsetMsOut,
+                                         QByteArray *jpegOut, QSize *jpegSizeOut)
+{
+    QMutexLocker lock(&mutex_);
+    if (buffer_.isEmpty()) {
+        if (offsetMsOut) {
+            *offsetMsOut = 0;
+        }
+        if (jpegOut) {
+            jpegOut->clear();
+        }
+        if (jpegSizeOut) {
+            *jpegSizeOut = QSize();
+        }
+        return QImage();
+    }
+
+    // 缓冲按时间升序，二分找最近邻
+    int lo = 0;
+    int hi = buffer_.size() - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (buffer_.at(mid).tsMs < tsMs) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // lo 是第一个 >= tsMs 的位置；lo-1 是最后一个 < tsMs 的位置，二者取近
+    int best = lo;
+    if (lo > 0
+        && qAbs(buffer_.at(lo).tsMs - tsMs) > qAbs(buffer_.at(lo - 1).tsMs - tsMs)) {
+        best = lo - 1;
+    }
+
+    if (offsetMsOut) {
+        *offsetMsOut = buffer_.at(best).tsMs - tsMs;
+    }
+    if (jpegOut) {
+        *jpegOut = buffer_.at(best).jpeg;
+    }
+    if (jpegSizeOut) {
+        *jpegSizeOut = buffer_.at(best).jpegSize;
+    }
+    return buffer_.at(best).image;
+}
+
+QImage CameraSyncController::latestFrame(qint64 *tsMsOut)
+{
+    QMutexLocker lock(&mutex_);
+    if (buffer_.isEmpty()) {
+        return QImage();
+    }
+    const Entry &entry = buffer_.constLast();
+    if (tsMsOut) {
+        *tsMsOut = entry.tsMs;
+    }
+    return entry.image;
+}
+
+int CameraSyncController::bufferedCount() const
+{
+    QMutexLocker lock(&mutex_);
+    return buffer_.size();
+}
+
+QString CameraSyncController::activeFormatText() const
+{
+    return activeFormatText_;
+}

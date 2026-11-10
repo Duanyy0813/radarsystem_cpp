@@ -1,8 +1,13 @@
 {
-  "guard_doppler": 3,
-  "guard_range": 3,
-  "train_doppler": 5,
-  "train_range": 5,
+  "method": "os",
+  "guard_doppler": 7,
+  "guard_range": 7,
+  "train_doppler": 8,
+  "train_range": 8,
   "rank_index": -1,
-  "alpha": 10.0
+  "rank_ratio": 0.75,
+  "pfa": 2e-3,
+  "alpha": 0.0,
+  "min_train_ratio": 0.7,
+  "per_quadrant": false
 }

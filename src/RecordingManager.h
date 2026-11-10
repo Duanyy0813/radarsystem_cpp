@@ -1,0 +1,184 @@
+#pragma once
+
+#include <QByteArray>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QHash>
+#include <QImage>
+#include <QJsonObject>
+#include <QObject>
+#include <QStringList>
+#include <QThread>
+#include <QTimer>
+#include <QVector>
+
+#include "PointCloudTypes.h"
+
+// 单帧采集包：雷达处理结果 + 与该帧采集时刻对齐的视频帧。
+// 经排队连接送到写线程，所以需要注册成 metatype（QByteArray/QVector 浅拷贝）。
+struct RecordBundle
+{
+    int index = 0;               // 采集内序号（按到达顺序）
+    qint64 radarTsMs = 0;        // 雷达帧采集时间戳（墙钟 ms）
+    qint64 sequence = 0;         // 全局帧序号
+    // 与雷达帧时间对齐的视频帧：原始分辨率 JPEG（MJPEG AVI 直接纳此字节流，
+    // 不解码不重编码，视频清晰度 = 摄像头采集分辨率）
+    QByteArray camJpeg;
+    int camWidth = 0;
+    int camHeight = 0;
+    bool hasCam = false;
+    qint64 camOffsetMs = 0;      // 视频帧时间 - 雷达帧时间
+    int pointCount = 0;
+    int chirpCount = 0;
+    int sampleCount = 0;
+    QVector<PointCloudPoint> points;
+};
+Q_DECLARE_METATYPE(RecordBundle)
+
+// 极简 MJPEG AVI 封装器（纯 Qt，无外部依赖）。
+// 帧到达即将 JPEG 字节追加进 'movi' 列表（零转码）；close() 时回填 RIFF 尺寸、
+// 总帧数与实测帧率（由首末帧时间戳推导），并写出 idx1 索引。
+// 相机帧跟随雷达帧率（~10fps），产物为 camera.avi，绝大多数播放器可播。
+class MjpegAviWriter
+{
+public:
+    // width/height 必须与写入的 JPEG 一致（来自摄像头帧的实际尺寸）
+    bool open(const QString &path, int width, int height);
+    // tsMs 为该视频帧的采集时间戳，用于收尾时估算帧率；返回帧序号（0 起），-1 失败
+    int addFrame(const QByteArray &jpeg, qint64 tsMs);
+    // 回填头字段 + 写 idx1 + 关闭；没有任何帧则删除文件返回 true
+    bool close();
+
+    bool isOpen() const { return file_.isOpen(); }
+    int frameCount() const { return frames_; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+    double fps() const { return fps_; }
+
+private:
+    QFile file_;
+    int width_ = 0;
+    int height_ = 0;
+    int frames_ = 0;
+    quint32 maxChunkSize_ = 0;
+    qint64 firstTsMs_ = -1;
+    qint64 lastTsMs_ = -1;
+    double fps_ = 10.0;
+    struct IdxEntry { quint32 offset; quint32 size; };
+    QVector<IdxEntry> idx_;
+
+    // 固定头布局里各回填点的文件偏移
+    static constexpr qint64 kRiffSizePos = 4;
+    static constexpr qint64 kAvihMicroSecPerFramePos = 32;
+    static constexpr qint64 kAvihTotalFramesPos = 48;
+    static constexpr qint64 kAvihSuggestedBufferPos = 60;
+    static constexpr qint64 kStrhScalePos = 128;
+    static constexpr qint64 kStrhRatePos = 132;
+    static constexpr qint64 kStrhLengthPos = 140;
+    static constexpr qint64 kStrhSuggestedBufferPos = 144;
+    static constexpr qint64 kMoviListSizePos = 216;
+    static constexpr qint64 kMoviFourccPos = 220; // idx 偏移的参考原点
+};
+
+// 写线程工作对象：JPEG 追加与 JSONL 写入都串行在这里，
+// 主线程只做配对打包，不产生编码开销。
+class RecordingWriter : public QObject
+{
+    Q_OBJECT
+
+public slots:
+    // 创建目录、打开 frames.csv / points.jsonl；失败返回 false。
+    // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）
+    bool start(const QString &dirPath);
+
+    void saveBundle(const RecordBundle &bundle);
+    // 收尾：合成 camera.avi 收口、写 metadata.json、关闭文件、发 finished。
+    // meta 由主线程组装（含原始字节数等只有主线程知道的统计）。
+    void finish(const QJsonObject &meta);
+
+signals:
+    void finished(const QString &dirPath, int framesSaved);
+    void ioError(const QString &text);
+
+private:
+    QString dirPath_;
+    QFile framesCsv_;
+    QFile pointsJsonl_;
+    MjpegAviWriter video_;
+    int framesSaved_ = 0;
+};
+
+// 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
+//
+// 一次采集 = <exe>/captures/capture_<时间>/ 目录：
+//   raw_serial.dat         录制窗口内的串口原始字节（含 ICLH 帧，Load Data 可回放）
+//   frames.csv             每帧索引、时间戳、视频对齐偏差、点数（一行一帧）
+//   points.jsonl           点云（一行 = 一帧的点云，JSON Lines）
+//   camera.avi             全部视频帧合成的 MJPEG AVI（相机未开则无此文件）
+//   metadata.json          采集元信息（含视频格式说明）
+//
+// 帧关联：ProcessingWorker 对每帧先后发 pointCloudReady（点云）和
+// frameProcessed（结果 + 时间戳）。两者用相同时间戳，管理器按时间戳把点云
+// 挂到对应的处理结果上；视频帧（原始分辨率 JPEG）由 MainWindow 在同步显示时
+// 从 CameraSyncController 取最近邻顺路喂入，打包成 RecordBundle 投递写线程。
+class RecordingManager : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit RecordingManager(QObject *parent = nullptr);
+    ~RecordingManager() override;
+
+    bool isRecording() const;
+
+public slots:
+    // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘
+    bool start(int durationSec, const QStringList &metaNotes);
+    void stop();
+
+    // 串口原始字节（MainWindow::onSerialDataReceived 顺路喂入）
+    void onRawSerial(const QByteArray &data);
+    // 点云（先到，按时间戳暂存等处理结果）
+    void onPointCloudReady(const PointCloudFrame &frame);
+    // 雷达帧处理结果 + 对齐视频帧 JPEG（后到，触发打包落盘）
+    void onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
+                               const QByteArray &camJpeg, int camWidth, int camHeight,
+                               bool hasCam, qint64 camOffsetMs);
+
+signals:
+    void recordingFinished(const QString &dirPath, int framesSaved, qint64 rawBytes);
+    void statusChanged(const QString &text);
+    void bundleReady(const RecordBundle &bundle); // 内部：主线程 -> 写线程
+    void writerFinishRequested(const QJsonObject &meta);
+
+private slots:
+    void onSecondTick();
+    void onWriterFinished(const QString &dirPath, int framesSaved);
+
+private:
+    void finalize();
+    void pruneStalePending();
+
+    bool recording_ = false;
+    QTimer expireTimer_;    // 到时自动收尾
+    QTimer ticker_;         // 每秒报状态
+    QDateTime startedAt_;
+    QDateTime expireAt_;
+    QString dirPath_;
+    QStringList metaNotes_;
+
+    QFile rawFile_;                 // 串口原始字节（主线程流式写，追加小、开销低）
+    qint64 rawBytes_ = 0;
+    int bundlesSent_ = 0;
+
+    // 时间戳 -> 点云帧，等 frameProcessed 到达后配对。
+    // 多个 ProcessingWorker 可能乱序完成，hash 配对不受顺序影响。
+    QHash<qint64, PointCloudFrame> pendingCloudByTs_;
+
+    QThread writerThread_;
+    RecordingWriter *writer_ = nullptr;
+
+    // 10 秒配不上对儿的点云帧直接丢，防泄漏（正常配对延迟 < 1s）
+    static constexpr qint64 kPairTimeoutMs = 10000;
+};
