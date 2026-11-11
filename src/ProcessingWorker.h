@@ -51,6 +51,12 @@ public:
 public slots:
     void enqueueFrame(const RadarFrame &frame);
     void processPending();
+    // CFAR / 点云总开关（主线程经队列连接设置，与本对象同线程串行执行，
+    // 所以 cfarEnabled_ 不需要加锁）。
+    // false 时只跑到 RD 谱图：距离 FFT + 多普勒 FFT + 功率累加照旧，
+    // 跳过 CFAR 二维检测、跳过 dopplerCube 的拷贝、跳过 DOA 空间谱搜索，
+    // 也不发 pointCloudReady。这是低配机上真正省时间的开关。
+    void setCfarEnabled(bool enabled);
 
 signals:
     // 只发 RD 谱图：2D 点云图早已由 3D 视图取代（pointCloudReady 直连），
@@ -64,6 +70,7 @@ private:
         std::vector<uint8_t> *outDetect = nullptr,
         std::vector<std::complex<double>> *outDopplerCube = nullptr,
         std::vector<double> *outRdNorm = nullptr) const;
+    // detect 允许为空（CFAR 关闭时没有检测结果），此时只画谱图不着色标红。
     QImage renderRdImage(
         const std::vector<double> &rdNorm,
         const std::vector<uint8_t> &detect,
@@ -84,6 +91,7 @@ private:
     QQueue<RadarFrame> frameQueue_;
     FastCfarConfig fastCfarConfig_;
     bool processScheduled_ = false;
+    bool cfarEnabled_ = true;
 
     void init_steering();
     FastCfarConfig loadFastCfarConfig() const;

@@ -308,6 +308,8 @@ MainWindow::MainWindow(QWidget *parent)
         processingWorkers_.push_back(worker);
     }
     logMessage(QStringLiteral("Processing workers started: %1").arg(processingWorkers_.size()));
+    // worker 默认开着 CFAR，界面复选框默认不勾（低配机优先），这里对齐一次
+    onCfarToggled(cfarCheck_ && cfarCheck_->isChecked());
     if (LogManager::instance().isOpen()) {
         logMessage(QStringLiteral("本次运行日志: %1").arg(LogManager::instance().filePath()));
     } else {
@@ -471,9 +473,21 @@ void MainWindow::buildUi()
         "· RD / 点云画面刷新降到 5 Hz\n"
         "录制期间自动恢复全帧处理，不影响采集数据完整性。"));
     connect(lowSpecCheck_, &QCheckBox::toggled, this, &MainWindow::onLowSpecToggled);
+    // CFAR + 点云总开关：默认关闭 —— 这是低配机卡顿时最有效的开关。
+    // 关闭后处理链只跑到 RD 谱图（距离/多普勒 FFT，约 7 ms/帧），
+    // CFAR 检测（约 26 ms）与 DOA 空间谱搜索（约 30 ms）整段跳过，
+    // 3D 视图隐藏，采集也不再产生 points.jsonl。
+    cfarCheck_ = new QCheckBox(QStringLiteral("CFAR + Point Cloud"), center);
+    cfarCheck_->setChecked(false);
+    cfarCheck_->setToolTip(QStringLiteral(
+        "勾选：做 CFAR 检测 + DOA 测角 + 3D 点云，并随采集保存 points.jsonl。\n"
+        "不勾选（默认）：只算到 RD 谱图，界面只显示摄像头画面与 RD Map，\n"
+        "采集只保存 camera.avi 与 raw_serial.dat —— 低配机器建议不勾。"));
+    connect(cfarCheck_, &QCheckBox::toggled, this, &MainWindow::onCfarToggled);
     rateLayout->addWidget(rxRateLabel_);
     rateLayout->addWidget(processRateLabel_);
     rateLayout->addWidget(pointsLabel_);
+    rateLayout->addWidget(cfarCheck_);
     rateLayout->addWidget(tcpStatusLabel_);
     rateLayout->addWidget(currentFrameLabel_);
     rateLayout->addWidget(tcpPublishCheck_);
@@ -521,8 +535,22 @@ void MainWindow::buildUi()
     // 3D 点云视图（Q3DScatter）：pointCloudReady 直达；显示时经 RadarPose
     // 把雷达本地坐标映射到全局坐标（config/radar_pose.json），红色标记雷达位置。
     // 最小高度与左右两个面板取同一个值，避免它自己把可视区顶得比旁边高。
+    //
+    // CFAR 关闭时它会被隐藏，改由下面这块说明面板占位：Q3DScatter 依赖
+    // OpenGL，低配机往往只有软件光栅化，连场景都不建才是最省的做法。
+    cloudPlaceholder_ = new QLabel(center);
+    cloudPlaceholder_->setMinimumHeight(kPanelMinHeight);
+    cloudPlaceholder_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+    cloudPlaceholder_->setAlignment(Qt::AlignCenter);
+    cloudPlaceholder_->setStyleSheet(
+        QStringLiteral("background:#fafafa; color:#8a8a8a; border:1px dashed #cac9c9;"));
+    cloudPlaceholder_->setText(QStringLiteral(
+        "3D 点云已关闭\n\n勾选顶部 “CFAR + Point Cloud” 后显示\n"
+        "（关闭时不做 CFAR 检测与 DOA 测角，只保留视频与 RD Map）"));
+    vizLayout->addWidget(cloudPlaceholder_, 1);
     pointCloudView_ = new PointCloud3DView(center);
     pointCloudView_->setMinimumHeight(kPanelMinHeight);
+    pointCloudView_->setVisible(false); // 与 cfarCheck_ 的默认状态（不勾选）一致
     vizLayout->addWidget(pointCloudView_, 1);
     root->addLayout(vizLayout, 1);
 
@@ -860,7 +888,9 @@ void MainWindow::updateRates()
     processRateLabel_->setText(QStringLiteral("Process Rate: %1 frame/s (parser: %2)")
                                    .arg(framesThisSecond_)
                                    .arg(parserFps_, 0, 'f', 2));
-    pointsLabel_->setText(QStringLiteral("Last Frame Points: %1").arg(lastFramePointCount_));
+    pointsLabel_->setText(cfarEnabled_
+                              ? QStringLiteral("Last Frame Points: %1").arg(lastFramePointCount_)
+                              : QStringLiteral("Last Frame Points: - (CFAR off)"));
 
     rxBytesThisSecond_ = 0;
     framesThisSecond_ = 0;
@@ -1140,6 +1170,11 @@ void MainWindow::onStartRecordClicked()
     } else {
         notes.append(QStringLiteral("相机: 未开启（本次采集无视频帧）"));
     }
+    // CFAR 关闭时采集里不会有 points.jsonl，写进元信息避免下游误判"数据缺失"
+    notes.append(cfarEnabled_
+                     ? QStringLiteral("点云: 已开启（points.jsonl 每行一帧；camera.avi 为原始分辨率 MJPEG）")
+                     : QStringLiteral("点云: 已关闭（未做 CFAR/DOA，本次无 points.jsonl；"
+                                      "frames.csv 的 pointCount 恒为 0）"));
 
     pendingCaptureSec_ = captureSecondsSpin_->value();
     pendingCaptureNotes_ = notes;
@@ -1173,7 +1208,7 @@ void MainWindow::beginCapture()
     const int seconds = pendingCaptureSec_;
     pendingCaptureSec_ = 0;
 
-    if (recorder_->start(seconds, pendingCaptureNotes_)) {
+    if (recorder_->start(seconds, pendingCaptureNotes_, cfarEnabled_)) {
         recordButton_->setText(QStringLiteral("Stop Record"));
         // 只有录制期间才让摄像头线程编码原始分辨率 JPEG（合成视频用），
         // 平时每帧编码 1080p 是无谓的 CPU 开销
@@ -1208,6 +1243,41 @@ void MainWindow::onTcpFrameSent(qint64 sequence)
     // 只记录，不改 "Current Frame" 标签：标签由 onFrameProcessed 按已处理
     // 帧数驱动，关闭点云发布时也要保持跳动。
     lastSentFrameSequence_ = sequence;
+}
+
+void MainWindow::onCfarToggled(bool enabled)
+{
+    cfarEnabled_ = enabled;
+    // 队列连接：worker 在自己的线程里按顺序处理，切换只影响之后入队的帧，
+    // 不会打断正在算的那一帧（frameQueue_ 本来就只留最新一帧）。
+    for (ProcessingWorker *worker : processingWorkers_) {
+        QMetaObject::invokeMethod(worker, "setCfarEnabled", Qt::QueuedConnection,
+                                  Q_ARG(bool, enabled));
+    }
+    if (pointCloudView_) {
+        pointCloudView_->setVisible(enabled);
+    }
+    if (cloudPlaceholder_) {
+        cloudPlaceholder_->setVisible(!enabled);
+    }
+    if (!enabled) {
+        // 关掉之后 3D 视图里还留着上一帧的旧点云，容易被当成"还在算"，
+        // 这里直接用空帧把场景清掉（视图同时已经隐藏）。
+        if (pointCloudView_) {
+            pointCloudView_->updatePointCloud(PointCloudFrame());
+        }
+        if (pointsLabel_) {
+            pointsLabel_->setText(QStringLiteral("Last Frame Points: - (CFAR off)"));
+        }
+    }
+    logMessage(enabled
+                   ? QStringLiteral("[处理] CFAR + 点云已开启：检测 / 测角 / 3D 显示 / points.jsonl 全部恢复")
+                   : QStringLiteral("[处理] CFAR + 点云已关闭：只算 RD 谱图，采集只保存视频与原始数据"));
+    // points.jsonl 的开关在 start() 时就定下了，中途切换只影响下一场采集，
+    // 这里明确提示，避免以为本场采集会自动补上/去掉点云文件。
+    if (recorder_ && recorder_->isRecording()) {
+        logMessage(QStringLiteral("[处理] 正在采集：本场采集的文件组成不随此开关改变，下次采集才生效"));
+    }
 }
 
 void MainWindow::onLowSpecToggled(bool enabled)

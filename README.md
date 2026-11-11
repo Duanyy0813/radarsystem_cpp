@@ -219,6 +219,7 @@ raw_serial.dat         录制窗口内的串口原始字节（含 ICLH 帧，可
 frames.csv             每帧索引/时间戳/视频对齐偏差/点数（一行一帧）
 points.jsonl           点云（JSON Lines，一行 = 一帧的点云，含每点 x,y,z,velocity,
                        intensity,rangeBin,dopplerBin 与帧级 sequence/时间戳）
+                       —— 仅当 CFAR + 点云开启时才产出，见「低配机器与性能开关」
 camera.avi             全部视频帧合成的 MJPEG AVI 视频（相机未开启则无此文件），
                        分辨率与摄像头采集格式一致（如 1920x1080）；
                        frames.csv 的 camFrameIdx 列 = 该雷达帧在视频中的帧序号
@@ -316,6 +317,34 @@ cmake --build build
 - **3D 场景重建节流**：两次 `resetArray` 至少间隔 80 ms，间隔内的帧只进
   `history_`，由 pending 定时器把最新状态画出来 —— 降负载但不丢最后一帧。
 - **点云发布默认关闭**：见上一节。
+
+### CFAR + Point Cloud 总开关（默认关闭）
+
+界面状态行上的 `CFAR + Point Cloud` 复选框是低配机上**最有效**的一个开关，
+它砍的不是渲染而是计算本身：
+
+| 勾选状态 | 处理链 | 界面 | 采集产物 |
+| --- | --- | --- | --- |
+| 不勾（默认） | 距离 FFT + 多普勒 FFT + 功率累加，**不做 CFAR、不做 DOA** | 摄像头画面 + RD 谱图（无检测标红） | `camera.avi` + `raw_serial.dat` + `frames.csv` + `metadata.json` |
+| 勾选 | 再加 OS-CFAR 检测 + DOA 空间谱搜索 + 点云 | 三面板（视频 / RD / 3D 点云） | 上述 + `points.jsonl` |
+
+关闭时省掉的具体工作（都在 `ProcessingWorker` 里，靠"不要输出就整段跳过"实现，
+不是加 if 判断后再算一遍）：
+
+- `fastCfar2D` 整段不跑（真机配置下约 5.5 ms/帧）；
+- `dopplerCube` 不再分配、不再写回（24 通道 × 128 × 128 个复数，每帧 6.3 MB 的随机写）；
+- `buildPointCloud` 的 DOA 空间谱搜索不跑（约 5.5 ms/帧），`pointCloudReady`
+  信号不再发出；
+- 3D 视图（`Q3DScatter`）直接隐藏 —— 低配机通常只有软件 OpenGL，连场景都不建；
+  原位换成一块说明面板。
+- 采集端 `RecordingWriter::start(path, savePoints=false)` 不创建 `points.jsonl`，
+  `metadata.json` 里 `pointCloud` 写 `"disabled"`，`frames.csv` 的 `pointCount` 恒为 0。
+
+实测（单线程、真机 `raw_serial.dat` 各 25 帧）：**1166 ms → 895 ms**
+（每帧 46.6 ms → 35.8 ms，省 10.8 ms/帧，与阶段计时里 CFAR 5.4 + DOA 5.5 吻合）。
+
+注意：`points.jsonl` 的有无在 `Record` 按下时就定下来了，采集中途切换开关
+只影响下一场采集（界面会打一行提示）。
 
 `Low-spec mode` 复选框（默认关闭）给更低一档的手段：
 

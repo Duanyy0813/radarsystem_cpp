@@ -71,6 +71,8 @@ private slots:
     void onTcpFrameSent(qint64 sequence);
     // 点云发布开关：默认关闭（低配机、现场测试大多不需要 TCP 输出）
     void onTcpPublishToggled(bool enabled);
+    // CFAR + 点云总开关：关闭时只算到 RD 谱图，不检测、不成云、不落 points.jsonl
+    void onCfarToggled(bool enabled);
     // 低配模式：隔帧处理 + 降低界面刷新率（录制期间自动恢复全帧）
     void onLowSpecToggled(bool enabled);
     void updateTcpStatus();
@@ -119,6 +121,11 @@ private:
     bool tcpPublishEnabled_ = false;         // false 时不监听、不序列化、不广播
     QCheckBox *lowSpecCheck_ = nullptr;      // 低配模式：隔帧处理 + 更低刷新率
     bool lowSpecMode_ = false;
+    QCheckBox *cfarCheck_ = nullptr;         // CFAR + 点云（关闭=只显示图像与 RD 谱图）
+    bool cfarEnabled_ = false;
+    // CFAR 关闭时代替 3D 视图占位的说明面板（隐藏真正的 Q3DScatter，
+    // 低配机上连 OpenGL 场景都不建）
+    QLabel *cloudPlaceholder_ = nullptr;
     int frameSkipCounter_ = 0;               // 隔帧处理用（仅低配模式且未录制时生效）
     qint64 processedFrameCount_ = 0;         // 已处理帧数（与 TCP 是否开启无关）
     QLabel *rdMapLabel_ = nullptr;

@@ -89,8 +89,10 @@ class RecordingWriter : public QObject
 
 public slots:
     // 创建目录、打开 frames.csv / points.jsonl；失败返回 false。
-    // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）
-    bool start(const QString &dirPath);
+    // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）。
+    // savePoints=false（CFAR 关闭）时不建 points.jsonl：本次采集只有
+    // raw_serial.dat + camera.avi + frames.csv + metadata.json。
+    bool start(const QString &dirPath, bool savePoints);
 
     void saveBundle(const RecordBundle &bundle);
     // 收尾：合成 camera.avi 收口、写 metadata.json、关闭文件、发 finished。
@@ -106,6 +108,7 @@ private:
     QFile framesCsv_;
     QFile pointsJsonl_;
     MjpegAviWriter video_;
+    bool savePoints_ = true;
     int framesSaved_ = 0;
 };
 
@@ -133,8 +136,9 @@ public:
     bool isRecording() const;
 
 public slots:
-    // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘
-    bool start(int durationSec, const QStringList &metaNotes);
+    // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘。
+    // savePoints=false 时不产出 points.jsonl（CFAR/点云关闭的轻量采集）。
+    bool start(int durationSec, const QStringList &metaNotes, bool savePoints = true);
     void stop();
 
     // 串口原始字节（MainWindow::onSerialDataReceived 顺路喂入）
@@ -170,6 +174,7 @@ private:
     int durationSec_ = 0;   // 本次采集总时长，倒计时播报用
     QString dirPath_;
     QStringList metaNotes_;
+    bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl
 
     QFile rawFile_;                 // 串口原始字节（主线程流式写，追加小、开销低）
     qint64 rawBytes_ = 0;

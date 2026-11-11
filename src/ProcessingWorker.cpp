@@ -617,6 +617,11 @@ void ProcessingWorker::enqueueFrame(const RadarFrame &frame)
     }
 }
 
+void ProcessingWorker::setCfarEnabled(bool enabled)
+{
+    cfarEnabled_ = enabled;
+}
+
 void ProcessingWorker::processPending()
 {
     static std::atomic<qint64> nextSequence{1};
@@ -642,11 +647,40 @@ void ProcessingWorker::processPending()
     std::vector<uint8_t> detect;
     std::vector<Complex> dopplerCube;
     std::vector<double> rdNorm;
-    const QImage rawRd = buildRdImage(frame, &detect, &dopplerCube, &rdNorm);
+    // CFAR 关闭时不向 buildRdImage 索取检测结果与多普勒立方体：
+    // 那一步既跑 OS-CFAR（一帧约 26 ms），又要按 [d][vr][r] 写一遍 6.3 MB 的
+    // dopplerCube（24 通道 × 128 多普勒 × 128 距离）。两者都是点云专用输入，
+    // 只显示 RD 谱图时纯属白算。
+    const bool wantCloud = cfarEnabled_;
+    const QImage rawRd = buildRdImage(frame,
+                                      wantCloud ? &detect : nullptr,
+                                      wantCloud ? &dopplerCube : nullptr,
+                                      &rdNorm);
     // Same fixed geometry for every frame (128 doppler loops x 24 virtual
     // antennas); recomputing is cheap and keeps the downstream CFAR /
     // beamformer in sync with the parser's constant frame length.
     const FrameGeometry geo = geometryFor(frame);
+    if (!wantCloud) {
+        // 只显示图像与 RD 谱图：检测单元不再标红（没有 CFAR 就没有检测），
+        // 点云链路整体短路 —— 不发 pointCloudReady，3D 视图由主窗口隐藏。
+        QImage rd = rawRd;
+        if (rd.isNull() && !rdNorm.empty()) {
+            rd = renderRdImage(rdNorm, std::vector<uint8_t>(), geo.dopplerBins, geo.rangeBins);
+        }
+        emit frameProcessed(0, rd, frame.timestamp.toMSecsSinceEpoch());
+        bool needsContinueNoCfar = false;
+        {
+            QMutexLocker locker(&mutex_);
+            needsContinueNoCfar = !frameQueue_.isEmpty();
+            if (!needsContinueNoCfar) {
+                processScheduled_ = false;
+            }
+        }
+        if (needsContinueNoCfar) {
+            QMetaObject::invokeMethod(this, "processPending", Qt::QueuedConnection);
+        }
+        return;
+    }
     PointCloudFrame pointCloud;
     pointCloud.sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
     pointCloud.timestamp = frame.timestamp;
@@ -778,7 +812,13 @@ QImage ProcessingWorker::buildRdImage(
     std::vector<double> rdMap(kDoppler * kRangeBins, 0.0);
     auto rdIndex = [=](int d, int r) { return d * kRangeBins + r; };
     auto dcIndex = [=](int d, int vr, int r) { return ((d * kVirtualRx + vr) * kRangeBins + r); };
-    std::vector<Complex> dopplerCube(kDoppler * kVirtualRx * kRangeBins, Complex(0.0, 0.0));
+    // 调用方不索取多普勒立方体时（CFAR / 点云关闭），连分配和写回都省掉：
+    // 每帧要清零并随机写 6.3 MB，纯显示 RD 谱图时没有任何用处。
+    const bool needCube = (outDopplerCube != nullptr);
+    std::vector<Complex> dopplerCube;
+    if (needCube) {
+        dopplerCube.assign(size_t(kDoppler) * kVirtualRx * kRangeBins, Complex(0.0, 0.0));
+    }
     double maxVal = 1e-12;
     std::vector<Complex> dopplerIn(kDoppler, Complex(0.0, 0.0));
     std::vector<Complex> dopplerOut(kDoppler, Complex(0.0, 0.0));
@@ -799,7 +839,9 @@ QImage ProcessingWorker::buildRdImage(
                     const Complex factor(std::cos(phase), std::sin(phase));
                     compensated *= factor;
                 }
-                dopplerCube[dcIndex(shiftD, vr, r)] = compensated;
+                if (needCube) {
+                    dopplerCube[dcIndex(shiftD, vr, r)] = compensated;
+                }
                 const float p = std::norm(compensated);
                 rdMap[rdIndex(shiftD, r)] += p;
                 maxVal = std::max(maxVal, rdMap[rdIndex(shiftD, r)]);
@@ -831,9 +873,9 @@ QImage ProcessingWorker::buildRdImage(
 
     // CFAR 直接作用在线性功率图上：门限系数由 Pfa 反解，与量纲无关，
     // 若先按全局最大值归一化，强目标会压低整幅图的判决裕量。
-    const std::vector<uint8_t> detect = fastCfar2D(rdMap, kDoppler, kRangeBins, fastCfarConfig_);
+    // 只有上层真的要检测结果时才跑：OS-CFAR 是一帧里最贵的一步（约 26 ms）。
     if (outDetect) {
-        *outDetect = detect;
+        *outDetect = fastCfar2D(rdMap, kDoppler, kRangeBins, fastCfarConfig_);
     }
     if (outDopplerCube) {
         *outDopplerCube = std::move(dopplerCube);
@@ -856,12 +898,14 @@ QImage ProcessingWorker::renderRdImage(
 {
     QImage img(rangeBins, dopplerBins, QImage::Format_RGB32);
     auto rdIndex = [=](int d, int r) { return d * rangeBins + r; };
+    // detect 为空 = CFAR 关闭，整幅图只画谱图，不做任何标红。
+    const bool hasMarks = (detect.size() == rdNorm.size());
     // 按行取 scanLine 直写 QRgb：原来逐像素 setPixel 每次都要走一遍
     // 格式判断/像素指针计算，3072 个单元就是 3072 次函数调用。
     for (int d = 0; d < dopplerBins; ++d) {
         auto *line = reinterpret_cast<QRgb *>(img.scanLine(d));
         for (int r = 0; r < rangeBins; ++r) {
-            if (detect[rdIndex(d, r)] != 0) {
+            if (hasMarks && detect[rdIndex(d, r)] != 0) {
                 line[r] = qRgb(255, 30, 30);
                 continue;
             }
