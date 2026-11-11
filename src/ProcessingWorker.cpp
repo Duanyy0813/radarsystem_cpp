@@ -18,6 +18,8 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -29,47 +31,111 @@ using Complex = std::complex<double>;
 using FftwComplex = fftw_complex;
 constexpr double kPi = 3.14159265358979323846;
 
-struct FftContext
+// ---------------------------------------------------------------------------
+// FFT 基础设施
+//
+// 这里踩过两个坑，都是「6 个处理线程各自首帧同时进 FFT」引起的：
+//   1. planner 不是线程安全的。本工程链接的是 3.3.5 系列 DLL，没有
+//      fftw_make_planner_thread_safe()，并发建计划会直接段错误；
+//   2. 更隐蔽的是——即使把 planner 串行化，「一个线程在建计划」也不能与
+//      「另一个线程执行计划」并发（手册：唯一线程安全的例程是 fftw_execute，
+//      且不得与 planner 并发）。加锁只串了 planner 之间，这个组合照样崩，
+//      现场表现为堆损坏（0xc0000374）或崩在 libfftw3-3.dll（0xc0000005）。
+//
+// 现在的做法：
+//   * 计划做成进程级共享，每个长度只建一次；
+//   * 建计划持写锁、执行持读锁，两者永不重叠；
+//   * 执行改用 fftw_execute_dft（new-array 接口），各线程带自己的缓冲，
+//     不再让多个线程抢同一对数组；
+//   * ProcessingWorker::warmUpFft() 由主线程在启动 worker 之前预热，
+//     运行期基本不会再有 planner 活动，读锁也不会被写锁打断。
+// ---------------------------------------------------------------------------
+struct SharedFftPlan
 {
-    int n = 0;
-    FftwComplex *inBuf = nullptr;
-    FftwComplex *outBuf = nullptr;
-    fftw_plan forwardPlan = nullptr;
+    fftw_plan plan = nullptr;
+    // 建计划时用的数组：保留到进程结束。new-array 执行要求对齐一致，
+    // 留着这对数组可以把「计划仍引用它们」的可能性彻底排除。
+    FftwComplex *planIn = nullptr;
+    FftwComplex *planOut = nullptr;
+};
 
-    explicit FftContext(int len)
-        : n(len)
+std::shared_mutex &plannerGuard()
+{
+    static std::shared_mutex m;
+    return m;
+}
+
+SharedFftPlan &sharedFftPlan(int n)
+{
+    static std::mutex createMutex;
+    static std::unordered_map<int, std::unique_ptr<SharedFftPlan>> plans;
+
     {
-        inBuf = reinterpret_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
-        outBuf = reinterpret_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
-        // FFTW_MEASURE 在建计划时试跑几种算法并挑最快的。计划按线程缓存、每个
-        // 线程每种长度只建一次（128 点多普勒 FFT 与 256 点距离 FFT），代价是
-        // 首帧多几毫秒，换来之后每帧 6144 次 FFT 的稳定加速（约为 ESTIMATE 的
-        // 2~3 倍）。这里只需要前向变换，反向计划不再创建。
-        forwardPlan = fftw_plan_dft_1d(n, inBuf, outBuf, FFTW_FORWARD, FFTW_MEASURE);
+        std::shared_lock<std::shared_mutex> read(plannerGuard());
+        const auto it = plans.find(n);
+        if (it != plans.end()) {
+            return *(it->second);
+        }
     }
 
-    ~FftContext()
+    std::lock_guard<std::mutex> create(createMutex);
+    std::unique_lock<std::shared_mutex> write(plannerGuard());
+    const auto it = plans.find(n);
+    if (it != plans.end()) {
+        return *(it->second);
+    }
+    auto entry = std::make_unique<SharedFftPlan>();
+    entry->planIn = static_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
+    entry->planOut = static_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
+    // FFTW_MEASURE 在建计划时试跑几种算法并挑最快的，代价是首次几毫秒，
+    // 换来之后每帧上万次 FFT 的稳定加速（约为 ESTIMATE 的 2~3 倍）。
+    entry->plan = fftw_plan_dft_1d(n, entry->planIn, entry->planOut, FFTW_FORWARD, FFTW_MEASURE);
+    SharedFftPlan *raw = entry.get();
+    plans.emplace(n, std::move(entry));
+    return *raw;
+}
+
+// 每线程各自的输入/输出缓冲（fftw_malloc 保证与建计划时相同的对齐）。
+struct FftBuffers
+{
+    int n = 0;
+    FftwComplex *in = nullptr;
+    FftwComplex *out = nullptr;
+
+    explicit FftBuffers(int len)
+        : n(len)
     {
-        if (forwardPlan) {
-            fftw_destroy_plan(forwardPlan);
+        in = static_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
+        out = static_cast<FftwComplex *>(fftw_malloc(sizeof(FftwComplex) * n));
+    }
+
+    ~FftBuffers()
+    {
+        if (in) {
+            fftw_free(in);
         }
-        if (inBuf) {
-            fftw_free(inBuf);
-        }
-        if (outBuf) {
-            fftw_free(outBuf);
+        if (out) {
+            fftw_free(out);
         }
     }
 };
 
-FftContext &getFftContext(int n)
+FftBuffers &threadFftBuffers(int n)
 {
-    static thread_local std::unordered_map<int, std::unique_ptr<FftContext>> contexts;
-    auto it = contexts.find(n);
-    if (it == contexts.end()) {
-        it = contexts.emplace(n, std::make_unique<FftContext>(n)).first;
+    static thread_local std::unordered_map<int, std::unique_ptr<FftBuffers>> bufs;
+    auto it = bufs.find(n);
+    if (it == bufs.end()) {
+        it = bufs.emplace(n, std::make_unique<FftBuffers>(n)).first;
     }
     return *(it->second);
+}
+
+// 执行前向变换：计划共享、缓冲私有，读锁保证不与 planner 重叠。
+void executeForward(int n, FftwComplex *in, FftwComplex *out)
+{
+    SharedFftPlan &plan = sharedFftPlan(n);
+    std::shared_lock<std::shared_mutex> read(plannerGuard());
+    fftw_execute_dft(plan.plan, in, out);
 }
 
 std::vector<double> hammingWindow(int n)
@@ -152,40 +218,40 @@ FrameGeometry geometryFor(const RadarFrame &frame)
 void fftwForward(const std::vector<Complex> &in, int outN, std::vector<Complex> &out)
 {
     out.assign(outN, Complex(0.0, 0.0));
-    FftContext &ctx = getFftContext(outN);
+    FftBuffers &buf = threadFftBuffers(outN);
     const int copyN = std::min(static_cast<int>(in.size()), outN);
     for (int i = 0; i < copyN; ++i) {
-        ctx.inBuf[i][0] = in[i].real();
-        ctx.inBuf[i][1] = in[i].imag();
+        buf.in[i][0] = in[i].real();
+        buf.in[i][1] = in[i].imag();
     }
     for (int i = copyN; i < outN; ++i) {
-        ctx.inBuf[i][0] = 0.0;
-        ctx.inBuf[i][1] = 0.0;
+        buf.in[i][0] = 0.0;
+        buf.in[i][1] = 0.0;
     }
-    fftw_execute(ctx.forwardPlan);
+    executeForward(outN, buf.in, buf.out);
 
     for (int i = 0; i < outN; ++i) {
-        out[i] = Complex(ctx.outBuf[i][0], ctx.outBuf[i][1]);
+        out[i] = Complex(buf.out[i][0], buf.out[i][1]);
     }
 }
 
 void fftwForwardReal(const std::vector<double> &in, int outN, std::vector<Complex> &out)
 {
     out.assign(outN, Complex(0.0, 0.0));
-    FftContext &ctx = getFftContext(outN);
+    FftBuffers &buf = threadFftBuffers(outN);
     const int copyN = std::min(static_cast<int>(in.size()), outN);
     for (int i = 0; i < copyN; ++i) {
-        ctx.inBuf[i][0] = in[i];
-        ctx.inBuf[i][1] = 0.0;
+        buf.in[i][0] = in[i];
+        buf.in[i][1] = 0.0;
     }
     for (int i = copyN; i < outN; ++i) {
-        ctx.inBuf[i][0] = 0.0;
-        ctx.inBuf[i][1] = 0.0;
+        buf.in[i][0] = 0.0;
+        buf.in[i][1] = 0.0;
     }
-    fftw_execute(ctx.forwardPlan);
+    executeForward(outN, buf.in, buf.out);
 
     for (int i = 0; i < outN; ++i) {
-        out[i] = Complex(ctx.outBuf[i][0], ctx.outBuf[i][1]);
+        out[i] = Complex(buf.out[i][0], buf.out[i][1]);
     }
 }
 
@@ -366,11 +432,16 @@ std::vector<uint8_t> fastCfar2D(
     }
 
     const bool useQuad = config.perQuadrant && config.method == CfarMethod::Os;
-    const int quadCap = nominalCells / 4 + 8;
+    // 缓冲按「粗窗口」容量申请：正常参数下实际写入数正好等于 nominalCells
+    // （粗窗口减去保护窗），但多普勒维是循环取值——当 dopplerBins < 2*winD+1
+    // 时同一行会被 kd 和 kd+dopplerBins 各算一次，写入数会超过 nominalCells。
+    // 按粗窗口尺寸分配即可覆盖这种情况，容量只大几百个 float，不构成开销。
+    const int grossCells = (2 * winD + 1) * (2 * winR + 1);
+    const int quadCap = grossCells;
 
     // 一次扫描内 (N, k) 组合很少（只有距离边界会退化），缓存门限系数避免重复二分。
     auto processRows = [&](int dFrom, int dTo) {
-        std::vector<float> ring(static_cast<size_t>(nominalCells) + 4);
+        std::vector<float> ring(static_cast<size_t>(grossCells) + 4);
         std::vector<float> quad[4];
         if (useQuad) {
             for (auto &q : quad) {
@@ -519,6 +590,14 @@ ProcessingWorker::ProcessingWorker(QObject *parent)
 {
     fastCfarConfig_ = loadFastCfarConfig();
     init_steering();
+}
+
+void ProcessingWorker::warmUpFft(int length)
+{
+    if (length <= 0) {
+        return;
+    }
+    (void)sharedFftPlan(length);
 }
 
 void ProcessingWorker::enqueueFrame(const RadarFrame &frame)

@@ -342,6 +342,27 @@ cmake --build build
 `dump_old` / `dump_new` 用同一份真机 `raw_serial.dat` 跑完整链路，25 帧的检测数
 与点云数完全相同。
 
+## FFTW 线程安全（闪退的根因）
+
+`FFTW_MEASURE` 把一帧的 FFT 提速明显，但 FFTW 的 planner 不是线程安全的：
+「唯一线程安全的例程是 fftw_execute，且它**不得与 planner 并发**」。本工程链接的是
+3.3.5 系列 DLL，没有 `fftw_make_planner_thread_safe()`。之前每个处理线程用
+`thread_local` 缓存自己的计划，6 个 worker 在首帧同时建计划，正好踩中两条禁忌，
+现场表现为**首个完整帧到达后直接闪退**：崩溃模块要么是 `libfftw3-3.dll`
+（0xc0000005），要么是 `ntdll` 的堆损坏（0xc0000374）。
+
+现在的约定（`src/ProcessingWorker.cpp` 顶部注释同样写了）：
+
+- 计划**进程级共享**，每个长度只建一次；
+- 建计划持写锁、`fftw_execute_dft` 持读锁，两者永不重叠；
+- 执行用 new-array 接口，各线程带自己的 `fftw_malloc` 缓冲（对齐一致），
+  不再让多个线程抢同一对数组；
+- `ProcessingWorker::warmUpFft()` 由主线程在起 worker 之前预热 128（多普勒）与
+  256（距离）两种长度，运行期没有 planner 活动，读锁不会被打断。
+
+验证：6 线程用真机 `raw_serial.dat` 同时跑处理链（每轮 37 帧 × 8 轮），
+改造前 6/6 崩溃，改造后 6/6 通过；单帧耗时与改造前持平（21.3 ms，499 点/帧）。
+
 ## Main Files
 
 - `src/MainWindow.*`: UI, command loading/sending, rate display

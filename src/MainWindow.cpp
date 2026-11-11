@@ -280,6 +280,16 @@ MainWindow::MainWindow(QWidget *parent)
 
     const int ideal = QThread::idealThreadCount();
     const int processWorkerCount = qBound(1, ideal - 2, 6);
+
+    // 先把 FFT 计划建好再起 worker：FFTW 的 planner 不能与 fftw_execute 并发，
+    // 否则 6 个 worker 首帧同时建计划会崩（堆损坏 / 崩在 libfftw3-3.dll）。
+    // 两个长度分别对应多普勒 FFT（kDopplerLoops）和距离 FFT（2 × 每 chirp 采样点，
+    // commond 配置固定 128 采样）。若真机采样点不同，首帧会退化为按需建计划，
+    // 由 ProcessingWorker 内部的读写锁兜住，只是首帧略慢。
+    constexpr int kSamplesPerChirp = 128;
+    ProcessingWorker::warmUpFft(RadarProtocol::kDopplerLoops);
+    ProcessingWorker::warmUpFft(2 * kSamplesPerChirp);
+
     for (int i = 0; i < processWorkerCount; ++i) {
         auto *thread = new QThread(this);
         auto *worker = new ProcessingWorker();

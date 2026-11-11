@@ -42,6 +42,12 @@ public:
 
     explicit ProcessingWorker(QObject *parent = nullptr);
 
+    // 预建 FFT 计划。FFTW 的 planner 不是线程安全的，而且「建计划」不能与
+    // 「执行计划」并发；多线程处理启动后再建计划就可能崩（堆损坏/崩在
+    // libfftw3-3.dll）。主线程应在起 worker 之前调用，把用到的长度都预热好，
+    // 运行期就只剩 fftw_execute_dft，没有 planner 活动。
+    static void warmUpFft(int length);
+
 public slots:
     void enqueueFrame(const RadarFrame &frame);
     void processPending();
