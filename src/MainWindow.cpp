@@ -446,27 +446,48 @@ void MainWindow::buildUi()
     root->addLayout(rateLayout);
 
     auto *vizLayout = new QHBoxLayout();
+    vizLayout->setContentsMargins(0, 0, 0, 0);
+    vizLayout->setSpacing(6);
     // 显示区从左到右：视频、RD Map、3D 点云。
-    // 两个 QLabel 面板固定尺寸：QLabel 显示 pixmap 后 sizeHint 会变成图像大小，
-    // 把布局/窗口撑大又缩回（开关摄像头、首帧到达时窗口跳变的主因）。
-    // 固定后窗口大小稳定，图像经 KeepAspectRatio 缩放到面板内显示。
+    //
+    // 三个面板必须同高：以前两个 QLabel 用 setFixedSize(384,384) 把高度钉死，
+    // 而 3D 视图是 stretch 1 的伸缩项，会吃掉可视区的全部高度，结果点云窗口
+    // 比另外两个高一截。现在只锁宽度（384，横向不跳），高度交给布局统一分配，
+    // 三者始终等高，窗口拉大时一起变大。
+    //
+    // 纵向策略用 Ignored 而不是 Expanding：QLabel 显示 pixmap 后 sizeHint 会变成
+    // 图像尺寸，Expanding 会让 sizeHint 参与布局最小尺寸计算，图像跟着面板变大
+    // → sizeHint 再变大，窗口最小高度被一步步顶上去（开关摄像头时窗口跳变的
+    // 老毛病）。Ignored 让 QLabel 的尺寸意见完全失效，高度只由下面的
+    // kPanelMinHeight 兜底，而拉伸时它照样分到整行高度。
+    //
+    // 三者共用一个下限：默认 1300x650 窗口下可视区正好分到下限高度（与改造前
+    // 384 的观感一致），窗口放大时再一起长高。
+    constexpr int kPanelMinHeight = 384;
+
     cameraLabel_ = new QLabel(center);
-    cameraLabel_->setFixedSize(384, 384);
+    cameraLabel_->setFixedWidth(384);
+    cameraLabel_->setMinimumHeight(kPanelMinHeight);
+    cameraLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Ignored);
     cameraLabel_->setAlignment(Qt::AlignCenter);
     cameraLabel_->setStyleSheet(QStringLiteral("background:#fff; color:#bbb; border:1px solid #cac9c9;"));
     cameraLabel_->setText(QStringLiteral("Camera (synced)"));
     vizLayout->addWidget(cameraLabel_);
 
     rdMapLabel_ = new QLabel(center);
-    rdMapLabel_->setFixedSize(384, 384);
+    rdMapLabel_->setFixedWidth(384);
+    rdMapLabel_->setMinimumHeight(kPanelMinHeight);
+    rdMapLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Ignored);
     rdMapLabel_->setAlignment(Qt::AlignCenter);
     rdMapLabel_->setStyleSheet(QStringLiteral("background:#fff; color:#bbb; border:1px solid #cac9c9;"));
     rdMapLabel_->setText(QStringLiteral("RD Map"));
     vizLayout->addWidget(rdMapLabel_);
 
     // 3D 点云视图（Q3DScatter）：pointCloudReady 直达；显示时经 RadarPose
-    // 把雷达本地坐标映射到全局坐标（config/radar_pose.json），红色标记雷达位置
+    // 把雷达本地坐标映射到全局坐标（config/radar_pose.json），红色标记雷达位置。
+    // 最小高度与左右两个面板取同一个值，避免它自己把可视区顶得比旁边高。
     pointCloudView_ = new PointCloud3DView(center);
+    pointCloudView_->setMinimumHeight(kPanelMinHeight);
     vizLayout->addWidget(pointCloudView_, 1);
     root->addLayout(vizLayout, 1);
 

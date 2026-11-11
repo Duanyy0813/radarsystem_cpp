@@ -214,7 +214,11 @@ PointCloud3DView::PointCloud3DView(QWidget *parent)
 
 QSize PointCloud3DView::minimumSizeHint() const
 {
-    return QSize(480, 420);
+    // 这里只报内部布局的实际下限（容器 200 + 控件行 + 状态行），约 250 px。
+    // 可视区三个面板共同的高度下限由 MainWindow 统一设定（kPanelMinHeight），
+    // 不在这里写死 —— 写死 420 会把整行顶高，左边的视频/RD 面板更矮，三个
+    // 窗口就高度不齐了。
+    return QSize(480, 300);
 }
 
 void PointCloud3DView::createGraph()
