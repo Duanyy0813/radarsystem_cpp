@@ -88,6 +88,10 @@ public slots:
     // Re-read config/radar_pose.json and rebuild the marker + scaling.
     void reloadPose();
 
+    // 场景重建的最小间隔（毫秒）。低配模式下主窗口会把它调大，减少
+    // resetArray 的次数；不影响数据本身，只是画面刷得慢一些。
+    void setRebuildInterval(int ms);
+
 private slots:
     void onPresetChanged(int index);
     void onFpsMeasured(double fps);
@@ -182,4 +186,12 @@ private:
     int filteredOut_ = 0; // points dropped by the Z < 0 floor filter this frame
     int drawnPointCount_ = 0; // points actually in the scene (window >= 1 frame)
     double renderFps_ = 0.0;
+
+    // 场景重建节流。Q3DScatter 每次 resetArray 都要重传顶点缓冲，
+    // 低配机（尤其软件 OpenGL）单次重建能到几十毫秒，占满 GUI 线程后
+    // 界面就会拖不动。这里保证两次重建至少间隔 rebuildIntervalMs_，
+    // 期间的帧只入 history_，由 pending 定时器把最新状态画出来。
+    qint64 rebuildIntervalMs_ = 80;
+    qint64 lastRebuildMs_ = 0;
+    bool rebuildPending_ = false;
 };

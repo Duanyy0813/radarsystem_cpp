@@ -64,11 +64,15 @@ private slots:
     void onStartRecordClicked();
     // 采集倒计时：只更新 UI 大字倒计时（采集期间不播报）
     void onCaptureCountdown(int remainingSec, int totalSec);
-    void onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs);
+    void onFrameProcessed(int pointCount, const QImage &rdImage, qint64 frameTimestampMs);
     void onFrameParsed(const RadarFrame &frame);
     void onParserSpeedUpdated(double fps);
     void onTcpStatusChanged(bool listening, quint16 port, int clientCount, const QString &lastError);
     void onTcpFrameSent(qint64 sequence);
+    // 点云发布开关：默认关闭（低配机、现场测试大多不需要 TCP 输出）
+    void onTcpPublishToggled(bool enabled);
+    // 低配模式：隔帧处理 + 降低界面刷新率（录制期间自动恢复全帧）
+    void onLowSpecToggled(bool enabled);
     void updateTcpStatus();
 
 signals:
@@ -111,6 +115,12 @@ private:
     QLabel *pointsLabel_ = nullptr;
     QLabel *tcpStatusLabel_ = nullptr;
     QLabel *currentFrameLabel_ = nullptr;
+    QCheckBox *tcpPublishCheck_ = nullptr;   // 点云发布（TCP 9000）总开关
+    bool tcpPublishEnabled_ = false;         // false 时不监听、不序列化、不广播
+    QCheckBox *lowSpecCheck_ = nullptr;      // 低配模式：隔帧处理 + 更低刷新率
+    bool lowSpecMode_ = false;
+    int frameSkipCounter_ = 0;               // 隔帧处理用（仅低配模式且未录制时生效）
+    qint64 processedFrameCount_ = 0;         // 已处理帧数（与 TCP 是否开启无关）
     QLabel *rdMapLabel_ = nullptr;
     // 3D 点云视图（Q3DScatter）：显示时经 RadarPose 把雷达本地坐标映射到全局坐标
     PointCloud3DView *pointCloudView_ = nullptr;
@@ -144,6 +154,10 @@ private:
     qint64 rxBytesThisSecond_ = 0;
     int framesThisSecond_ = 0;
     int lastFramePointCount_ = 0;
+    // 界面渲染节流：RD 谱图与摄像头预览的最小重绘间隔（毫秒）。
+    // 数据链路（TCP 发布 / 录制 / 统计）不受影响，只降低画面刷新率。
+    qint64 uiPaintIntervalMs_ = 100;
+    qint64 lastUiPaintMs_ = 0;
     double parserFps_ = 0.0;
     bool tcpListening_ = false;
     quint16 tcpPort_ = 0;

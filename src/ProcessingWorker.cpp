@@ -653,17 +653,20 @@ void ProcessingWorker::processPending()
     pointCloud.chirpCount = frame.chirpCount;
     pointCloud.sampleCount = frame.sampleCount;
     std::vector<uint8_t> selectedDetect;
-    const QImage xy = buildXYCloudImage(detect, dopplerCube, geo.dopplerBins,
-                                        geo.rangeBins, geo.virtualRx,
-                                        &pointCloud, &selectedDetect);
+    buildPointCloud(detect, dopplerCube, geo.dopplerBins, geo.rangeBins,
+                    geo.virtualRx, &pointCloud, &selectedDetect);
     QImage rd = rawRd;
-    if (rdNorm.size() == detect.size() && selectedDetect.size() == detect.size()) {
-        rd = renderRdImage(rdNorm, selectedDetect, geo.dopplerBins, geo.rangeBins);
+    // 正常帧 rawRd 为空（见 buildRdImage 结尾），这里统一画一次：
+    // 优先用 selectedDetect —— 只把真正生成点云的检测单元标红。
+    if (rd.isNull() && rdNorm.size() == detect.size()) {
+        const std::vector<uint8_t> &marks =
+            (selectedDetect.size() == detect.size()) ? selectedDetect : detect;
+        rd = renderRdImage(rdNorm, marks, geo.dopplerBins, geo.rangeBins);
     }
     emit pointCloudReady(pointCloud);
     // 时间戳 = 雷达帧完整到达串口时的墙钟时刻（RadarParser 打的戳），
     // UI 用它在摄像头缓冲里找同一时刻的画面，抵消解析+DSP 的管线延迟
-    emit frameProcessed(pointCloud.points.size(), rd, xy,
+    emit frameProcessed(pointCloud.points.size(), rd,
                         pointCloud.timestamp.toMSecsSinceEpoch());
 
     bool needsContinue = false;
@@ -839,7 +842,10 @@ QImage ProcessingWorker::buildRdImage(
         *outRdNorm = rdNorm;
     }
 
-    return renderRdImage(rdNorm, detect, kDoppler, kRangeBins);
+    // 正常帧不在这里画图：上层要用 selectedDetect（只标被 DOA 采用的点）
+    // 重新渲染一次，这里再画一遍等于每帧白渲染一张 256x24 的图。
+    // 只有异常帧需要把调试图返回给界面，正常帧返回空图。
+    return QImage();
 }
 
 QImage ProcessingWorker::renderRdImage(
@@ -850,21 +856,24 @@ QImage ProcessingWorker::renderRdImage(
 {
     QImage img(rangeBins, dopplerBins, QImage::Format_RGB32);
     auto rdIndex = [=](int d, int r) { return d * rangeBins + r; };
+    // 按行取 scanLine 直写 QRgb：原来逐像素 setPixel 每次都要走一遍
+    // 格式判断/像素指针计算，3072 个单元就是 3072 次函数调用。
     for (int d = 0; d < dopplerBins; ++d) {
+        auto *line = reinterpret_cast<QRgb *>(img.scanLine(d));
         for (int r = 0; r < rangeBins; ++r) {
-            const float v = rdNorm[rdIndex(d, r)];
+            if (detect[rdIndex(d, r)] != 0) {
+                line[r] = qRgb(255, 30, 30);
+                continue;
+            }
+            const float v = static_cast<float>(rdNorm[rdIndex(d, r)]);
             // Jet colormap: blue->cyan->yellow->red
             const float four = 4.0f * v;
             const double rf = std::clamp(std::min(four - 1.5, -four + 4.5), 0.0, 1.0);
             const double gf = std::clamp(std::min(four - 0.5, -four + 3.5), 0.0, 1.0);
             const double bf = std::clamp(std::min(four + 0.5, -four + 2.5), 0.0, 1.0);
-            if (detect[rdIndex(d, r)] != 0) {
-                img.setPixel(r, d, qRgb(255, 30, 30));
-            } else {
-                img.setPixel(r, d, qRgb(static_cast<int>(255.0 * rf),
-                                        static_cast<int>(255.0 * gf),
-                                        static_cast<int>(255.0 * bf)));
-            }
+            line[r] = qRgb(static_cast<int>(255.0 * rf),
+                           static_cast<int>(255.0 * gf),
+                           static_cast<int>(255.0 * bf));
         }
     }
     return img;
@@ -1030,7 +1039,7 @@ ProcessingWorker::FastCfarConfig ProcessingWorker::loadFastCfarConfig() const
                .arg(config.perQuadrant ? QStringLiteral("true") : QStringLiteral("false"));
     return config;
 }
-QImage ProcessingWorker::buildXYCloudImage(
+void ProcessingWorker::buildPointCloud(
     const std::vector<uint8_t> &detect,
     const std::vector<Complex> &dopplerCube,
     int dopplerBins,
@@ -1039,38 +1048,21 @@ QImage ProcessingWorker::buildXYCloudImage(
     PointCloudFrame *outPointCloud,
     std::vector<uint8_t> *outSelectedDetect) const
 {
-    QImage img(640, 640, QImage::Format_RGB32);
-    img.fill(qRgb(255, 255, 255));
-    QPainter p(&img);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(QPen(QColor(100, 100, 90), 1));
-    p.drawRect(39, 39, 560, 560);
-    p.drawLine(320, 40, 320, 599);
-    p.drawLine(40, 320, 599, 320);
-
     auto idx = [=](int d, int r) { return d * rangeBins + r; };
     auto dcIndex = [=](int d, int vr, int r) { return ((d * virtualRx + vr) * rangeBins + r); };
     if (outSelectedDetect) {
         outSelectedDetect->assign(detect.size(), 0);
     }
     if (detect.empty() || dopplerCube.empty()) {
-        p.setPen(QPen(QColor(50, 50, 50), 1));
-        p.drawText(45, 30, QStringLiteral("2D XY Cloud (no detections)"));
-        p.end();
-        return img;
+        return;
     }
-    constexpr float dim = 0.5f;
     constexpr int searchAngle = 70;
     constexpr int angleStep = 3; // coarser search for real-time speed
     constexpr int gridN = (searchAngle * 2 / angleStep) + 1;
 
     constexpr double rRes = 0.08;
     constexpr double vRes = 0.07;
-    // Range axis length follows the frame: a 10fps commond that changes the
-    // sample count must move the outer ring accordingly, not stay at 128 bins.
-    const double maxRange = rangeBins * rRes;
     const double dopplerCenter = dopplerBins * 0.5;
-    const double maxSpeed = std::max(1e-6, dopplerCenter * vRes);
     auto sIdx = [](int i, int j, int n) { return ((i * gridN + j) * 24 + n); };
     struct DetectionCell { int d; int r; };
     std::vector<DetectionCell> candidates;
@@ -1083,18 +1075,16 @@ QImage ProcessingWorker::buildXYCloudImage(
         }
     }
 
-    struct RenderPoint {
-        int d;
-        int r;
-        int px;
-        int py;
-        int speedColor;
-        PointCloudPoint point;
-    };
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const int threadCount = std::min<int>(static_cast<int>(hw), 6);
+    // 每帧起 std::async 线程本身有开销（Windows 上一次创建约 0.1 ms），
+    // 候选点很少时（弱目标帧、空场景）分块反而更慢，直接单线程跑完。
+    constexpr size_t kMinPointsForThreading = 64;
+    int threadCount = candidates.size() >= kMinPointsForThreading
+                          ? std::min<int>(static_cast<int>(hw), 6)
+                          : 1;
+    threadCount = std::max(1, threadCount);
     const int chunk = std::max(1, static_cast<int>(candidates.size()) / threadCount);
-    std::vector<std::future<std::vector<RenderPoint>>> futures;
+    std::vector<std::future<std::vector<PointCloudPoint>>> futures;
     futures.reserve(threadCount);
 
     for (int t = 0; t < threadCount; ++t) {
@@ -1104,7 +1094,7 @@ QImage ProcessingWorker::buildXYCloudImage(
             continue;
         }
         futures.push_back(std::async(std::launch::async, [=, &candidates, &dopplerCube]() {
-            std::vector<RenderPoint> out;
+            std::vector<PointCloudPoint> out;
             out.reserve(end - begin);
 
             // 生成一个点（角度已由空间谱搜索确定）
@@ -1122,24 +1112,15 @@ QImage ProcessingWorker::buildXYCloudImage(
                     return;
                 }
 
-                const float x = rr * std::sin(azi);
-                const float y = rr * std::sin(ele) * std::cos(azi);
-                const float z = rr * std::cos(ele) * std::cos(azi);
-                const float nx = std::clamp(x / maxRange, -1.0, 1.0);
-                const float ny = std::clamp(y / maxRange, -1.0, 1.0);
-                const int px = 320 + static_cast<int>(nx * 270.0f);
-                const int py = 320 - static_cast<int>(ny * 270.0f);
-                const int speedColor = static_cast<int>(
-                    std::clamp((v + maxSpeed) / (2.0 * maxSpeed), 0.0, 1.0) * 255.0);
                 PointCloudPoint point;
-                point.x = x;
-                point.y = y;
-                point.z = z;
+                point.x = rr * std::sin(azi);
+                point.y = rr * std::sin(ele) * std::cos(azi);
+                point.z = rr * std::cos(ele) * std::cos(azi);
                 point.velocity = v;
                 point.intensity = static_cast<float>(bestPower);
                 point.rangeBin = r;
                 point.dopplerBin = d;
-                out.push_back({d, r, px, py, speedColor, point});
+                out.push_back(point);
             };
 
             // 空间谱搜索：2209 个角度 x 24 阵元 = 每点 5 万次复数乘加，是整帧
@@ -1199,22 +1180,19 @@ QImage ProcessingWorker::buildXYCloudImage(
         }));
     }
 
-    p.setPen(QPen(QColor(60, 230, 255), 5));
-    int plotted = 0;
     for (auto &f : futures) {
-        const std::vector<RenderPoint> pts = f.get();
-        for (const RenderPoint &pt : pts) {
-            p.setPen(QPen(QColor(255 - pt.speedColor, 80, pt.speedColor), 3));
-            p.setBrush(p.pen().color());
-            p.drawEllipse(QPointF(pt.px, pt.py), 2, 2); 
+        std::vector<PointCloudPoint> pts = f.get();
+        if (outPointCloud) {
+            outPointCloud->points.reserve(outPointCloud->points.size()
+                                          + static_cast<qsizetype>(pts.size()));
+        }
+        for (const PointCloudPoint &pt : pts) {
             if (outSelectedDetect) {
-                (*outSelectedDetect)[idx(pt.d, pt.r)] = 1;
+                (*outSelectedDetect)[idx(pt.dopplerBin, pt.rangeBin)] = 1;
             }
             if (outPointCloud) {
-                outPointCloud->points.push_back(pt.point);
+                outPointCloud->points.append(pt);
             }
-            ++plotted;
         }
     }
-    return img;
 }

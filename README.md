@@ -260,8 +260,9 @@ cmake --build build
 
 ## TCP Point Cloud Output
 
-- The app starts a TCP server on `0.0.0.0:9000` by default.
-- Every processed frame is sent as one line of compact JSON.
+- **默认关闭**：界面勾选 `Publish Cloud (TCP)` 后才在 `0.0.0.0:9000` 监听，
+  未勾选时既不监听也不做 JSON 序列化（现场大多用不到，省下来的都是纯开销）。
+- 每处理一帧发送一行紧凑 JSON（客户端未连接时直接返回，不做序列化）。
 - Message type is `point_cloud_frame`.
 - Each frame includes `sequence`, `timestamp`, `chirpCount`, `sampleCount`, and `points`.
 - Each point includes `x`, `y`, `z`, `velocity`, `intensity`, `rangeBin`, and `dopplerBin`.
@@ -297,6 +298,36 @@ cmake --build build
 - CFAR 作用在线性功率图上，不使用按全局最大值归一化的显示数据。
 - 启动时日志会打印 `N`、`k` 和实际生效的门限系数，便于核对。
 - 如果配置文件缺失或格式错误，程序会回退到内置默认值并输出日志。
+
+## 低配机器与性能开关
+
+真机上跑得动，不代表换一台低配电脑也跑得动。下面几处原本是每帧都在付的钱，
+现在要么删掉、要么按需关闭：
+
+- **删掉每帧 640×640 的 2D 点云图**（`buildXYCloudImage` → `buildPointCloud`：
+  现在只做 DOA 空间谱搜索和点云生成，不再建 QImage、画抗锯齿边框/十字/圆点）。
+  3D 视图上线后这张图已经没有消费者，却每帧还要画一遍并把 1.6 MB 位图跨线程
+  传给界面。RD 图也改成只渲染一次（原来 `buildRdImage` 画一张、`processPending`
+  又用 `selectedDetect` 画一张覆盖掉）。
+- **RD 图行指针直写**：`QImage::setPixel` 逐像素改 `scanLine` + `QRgb*`，
+  输出逐像素一致。
+- **界面渲染节流**：RD 谱图与摄像头预览最多 10 Hz 重绘（`uiPaintIntervalMs_`）。
+  缩放一帧 1080p 预览是本函数里最贵的一步，而人眼对 10 Hz 以上的变化不敏感。
+- **3D 场景重建节流**：两次 `resetArray` 至少间隔 80 ms，间隔内的帧只进
+  `history_`，由 pending 定时器把最新状态画出来 —— 降负载但不丢最后一帧。
+- **点云发布默认关闭**：见上一节。
+
+`Low-spec mode` 复选框（默认关闭）给更低一档的手段：
+
+- **隔帧处理**：每 2 帧只处理 1 帧，DSP 负载直接减半。**录制期间自动恢复全帧**
+  （以 `RecordingManager::isRecording()` 为准），否则 `points.jsonl` /
+  `frames.csv` 会缺帧。
+- RD / 摄像头刷新降到 5 Hz，3D 重建间隔 200 ms。
+
+改动前后用同一份真机数据做了等价性验证（`git HEAD` 版本 vs 当前版本，
+两份 `captures/*/raw_serial.dat` 各 25 帧）：**逐帧检测单元数、`hits`、点云点数、
+RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 1186 ms
+（省的是 QPainter 与重复渲染，DOA/CFAR 本身没有动）。
 
 ## 处理链性能（CPU 占用）
 

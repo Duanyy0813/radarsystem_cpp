@@ -313,7 +313,13 @@ MainWindow::MainWindow(QWidget *parent)
     } else {
         logMessage(QStringLiteral("警告: 日志文件创建失败，本次运行只在界面显示"));
     }
-    emit startTcpServer(9000);
+    // 点云发布默认关闭（见 buildUi 里的 Publish Cloud 复选框）：
+    // 没有客户端时 broadcastFrame 本来就会提前返回，但监听端口和界面上的
+    // 状态更新仍然是白付的；现场用不到 TCP 输出时干脆不开。
+    tcpPublishEnabled_ = tcpPublishCheck_ && tcpPublishCheck_->isChecked();
+    if (tcpPublishEnabled_) {
+        emit startTcpServer(9000);
+    }
     updateTcpStatus();
 
     dataProcessTimer_ = new QTimer(this);
@@ -446,13 +452,32 @@ void MainWindow::buildUi()
     rxRateLabel_ = new QLabel(QStringLiteral("RX Rate: 0 B/s"), center);
     processRateLabel_ = new QLabel(QStringLiteral("Process Rate: 0 frame/s"), center);
     pointsLabel_ = new QLabel(QStringLiteral("Last Frame Points: 0"), center);
-    tcpStatusLabel_ = new QLabel(QStringLiteral("TCP: starting..."), center);
+    tcpStatusLabel_ = new QLabel(QStringLiteral("TCP: off"), center);
     currentFrameLabel_ = new QLabel(QStringLiteral("Current Frame: -"), center);
+    // 点云发布默认关闭：默认不监听端口、不做 JSON 序列化。需要对接外部
+    // 程序（每帧一行 JSON）时勾上即可，勾选后才启动监听。
+    tcpPublishCheck_ = new QCheckBox(QStringLiteral("Publish Cloud (TCP)"), center);
+    tcpPublishCheck_->setChecked(false);
+    tcpPublishCheck_->setToolTip(QStringLiteral(
+        "开启后在本机 9000 端口发布每帧点云（一行 JSON）。\n"
+        "低配机器建议保持关闭：不监听、不序列化，省 CPU。"));
+    connect(tcpPublishCheck_, &QCheckBox::toggled, this, &MainWindow::onTcpPublishToggled);
+    // 低配模式：交给用户在目标机上按需开启，默认保持完整处理能力。
+    lowSpecCheck_ = new QCheckBox(QStringLiteral("Low-spec mode"), center);
+    lowSpecCheck_->setChecked(false);
+    lowSpecCheck_->setToolTip(QStringLiteral(
+        "低配机器卡顿时勾选：\n"
+        "· 隔帧处理（每 2 帧只处理 1 帧，CPU 减半）\n"
+        "· RD / 点云画面刷新降到 5 Hz\n"
+        "录制期间自动恢复全帧处理，不影响采集数据完整性。"));
+    connect(lowSpecCheck_, &QCheckBox::toggled, this, &MainWindow::onLowSpecToggled);
     rateLayout->addWidget(rxRateLabel_);
     rateLayout->addWidget(processRateLabel_);
     rateLayout->addWidget(pointsLabel_);
     rateLayout->addWidget(tcpStatusLabel_);
     rateLayout->addWidget(currentFrameLabel_);
+    rateLayout->addWidget(tcpPublishCheck_);
+    rateLayout->addWidget(lowSpecCheck_);
     root->addLayout(rateLayout);
 
     auto *vizLayout = new QHBoxLayout();
@@ -937,13 +962,26 @@ void MainWindow::logMessage(const QString &message)
     LogManager::instance().write(QStringLiteral("APP"), message);
 }
 
-void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs)
+void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, qint64 frameTimestampMs)
 {
     ++framesThisSecond_;
+    ++processedFrameCount_;
     lastFramePointCount_ = pointCount;
-    if (!rdImage.isNull()) {
-        rdMapLabel_->setPixmap(QPixmap::fromImage(rdImage).scaled(
-            rdMapLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+    // 帧计数改由这里驱动：TCP 发布默认关闭后，原来挂在 frameSent 上的
+    // "Current Frame" 就再也不动了（没有客户端时不会发帧）。
+    currentFrameLabel_->setText(QStringLiteral("Current Frame: %1").arg(processedFrameCount_));
+    // 界面渲染节流：低配机上每帧都做 QPixmap::fromImage + scaled 会直接把
+    // GUI 线程占满（缩放一次就是上百万像素的重采样），而人眼对 10 Hz 以上
+    // 的变化并不敏感。这里按最小间隔丢弃中间帧，只影响显示，不影响
+    // 点云发布、录制与统计。
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool allowUiUpdate = (nowMs - lastUiPaintMs_) >= uiPaintIntervalMs_;
+    if (allowUiUpdate) {
+        lastUiPaintMs_ = nowMs;
+        if (!rdImage.isNull()) {
+            rdMapLabel_->setPixmap(QPixmap::fromImage(rdImage).scaled(
+                rdMapLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+        }
     }
     // 点云不再走 2D 渲染图：pointCloudReady 已直连 PointCloud3DView，
     // 显示时按 config/radar_pose.json 的位姿把本地坐标映射到全局坐标
@@ -962,13 +1000,17 @@ void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, const Q
                                               &camJpeg, &camJpegSize);
         if (!camImage.isNull()) {
             hasCam = true;
-            cameraLabel_->setPixmap(QPixmap::fromImage(camImage).scaled(
-                cameraLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
-            cameraStatusLabel_->setText(
-                QStringLiteral("Cam: sync Δ%1ms (buf %2)")
-                    .arg(camOffsetMs >= 0 ? QStringLiteral("+") + QString::number(camOffsetMs)
-                                          : QString::number(camOffsetMs))
-                    .arg(cameraSync_->bufferedCount()));
+            // 预览同样按节流间隔刷新：1080p 帧缩放到控件尺寸是本函数里
+            // 最贵的一步，而录制用的仍是同一帧的原始 JPEG，清晰度不受影响。
+            if (allowUiUpdate) {
+                cameraLabel_->setPixmap(QPixmap::fromImage(camImage).scaled(
+                    cameraLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+                cameraStatusLabel_->setText(
+                    QStringLiteral("Cam: sync Δ%1ms (buf %2)")
+                        .arg(camOffsetMs >= 0 ? QStringLiteral("+") + QString::number(camOffsetMs)
+                                              : QString::number(camOffsetMs))
+                        .arg(cameraSync_->bufferedCount()));
+            }
             lastSyncDisplayTsMs_ = QDateTime::currentMSecsSinceEpoch();
             cameraSyncedMode_ = true;
         }
@@ -987,6 +1029,14 @@ void MainWindow::onFrameParsed(const RadarFrame &frame)
 {
     if (processingWorkers_.isEmpty()) {
         return;
+    }
+    // 低配模式隔帧处理：每 2 帧只处理 1 帧，DSP 负载直接减半。
+    // 录制期间必须全帧，否则 points.jsonl / frames.csv 会缺帧，所以
+    // 这里以 isRecording() 为准自动恢复全量处理。
+    if (lowSpecMode_ && !(recorder_ && recorder_->isRecording())) {
+        if ((frameSkipCounter_++ & 1) != 0) {
+            return;
+        }
     }
     ProcessingWorker *worker = processingWorkers_[nextProcessWorkerIndex_];
     nextProcessWorkerIndex_ = (nextProcessWorkerIndex_ + 1) % processingWorkers_.size();
@@ -1155,12 +1205,46 @@ void MainWindow::onTcpStatusChanged(bool listening, quint16 port, int clientCoun
 
 void MainWindow::onTcpFrameSent(qint64 sequence)
 {
+    // 只记录，不改 "Current Frame" 标签：标签由 onFrameProcessed 按已处理
+    // 帧数驱动，关闭点云发布时也要保持跳动。
     lastSentFrameSequence_ = sequence;
-    currentFrameLabel_->setText(QStringLiteral("Current Frame: %1").arg(lastSentFrameSequence_));
+}
+
+void MainWindow::onLowSpecToggled(bool enabled)
+{
+    lowSpecMode_ = enabled;
+    frameSkipCounter_ = 0;
+    // 正常 10 Hz；低配 5 Hz。3D 场景重建同理（84ms ≈ 12 Hz → 200ms = 5 Hz）。
+    uiPaintIntervalMs_ = enabled ? 200 : 100;
+    if (pointCloudView_) {
+        pointCloudView_->setRebuildInterval(enabled ? 200 : 80);
+    }
+    logMessage(enabled
+                   ? QStringLiteral("低配模式已开启：隔帧处理 + 界面 5 Hz（录制期间自动恢复全帧）")
+                   : QStringLiteral("低配模式已关闭：全帧处理 + 界面 10 Hz"));
+}
+
+void MainWindow::onTcpPublishToggled(bool enabled)
+{
+    tcpPublishEnabled_ = enabled;
+    if (enabled) {
+        emit startTcpServer(9000);
+        logMessage(QStringLiteral("[TCP] 点云发布已开启（端口 9000）"));
+    } else {
+        if (tcpPointCloudServer_) {
+            QMetaObject::invokeMethod(tcpPointCloudServer_, "stop", Qt::QueuedConnection);
+        }
+        logMessage(QStringLiteral("[TCP] 点云发布已关闭"));
+    }
+    updateTcpStatus();
 }
 
 void MainWindow::updateTcpStatus()
 {
+    if (!tcpPublishEnabled_) {
+        tcpStatusLabel_->setText(QStringLiteral("TCP: off"));
+        return;
+    }
     if (tcpListening_) {
         tcpStatusLabel_->setText(QStringLiteral("TCP: 0.0.0.0:%1, clients=%2")
                                      .arg(tcpPort_)

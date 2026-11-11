@@ -53,7 +53,9 @@ public slots:
     void processPending();
 
 signals:
-    void frameProcessed(int chirpCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs);
+    // 只发 RD 谱图：2D 点云图早已由 3D 视图取代（pointCloudReady 直连），
+    // 原先每帧还要画一张 640x640 的抗锯齿图并跨线程传 1.6 MB，纯属浪费。
+    void frameProcessed(int chirpCount, const QImage &rdImage, qint64 frameTimestampMs);
     void pointCloudReady(const PointCloudFrame &frame);
 
 private:
@@ -67,14 +69,16 @@ private:
         const std::vector<uint8_t> &detect,
         int dopplerBins,
         int rangeBins) const;
-    QImage buildXYCloudImage(
+    // 对每个检测单元做 DOA 空间谱搜索，输出点云与「被采用」的检测图。
+    // 不再顺带渲染 2D 俯视图：那张图只服务过早期 2D 显示，现在是纯开销。
+    void buildPointCloud(
         const std::vector<uint8_t> &detect,
         const std::vector<std::complex<double>> &dopplerCube,
         int dopplerBins,
         int rangeBins,
         int virtualRx,
-        PointCloudFrame *outPointCloud = nullptr,
-        std::vector<uint8_t> *outSelectedDetect = nullptr) const;
+        PointCloudFrame *outPointCloud,
+        std::vector<uint8_t> *outSelectedDetect) const;
     
     QMutex mutex_;
     QQueue<RadarFrame> frameQueue_;

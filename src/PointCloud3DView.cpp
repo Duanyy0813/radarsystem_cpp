@@ -14,8 +14,10 @@
 #include <QValue3DAxis>
 
 #include <QComboBox>
+#include <QDateTime>
 #include <QLabel>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -499,6 +501,11 @@ void PointCloud3DView::refreshStatus()
                               .arg(speed));
 }
 
+void PointCloud3DView::setRebuildInterval(int ms)
+{
+    rebuildIntervalMs_ = std::max(0, ms);
+}
+
 void PointCloud3DView::updatePointCloud(const PointCloudFrame &frame)
 {
     ++framesReceived_;
@@ -536,7 +543,23 @@ void PointCloud3DView::updatePointCloud(const PointCloudFrame &frame)
     history_.push_back(std::move(batch));
     pruneHistory();
 
-    redrawHistory();
+    // 重建节流：场景重建（resetArray）要把点重新上传给 Q3DScatter，
+    // 低配机上单次可达几十毫秒。间隔内到达的帧只进 history_，由 pending
+    // 定时器在间隔结束时画一次最新状态——既降负载，也不会丢掉最后一帧。
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 elapsed = nowMs - lastRebuildMs_;
+    if (elapsed >= rebuildIntervalMs_) {
+        lastRebuildMs_ = nowMs;
+        rebuildPending_ = false;
+        redrawHistory();
+    } else if (!rebuildPending_) {
+        rebuildPending_ = true;
+        QTimer::singleShot(int(rebuildIntervalMs_ - elapsed), this, [this]() {
+            rebuildPending_ = false;
+            lastRebuildMs_ = QDateTime::currentMSecsSinceEpoch();
+            redrawHistory();
+        });
+    }
 }
 
 // Drop batches that fell out of the frame window (and enforce the point budget).
