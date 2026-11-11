@@ -426,6 +426,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes)
 
     pendingCloudByTs_.clear();
     bundlesSent_ = 0;
+    durationSec_ = durationSec;
     startedAt_ = now;
     expireAt_ = now.addSecs(durationSec);
     recording_ = true;
@@ -436,6 +437,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes)
     emit statusChanged(QStringLiteral("[采集] 开始：时长 %1 s，目录 %2")
                            .arg(durationSec)
                            .arg(QDir::toNativeSeparators(dirPath_)));
+    // 开始瞬间先发一次，UI 立即显示总时长、语音立即报「开始采集」
+    emit countdownTick(durationSec, durationSec_);
     return true;
 }
 
@@ -530,10 +533,14 @@ void RecordingManager::onSecondTick()
     }
     const qint64 remainMs = QDateTime::currentDateTime().msecsTo(expireAt_);
     const double rawMB = rawBytes_ / (1024.0 * 1024.0);
+    // 向上取整：定时器回调有毫秒级抖动，截断会在 1.999s 时报「1」直接跳号
+    const int remainSec = int(qMax<qint64>(0, (remainMs + 999) / 1000));
     emit statusChanged(QStringLiteral("[采集] 剩余 %1 s | 已存 %2 帧 | 原始 %3 MB")
-                           .arg(qMax<qint64>(0, remainMs / 1000))
+                           .arg(remainSec)
                            .arg(bundlesSent_)
                            .arg(rawMB, 0, 'f', 2));
+    // 倒计时播报由 UI 侧决定这一秒念不念（最后 5 秒逐秒、长采集每 10 秒）
+    emit countdownTick(remainSec, durationSec_);
 }
 
 void RecordingManager::finalize()

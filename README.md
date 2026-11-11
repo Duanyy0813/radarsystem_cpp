@@ -198,6 +198,14 @@ XY 渲染图：左键拖拽旋转、滚轮缩放、下拉框切换预设视角�
 中途再点一次（按钮变 `Stop Record`）可提前停止，已采集内容同样完整落盘。
 状态标签实时显示剩余秒数 / 已存帧数 / 原始数据量。
 
+**语音播报**：点 `Record` 后先朗读「开始采集」，**播完才真正开始采集**
+（播报时间不计入采集时长，录音里也不会混入提示音）；采集过程中只在大字倒计时上
+倒计时（最后 5 秒转红），**不播报倒计时**；采集结束朗读「采集完成」（提前停止则
+「采集已停止」）。播报期间按钮显示 `Starting...`，此时再点一次即取消。右侧
+`Voice` 复选框可随时开关语音，关闭后点 `Record` 立即开录。
+兜底逻辑见 `src/CountdownAnnouncer.*`：引擎若 4 s 内没回报「念完」，直接开始采集，
+不会把界面卡住；本机没有中文音色时朗读英文短语，完全没有音色时改用系统提示音。
+
 每次采集生成一个目录 `<exe>/captures/capture_<时间>/`：
 
 ```
@@ -233,11 +241,16 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 Run these commands inside **MSYS2 UCRT64 shell**:
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-serialport
+pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-serialport mingw-w64-ucrt-x86_64-qt6-multimedia mingw-w64-ucrt-x86_64-qt6-multimedia-wmf mingw-w64-ucrt-x86_64-qt6-datavis3d mingw-w64-ucrt-x86_64-qt6-speech
 cmake -S . -B build -G Ninja
 cmake --build build
 ./build/RadarSystem.exe
 ```
+
+倒计时语音播报依赖 `Qt6::TextToSpeech`（Windows 下走系统 SAPI 音色，
+中文播报需要系统装有中文语音包，如 `Microsoft Huihui`）。部署时需随 exe 复制
+`Qt6TextToSpeech.dll` 与 `texttospeech/qtexttospeech_sapi.dll`（`dist/` 已包含；
+另需 `libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll` 三个 MinGW 运行库）。
 
 ## TCP Point Cloud Output
 

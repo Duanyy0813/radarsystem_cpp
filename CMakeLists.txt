@@ -11,7 +11,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets SerialPort Network Multimedia DataVisualization)
+find_package(Qt6 REQUIRED COMPONENTS Widgets SerialPort Network Multimedia DataVisualization TextToSpeech)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
 
@@ -43,6 +43,8 @@ add_executable(RadarSystem
     src/CameraSync.cpp
     src/RecordingManager.h
     src/RecordingManager.cpp
+    src/CountdownAnnouncer.h
+    src/CountdownAnnouncer.cpp
 )
 
 configure_file(config/fastcfar.json ${CMAKE_BINARY_DIR}/fastcfar.json COPYONLY)
@@ -58,5 +60,6 @@ target_link_libraries(RadarSystem
         Qt6::Network
         Qt6::Multimedia
         Qt6::DataVisualization
+        Qt6::TextToSpeech
         PkgConfig::FFTW3
 )

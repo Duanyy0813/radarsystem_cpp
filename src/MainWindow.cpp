@@ -1,11 +1,13 @@
 #include "MainWindow.h"
 #include "CameraSync.h"
+#include "CountdownAnnouncer.h"
 #include "LogManager.h"
 #include "ParseWorker.h"
 #include "PointCloud3DView.h"
 #include "ProcessingWorker.h"
 #include "RecordingManager.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QColor>
 #include <QCoreApplication>
@@ -241,11 +243,36 @@ MainWindow::MainWindow(QWidget *parent)
             [this](const QString &dirPath, int framesSaved, qint64 rawBytes) {
                 recordButton_->setText(QStringLiteral("Record"));
                 recStatusLabel_->setText(QStringLiteral("REC: %1 frames").arg(framesSaved));
+                recCountdownLabel_->setText(QStringLiteral("--"));
+                recCountdownLabel_->setStyleSheet(
+                    QStringLiteral("color:#2c3e50; font-weight:bold; font-size:20px;"));
                 logMessage(QStringLiteral("[采集] 完成：帧 %1，原始 %2 MB，目录 %3")
                                .arg(framesSaved)
                                .arg(rawBytes / (1024.0 * 1024.0), 0, 'f', 2)
                                .arg(QDir::toNativeSeparators(dirPath)));
+                // 到时自动收尾播「采集结束」，提前手动停止播「采集已停止」
+                announcer_->announceStop(!captureStopManual_);
+                captureStopManual_ = false;
             });
+
+    // ---- 采集倒计时语音播报（Qt TextToSpeech，Windows 走系统 SAPI 音色）----
+    announcer_ = new CountdownAnnouncer(this);
+    announcer_->setEnabled(speechCheck_->isChecked());
+    connect(announcer_, &CountdownAnnouncer::info, this, &MainWindow::logMessage);
+    // 「开始采集」念完才真正开录，避免播报时间占用采集窗口
+    connect(announcer_, &CountdownAnnouncer::announcementFinished, this, [this]() {
+        if (pendingCaptureStart_) {
+            beginCapture();
+        }
+    });
+    // 引擎在构造时就绪，上面的 info 早于连接建立，这里补一条启动日志
+    logMessage(QStringLiteral("[播报] %1").arg(announcer_->statusText()));
+    connect(speechCheck_, &QCheckBox::toggled, this, [this](bool on) {
+        announcer_->setEnabled(on);
+        logMessage(QStringLiteral("[播报] 语音播报已%1").arg(on ? QStringLiteral("开启")
+                                                              : QStringLiteral("关闭")));
+    });
+    connect(recorder_, &RecordingManager::countdownTick, this, &MainWindow::onCaptureCountdown);
 
     const int ideal = QThread::idealThreadCount();
     const int processWorkerCount = qBound(1, ideal - 2, 6);
@@ -454,11 +481,21 @@ void MainWindow::buildUi()
     captureSecondsSpin_->setValue(5);
     captureSecondsSpin_->setSuffix(QStringLiteral(" s"));
     recordButton_ = new QPushButton(QStringLiteral("Record"), center);
+    recCountdownLabel_ = new QLabel(QStringLiteral("--"), center);
+    recCountdownLabel_->setMinimumWidth(58);
+    recCountdownLabel_->setAlignment(Qt::AlignCenter);
+    recCountdownLabel_->setStyleSheet(
+        QStringLiteral("color:#2c3e50; font-weight:bold; font-size:20px;"));
+    speechCheck_ = new QCheckBox(QStringLiteral("Voice"), center);
+    speechCheck_->setChecked(true);
+    speechCheck_->setToolTip(QStringLiteral("采集时语音播报倒计时（最后 5 秒逐秒报数，长采集每 10 秒报一次）"));
     recStatusLabel_ = new QLabel(QStringLiteral("REC: off"), center);
     cameraLayout->addWidget(new QLabel(QStringLiteral("Capture:"), center));
     cameraLayout->addWidget(captureSecondsSpin_);
     cameraLayout->addWidget(recordButton_);
+    cameraLayout->addWidget(recCountdownLabel_);
     cameraLayout->addWidget(recStatusLabel_);
+    cameraLayout->addWidget(speechCheck_);
     root->addLayout(cameraLayout);
 
     logText_ = new QTextEdit(center);
@@ -972,11 +1009,36 @@ void MainWindow::onCameraError(const QString &text)
     }
 }
 
+void MainWindow::onCaptureCountdown(int remainingSec, int /*totalSec*/)
+{
+    if (remainingSec <= 0) {
+        return;
+    }
+
+    // 采集过程中只更新大字倒计时，不播报（语音只在开始/结束两个节点响）
+    recCountdownLabel_->setText(QStringLiteral("%1").arg(remainingSec));
+    const bool urgent = remainingSec <= 5;
+    recCountdownLabel_->setStyleSheet(
+        urgent ? QStringLiteral("color:#c0392b; font-weight:bold; font-size:24px;")
+               : QStringLiteral("color:#2c3e50; font-weight:bold; font-size:20px;"));
+}
+
 void MainWindow::onStartRecordClicked()
 {
     if (recorder_->isRecording()) {
+        captureStopManual_ = true;
         logMessage(QStringLiteral("[采集] 手动提前停止，已采集内容仍然完整落盘"));
         recorder_->stop();
+        return;
+    }
+
+    // 已经点了开始、正在等「开始采集」播完：再点一次等于取消
+    if (pendingCaptureStart_) {
+        pendingCaptureStart_ = false;
+        pendingCaptureSec_ = 0;
+        announcer_->stopSpeaking();
+        recordButton_->setText(QStringLiteral("Record"));
+        logMessage(QStringLiteral("[采集] 已取消（开始提示播报期间再次点击）"));
         return;
     }
 
@@ -994,10 +1056,44 @@ void MainWindow::onStartRecordClicked()
         notes.append(QStringLiteral("相机: 未开启（本次采集无视频帧）"));
     }
 
-    const int seconds = captureSecondsSpin_->value();
-    if (recorder_->start(seconds, notes)) {
-        recordButton_->setText(QStringLiteral("Stop Record"));
+    pendingCaptureSec_ = captureSecondsSpin_->value();
+    pendingCaptureNotes_ = notes;
+
+    // 先播「开始采集」，念完再真正开录：录音里不会混进提示语，
+    // 采集时长也不会被播报时间吃掉。无语音（关闭/无音色）时立即开录。
+    if (announcer_->announceStart()) {
+        pendingCaptureStart_ = true;
+        recordButton_->setText(QStringLiteral("Starting..."));
+        logMessage(QStringLiteral("[采集] 等待「开始采集」播报结束，随后开始采集 %1 s")
+                       .arg(pendingCaptureSec_));
+        // 兜底：引擎异常不回调时最多等 4 s（提示语本身约 1 s），不能让采集卡住
+        QTimer::singleShot(4000, this, [this]() {
+            if (pendingCaptureStart_) {
+                logMessage(QStringLiteral("[采集] 播报未回调，超时后直接开始采集"));
+                beginCapture();
+            }
+        });
+        return;
     }
+
+    beginCapture();
+}
+
+void MainWindow::beginCapture()
+{
+    if (!pendingCaptureStart_ && pendingCaptureSec_ <= 0) {
+        return;
+    }
+    pendingCaptureStart_ = false;
+    const int seconds = pendingCaptureSec_;
+    pendingCaptureSec_ = 0;
+
+    if (recorder_->start(seconds, pendingCaptureNotes_)) {
+        recordButton_->setText(QStringLiteral("Stop Record"));
+    } else {
+        recordButton_->setText(QStringLiteral("Record"));
+    }
+    pendingCaptureNotes_.clear();
 }
 
 void MainWindow::onParserSpeedUpdated(double fps)

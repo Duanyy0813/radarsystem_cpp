@@ -13,8 +13,10 @@
 #include "TcpPointCloudServer.h"
 
 class CameraSyncController;
+class CountdownAnnouncer;
 class RecordingManager;
 class PointCloud3DView;
+class QCheckBox;
 class QSpinBox;
 
 class QComboBox;
@@ -60,6 +62,8 @@ private slots:
     void onCameraStartClicked();
     void onCameraError(const QString &text);
     void onStartRecordClicked();
+    // 采集倒计时：只更新 UI 大字倒计时（采集期间不播报）
+    void onCaptureCountdown(int remainingSec, int totalSec);
     void onFrameProcessed(int pointCount, const QImage &rdImage, const QImage &xyCloudImage, qint64 frameTimestampMs);
     void onFrameParsed(const RadarFrame &frame);
     void onParserSpeedUpdated(double fps);
@@ -74,6 +78,8 @@ signals:
 private:
     void buildUi();
     void logMessage(const QString &message);
+    // 真正调用 RecordingManager::start（由播报结束信号或超时触发）
+    void beginCapture();
 
     SerialManager *serialManager_ = nullptr;
     QThread *serialThread_ = nullptr;
@@ -125,6 +131,14 @@ private:
     QSpinBox *captureSecondsSpin_ = nullptr;
     QPushButton *recordButton_ = nullptr;
     QLabel *recStatusLabel_ = nullptr;
+    QLabel *recCountdownLabel_ = nullptr;      // 大字号倒计时
+    QCheckBox *speechCheck_ = nullptr;         // 是否语音播报
+    CountdownAnnouncer *announcer_ = nullptr;  // 采集开始/结束语音（Qt TextToSpeech）
+    bool captureStopManual_ = false;           // 提前手动停止（用于播报「已停止」而非「完成」）
+    // 点 Record 后先播「开始采集」，播完才真正开录（见 beginCapture）
+    bool pendingCaptureStart_ = false;
+    int pendingCaptureSec_ = 0;
+    QStringList pendingCaptureNotes_;
 
     QTimer rateTimer_;
     qint64 rxBytesThisSecond_ = 0;

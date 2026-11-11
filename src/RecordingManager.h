@@ -149,6 +149,8 @@ public slots:
 signals:
     void recordingFinished(const QString &dirPath, int framesSaved, qint64 rawBytes);
     void statusChanged(const QString &text);
+    // 每秒一次（开始瞬间也发一次）：剩余秒数 + 本次总时长，供 UI 倒计时与语音播报
+    void countdownTick(int remainingSec, int totalSec);
     void bundleReady(const RecordBundle &bundle); // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 
@@ -162,9 +164,10 @@ private:
 
     bool recording_ = false;
     QTimer expireTimer_;    // 到时自动收尾
-    QTimer ticker_;         // 每秒报状态
+    QTimer ticker_;         // 每秒报状态 + 倒计时
     QDateTime startedAt_;
     QDateTime expireAt_;
+    int durationSec_ = 0;   // 本次采集总时长，倒计时播报用
     QString dirPath_;
     QStringList metaNotes_;
 
