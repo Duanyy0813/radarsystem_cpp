@@ -167,6 +167,30 @@ void SerialManager::clearInputImpl()
     serial_->readAll();
 }
 
+void SerialManager::setLowLatency(bool on)
+{
+    if (QThread::currentThread() == thread()) {
+        setLowLatencyImpl(on);
+        return;
+    }
+    // 排队投递即可：命令下发本身也要经过串口线程，队列顺序天然保证
+    // "先切低延迟，后收 ACK"。不阻塞调用方（可能正处在主线程的按钮响应里）。
+    QMetaObject::invokeMethod(this, [this, on]() { setLowLatencyImpl(on); },
+                              Qt::QueuedConnection);
+}
+
+void SerialManager::setLowLatencyImpl(bool on)
+{
+    if (lowLatency_ == on) {
+        return;
+    }
+    lowLatency_ = on;
+    if (on) {
+        // 切过去之前攒下的字节立刻发出，不留尾巴
+        flushPending();
+    }
+}
+
 void SerialManager::onReadyRead()
 {
     // 立刻读空驱动缓冲（防止 overrun 丢字节），但先攒着不往外发。
@@ -176,7 +200,9 @@ void SerialManager::onReadyRead()
     }
     pendingRead_.append(data);
 
-    if (pendingRead_.size() >= kFlushBytes) {
+    // 命令配置阶段不做聚合：43 条命令是 ACK 锁步的，每条都等 8 ms
+    // 会累积成几百毫秒的配置时间。
+    if (lowLatency_ || pendingRead_.size() >= kFlushBytes) {
         flushPending();
         return;
     }

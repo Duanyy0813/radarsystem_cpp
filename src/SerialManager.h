@@ -37,6 +37,11 @@ public:
     // 作为槽经信号连接时可安全排队投递到串口线程，顺序先于后续写命令。
     void clearInputBuffer();
 
+    // 低延迟模式：每读到一批立刻发出，不做聚合。命令配置阶段用，因为
+    // 43 条命令是 ACK 锁步的，8 ms 的聚合延迟会乘以条数变成几百毫秒。
+    // 推流阶段关掉（默认），改成按批聚合以压低跨线程事件密度。
+    void setLowLatency(bool on);
+
 signals:
     void dataReceived(const QByteArray &data);
     void serialError(const QString &errorText);
@@ -53,6 +58,7 @@ private:
     bool sendImpl(const QByteArray &bytes, QString *errorMessage);
     void clearInputImpl();
     void flushPending();
+    void setLowLatencyImpl(bool on);
 
     QSerialPort *serial_;
     std::atomic_bool opened_{false};
@@ -65,6 +71,7 @@ private:
     // 这里，满 kFlushBytes 或过了 kFlushIntervalMs 再作为一批发出去。
     // 聚合只影响"多久发一次"，不改变字节顺序与内容。
     QByteArray pendingRead_;
+    bool lowLatency_ = false;
     // 必须是 this 的子对象指针：成员 QObject 不会随 moveToThread 一起迁移，
     // 在串口线程里 start() 一个属于主线程的定时器会直接失效。
     QTimer *flushTimer_ = nullptr;

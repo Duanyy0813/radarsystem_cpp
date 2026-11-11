@@ -136,6 +136,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (!serialManager_->sendBytes(bytes, &err)) {
             logMessage(QStringLiteral("[CFG] 发送失败: %1，序列中止").arg(err));
             commandSequencer_.abort();
+            setSerialLowLatency(false);
         }
     });
     connect(&commandSequencer_, &CommandSequencer::drainRequested,
@@ -143,6 +144,10 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&commandSequencer_, &CommandSequencer::logLine, this, &MainWindow::logMessage);
     connect(&commandSequencer_, &CommandSequencer::itemStarted,
             this, &MainWindow::onCommandItemStarted);
+    // 命令是 ACK 锁步的，串口若按推流阶段那样每 8 ms 才交一批，
+    // 43 条命令会平白多出几百毫秒。第一条命令开始时切到低延迟。
+    connect(&commandSequencer_, &CommandSequencer::itemStarted,
+            this, [this](int, const QString &) { setSerialLowLatency(true); });
     connect(&commandSequencer_, &CommandSequencer::itemFinished,
             this, &MainWindow::onCommandItemFinished);
     // 读命令的响应内容：官方流程里 ReadVersion/ReadModuleName 会带回固件信息，
@@ -196,6 +201,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&commandSequencer_, &CommandSequencer::sequenceFinished,
             this, [this](int sent, int failed) {
                 QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+                // 配置结束、进入推流：恢复串口批聚合，把事件密度压下来
+                setSerialLowLatency(false);
                 logMessage(QStringLiteral("[CFG] 配置下发完成（成功 %1 / 失败 %2），解析器已复位，"
                                           "等待数据流 (固定帧长 %3 chirps)")
                                .arg(sent)
@@ -640,6 +647,7 @@ void MainWindow::onConnectClicked()
 void MainWindow::onDisconnectClicked()
 {
     commandSequencer_.abort();
+    setSerialLowLatency(false);
     serialManager_->close();
     logMessage(QStringLiteral("Serial closed."));
 }
@@ -664,6 +672,7 @@ bool MainWindow::loadCommandFile(const QString &filePath)
     commandList_->clear();
     pendingCommands_.clear();
     commandSequencer_.abort();
+    setSerialLowLatency(false);
     int hexCount = 0;
     int textCount = 0;
     int frameCount = 0;
@@ -974,6 +983,17 @@ void MainWindow::onCommandItemStarted(int index, const QString &label)
         item->setBackground(QColor(255, 245, 200));
     }
     logMessage(QStringLiteral("[CFG] -> #%1 %2").arg(index + 1).arg(label));
+}
+
+void MainWindow::setSerialLowLatency(bool on)
+{
+    if (serialLowLatency_ == on) {
+        return;
+    }
+    serialLowLatency_ = on;
+    if (serialManager_) {
+        serialManager_->setLowLatency(on);
+    }
 }
 
 void MainWindow::onCommandItemFinished(int index, bool ok, int status, int retries)

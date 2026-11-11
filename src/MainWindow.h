@@ -58,6 +58,8 @@ private slots:
     void updateRates();
     void onCommandItemStarted(int index, const QString &label);
     void onCommandItemFinished(int index, bool ok, int status, int retries);
+    // 串口是否处于"命令低延迟"模式（配置阶段），避免重复跨线程调用
+    void setSerialLowLatency(bool on);
     void refreshCameraList();
     void onCameraStartClicked();
     void onCameraError(const QString &text);
@@ -128,6 +130,7 @@ private:
     QLabel *cloudPlaceholder_ = nullptr;
     int frameSkipCounter_ = 0;               // 隔帧处理用（仅低配模式且未录制时生效）
     qint64 processedFrameCount_ = 0;         // 已处理帧数（与 TCP 是否开启无关）
+    bool serialLowLatency_ = false;          // 配置阶段关了串口批聚合
     QLabel *rdMapLabel_ = nullptr;
     // 3D 点云视图（Q3DScatter）：显示时经 RadarPose 把雷达本地坐标映射到全局坐标
     PointCloud3DView *pointCloudView_ = nullptr;
