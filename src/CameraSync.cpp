@@ -22,12 +22,15 @@ void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
         return;
     }
     // 原始分辨率 JPEG：录制合成 MJPEG AVI 时直接使用该字节流，
-    // 不经缩放/重编码，视频清晰度与摄像头采集分辨率一致
+    // 不经缩放/重编码，视频清晰度与摄像头采集分辨率一致。
+    // 非录制状态不再编码（1080p q90 约 5 ms/帧，30fps 下纯属浪费）。
     QByteArray jpeg;
-    QBuffer buf(&jpeg);
-    buf.open(QIODevice::WriteOnly);
-    if (!img.save(&buf, "JPG", 90)) {
-        jpeg.clear();
+    if (recordMode_.load(std::memory_order_relaxed)) {
+        QBuffer buf(&jpeg);
+        buf.open(QIODevice::WriteOnly);
+        if (!img.save(&buf, "JPG", 90)) {
+            jpeg.clear();
+        }
     }
     // 预览图供 UI 显示
     QImage preview = img;
@@ -199,6 +202,13 @@ void CameraSyncController::stop()
 bool CameraSyncController::isRunning() const
 {
     return camera_ != nullptr && camera_->isActive();
+}
+
+void CameraSyncController::setRecordMode(bool on)
+{
+    if (converter_) {
+        converter_->setRecordMode(on);
+    }
 }
 
 void CameraSyncController::onVideoFrame(const QVideoFrame &frame)

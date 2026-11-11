@@ -30,9 +30,18 @@ public slots:
     // frame 拷贝是浅拷贝（引用共享），跨线程传帧代价可忽略
     void convert(const QVideoFrame &frame, qint64 tsMs);
 
+public:
+    // 是否处于录制状态。只有录制才需要原始分辨率 JPEG（合成 MJPEG AVI 用），
+    // 平时每帧编码 1080p q90 要 5 ms 左右，30fps 下白烧 0.15 核 CPU。
+    // 用原子量而不是排队调用：主线程随时可切，转换线程无锁读取。
+    void setRecordMode(bool on) { recordMode_.store(on, std::memory_order_relaxed); }
+
 signals:
     void converted(qint64 tsMs, const QImage &preview,
                    const QByteArray &jpeg, const QSize &imageSize);
+
+private:
+    std::atomic<bool> recordMode_{false};
 };
 
 // 摄像头采集 + 时间戳环形缓冲。
@@ -67,6 +76,9 @@ public:
     bool start(int deviceIndex);
     void stop();
     bool isRunning() const;
+
+    // 录制开关：只有录制期间才让转换线程编码原始分辨率 JPEG（视频合成用）
+    void setRecordMode(bool on);
 
     // 取与 tsMs（墙钟毫秒）最接近的缓冲帧；offsetMsOut 返回 (帧时间 - tsMs)。
     // jpegOut/jpegSizeOut（可选）返回该帧的原始分辨率 JPEG 及尺寸（录制用）

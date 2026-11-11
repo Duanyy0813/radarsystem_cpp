@@ -78,5 +78,7 @@ private:
     void init_steering();
     FastCfarConfig loadFastCfarConfig() const;
     std::vector<std::complex<double>> steering;
+    // 共轭导引矢量，float 交错存储 (re, im)：空间谱搜索内层用
+    std::vector<float> steeringF;
 
 };

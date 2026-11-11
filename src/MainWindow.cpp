@@ -253,6 +253,10 @@ MainWindow::MainWindow(QWidget *parent)
                 // 到时自动收尾播「采集结束」，提前手动停止播「采集已停止」
                 announcer_->announceStop(!captureStopManual_);
                 captureStopManual_ = false;
+                // 录制结束：摄像头不再需要原始分辨率 JPEG
+                if (cameraSync_) {
+                    cameraSync_->setRecordMode(false);
+                }
             });
 
     // ---- 采集倒计时语音播报（Qt TextToSpeech，Windows 走系统 SAPI 音色）----
@@ -1090,6 +1094,11 @@ void MainWindow::beginCapture()
 
     if (recorder_->start(seconds, pendingCaptureNotes_)) {
         recordButton_->setText(QStringLiteral("Stop Record"));
+        // 只有录制期间才让摄像头线程编码原始分辨率 JPEG（合成视频用），
+        // 平时每帧编码 1080p 是无谓的 CPU 开销
+        if (cameraSync_) {
+            cameraSync_->setRecordMode(true);
+        }
     } else {
         recordButton_->setText(QStringLiteral("Record"));
     }
