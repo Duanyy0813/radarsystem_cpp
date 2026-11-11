@@ -32,12 +32,17 @@ void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
             jpeg.clear();
         }
     }
-    // 预览图供 UI 显示
-    QImage preview = img;
-    if (img.width() > 640) {
-        preview = img.scaledToWidth(640, Qt::SmoothTransformation);
+    // 预览图供 UI 显示。缩放按 kPreviewIntervalMs 节流：界面最快也只用
+    // 10 Hz 的画面，30 fps 每帧都做一次 1080p→640 的平滑缩放纯属浪费。
+    // 跳过的帧复用上一张，保证上层拿到的始终是非空图。
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (lastPreview_.isNull() || (nowMs - lastPreviewMs_) >= kPreviewIntervalMs) {
+        lastPreview_ = (img.width() > 640)
+                           ? img.scaledToWidth(640, Qt::SmoothTransformation)
+                           : img;
+        lastPreviewMs_ = nowMs;
     }
-    emit converted(tsMs, preview, jpeg, img.size());
+    emit converted(tsMs, lastPreview_, jpeg, img.size());
 }
 
 // ---------- CameraSyncController ----------
@@ -154,7 +159,9 @@ bool CameraSyncController::start(int deviceIndex)
             this, &CameraSyncController::onConverted, Qt::QueuedConnection);
     connect(&convertThread_, &QThread::finished,
             converter_, &QObject::deleteLater);
-    convertThread_.start();
+    // 图像转换是可丢可慢的辅助工作：优先级压到串口/解析线程之下，
+    // 低配机上宁可掉几帧预览，也不能挤占接收与解析的时间片。
+    convertThread_.start(QThread::LowPriority);
 
     connect(sink_, &QVideoSink::videoFrameChanged,
             this, &CameraSyncController::onVideoFrame);

@@ -3,11 +3,12 @@
 #include <QDebug>
 #include <QtEndian>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
 const QByteArray kBagHead("ICLH");
-const QByteArray kBagTail("ICLT");
+const char kBagTail[] = "ICLT";
 constexpr int kHeadLen = 8;
 constexpr int kTailLen = 4;
 constexpr int kChirpHeadLen = 4;
@@ -31,21 +32,28 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
     pending_.append(raw);
     QVector<RadarFrame> outFrames;
 
+    const char *base = pending_.constData();
+    const int total = pending_.size();
+    int pos = 0;
+
     while (true) {
-        if (pending_.size() < kHeadLen) {
+        if (total - pos < kHeadLen) {
             break;
         }
 
-        const int headIdx = pending_.indexOf(kBagHead);
+        // 从游标位置找包头。原来每解出一个包就 pending_.remove(0, n) 一次，
+        // 一帧 1500+ 个包就是 1500+ 次把剩余缓冲整体前移；改成游标后整轮只在
+        // 末尾统一丢弃已消费前缀一次。
+        const int headIdx = pending_.indexOf(kBagHead, pos);
         if (headIdx < 0) {
             // No ICLH anywhere in the buffer. Keep ONLY the last kHeadLen-1
             // bytes (the longest possible split magic). The old code kept
             // kMaxBufferSize/10 = 100 KiB and silently threw away 90% of the
             // stream on every resync, which can drop valid data permanently.
-            if (pending_.size() >= kMaxBufferSize) {
+            if (total - pos >= kMaxBufferSize) {
                 const int keep = kHeadLen - 1;
-                const int drop = pending_.size() - keep;
-                pending_ = pending_.right(keep);
+                const int drop = total - pos - keep;
+                pos = total - keep;
                 stats_.resyncBytes += drop;
                 // Rare, lossy event: report it unconditionally rather than let
                 // the 1-per-second throttle swallow it.
@@ -54,74 +62,87 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
             break;
         }
 
-        if (headIdx > 0) {
-            pending_.remove(0, headIdx);
-            stats_.resyncBytes += headIdx;
+        if (headIdx > pos) {
+            stats_.resyncBytes += (headIdx - pos);
             // The first resync (command ACKs before the first data bag) is an
             // expected, important event: report it unconditionally.
-            note(QStringLiteral("[Parser] 跳过 %1 字节非 ICLH 数据后重新同步").arg(headIdx),
+            note(QStringLiteral("[Parser] 跳过 %1 字节非 ICLH 数据后重新同步").arg(headIdx - pos),
                  stats_.bagsOk == 0);
-            continue;
+            pos = headIdx;
         }
 
-        const quint16 payloadLen = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(pending_.constData() + 4));
+        const quint16 payloadLen = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(base + pos + 4));
         const int totalLen = kHeadLen + static_cast<int>(payloadLen) + kTailLen;
-        if (pending_.size() < totalLen) {
+        if (total - pos < totalLen) {
             break;
         }
 
-        const int tailStart = kHeadLen + static_cast<int>(payloadLen);
-        const QByteArray tail = pending_.mid(tailStart, kTailLen);
-        if (tail != kBagTail) {
+        const int tailStart = pos + kHeadLen + static_cast<int>(payloadLen);
+        if (std::memcmp(base + tailStart, kBagTail, kTailLen) != 0) {
             ++stats_.badTails;
-            pending_.remove(0, 1);
+            ++pos;
             ++stats_.resyncBytes;
             note(QStringLiteral("[Parser] ICLT 包尾校验失败(payloadLen=%1)，回退 1 字节重同步").arg(payloadLen));
             continue;
         }
 
-        const QByteArray payload = pending_.mid(kHeadLen, payloadLen);
-        ChirpData c1;
-        ChirpData c2;
-        if (parseOuterPacket(payload, c1, c2)) {
+        // 直接把指针传进去解析，不再为每个包 mid() 出一份 payload 副本
+        const char *payload = base + pos + kHeadLen;
+        const int payloadSize = static_cast<int>(payloadLen);
+        ChirpView c1;
+        ChirpView c2;
+        if (decodeChirp(payload, payloadSize, 0, &c1)
+            && decodeChirp(payload, payloadSize, c1.nextOffset, &c2)) {
             ++stats_.bagsOk;
             if (stats_.bagsOk == 1) {
                 note(QStringLiteral("[Parser] 收到首个有效 ICLH 包(payload=%1 字节, 每chirp采样=%2)")
                          .arg(payloadLen)
-                         .arg(c1.samples.size()), true);
+                         .arg(c1.sampleNum), true);
             }
 
+            // frameNum is a 4-bit counter that the radar increments once
+            // per complete frame. Everything accumulated since the last
+            // change is therefore one frame group. finishFrame() emits it
+            // when it holds exactly the fixed 3072 chirps.
             const int frameNum = c1.frameNum;
             if (currentFrameNum_ == -1) {
                 currentFrameNum_ = frameNum;
             } else if (frameNum != currentFrameNum_) {
-                // frameNum is a 4-bit counter that the radar increments once
-                // per complete frame. Everything accumulated since the last
-                // change is therefore one frame group. finishFrame() emits it
-                // when it holds exactly the fixed 3072 chirps.
-                if (finishFrame(currentFrameChirps_, &outFrames)) {
+                if (finishFrame(&outFrames)) {
                     updateSpeed();
                 }
-                currentFrameChirps_.clear();
+                resetFrameAccumulator();
                 currentFrameNum_ = frameNum;
             }
 
-            currentFrameChirps_.push_back(std::move(c1));
-            currentFrameChirps_.push_back(std::move(c2));
+            appendChirp(c1);
+            appendChirp(c2);
 
             // Drift guard: never let a stuck frameNum grow the current-frame
             // buffer beyond one exact fixed frame.
-            if (currentFrameChirps_.size() > kMaxChirpsPerFrame) {
-                const int removeCount = currentFrameChirps_.size() - kMaxChirpsPerFrame;
-                currentFrameChirps_.remove(0, removeCount);
-                note(QStringLiteral("[Parser] chirp 溢出，丢弃 %1 个最旧 chirp").arg(removeCount));
+            if (frameChirpCount_ > kMaxChirpsPerFrame) {
+                const int removeChirps = frameChirpCount_ - kMaxChirpsPerFrame;
+                if (frameSampleCount_ > 0) {
+                    frameSamples_.remove(0, removeChirps * frameSampleCount_);
+                }
+                frameChirpCount_ = kMaxChirpsPerFrame;
+                note(QStringLiteral("[Parser] chirp 溢出，丢弃 %1 个最旧 chirp").arg(removeChirps));
             }
         } else {
             ++stats_.badPayloads;
             note(QStringLiteral("[Parser] 包头/包尾正确但 chirp 负载无法解码(len=%1)").arg(payloadLen));
         }
 
-        pending_.remove(0, totalLen);
+        pos += totalLen;
+    }
+
+    // 整轮解析结束后才丢弃已消费的前缀：未解析完的半包原样留着等下一批字节
+    if (pos > 0) {
+        if (pos >= pending_.size()) {
+            pending_.clear();
+        } else {
+            pending_.remove(0, pos);
+        }
     }
 
     // Now that parsing is done, a healthy stream has bagsOk > 0. If bytes keep
@@ -146,18 +167,17 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
     return outFrames;
 }
 
-bool RadarParser::finishFrame(const QVector<ChirpData> &group,
-                              QVector<RadarFrame> *outFrames)
+bool RadarParser::finishFrame(QVector<RadarFrame> *outFrames)
 {
-    const int chirps = group.size();
+    const int chirps = frameChirpCount_;
     stats_.lastChirpCount = chirps;
-    stats_.lastSampleCount = group.isEmpty() ? 0 : group.first().samples.size();
+    stats_.lastSampleCount = frameSampleCount_;
 
     // 帧长是固定硬件参数：128 个多普勒循环 x 24 虚拟天线 = 3072 chirps。
     // 不再从数据学习：凑不齐 3072 的组（刚接入流中途的半帧、丢包、
     // frameNum 跳变）直接丢弃，凑齐即立刻输出，无需等待确认帧。
     const bool complete = (chirps == RadarProtocol::kChirpsPerFrame)
-                       && (stats_.lastSampleCount > 0);
+                       && (frameSampleCount_ > 0);
 
     if (!complete) {
         ++stats_.framesDropped;
@@ -165,39 +185,45 @@ bool RadarParser::finishFrame(const QVector<ChirpData> &group,
                             "可能刚接入数据流中途或链路丢包")
                  .arg(chirps)
                  .arg(RadarProtocol::kChirpsPerFrame)
-                 .arg(stats_.lastSampleCount));
+                 .arg(frameSampleCount_));
         return false;
     }
 
     // The DSP uses a single sample stride for the whole frame, so a frame with
     // mixed chirp widths is corrupt.
-    for (const ChirpData &chirp : group) {
-        if (chirp.samples.size() != stats_.lastSampleCount) {
-            ++stats_.framesDropped;
-            note(QStringLiteral("[Parser] 帧被丢弃: 同一帧内 chirp 采样数不一致 (%1 / %2)")
-                     .arg(chirp.samples.size())
-                     .arg(stats_.lastSampleCount));
-            return false;
-        }
+    if (frameSampleMismatch_) {
+        ++stats_.framesDropped;
+        note(QStringLiteral("[Parser] 帧被丢弃: 同一帧内 chirp 采样数不一致 (%1 / %2)")
+                 .arg(frameMismatchSamples_)
+                 .arg(frameSampleCount_));
+        return false;
     }
 
     RadarFrame frame;
     frame.timestamp = QDateTime::currentDateTime();
     frame.chirpCount = chirps;
-    frame.sampleCount = stats_.lastSampleCount;
-    frame.realSamples.reserve(chirps * frame.sampleCount);
-    for (const ChirpData &chirp : group) {
-        frame.realSamples += chirp.samples;
-    }
+    frame.sampleCount = frameSampleCount_;
+    // 整块搬运：原来要逐 chirp 追加 3072 次，每帧白拷 3 MB
+    frame.realSamples = std::move(frameSamples_);
     outFrames->push_back(std::move(frame));
     ++stats_.framesOut;
     ++totalFrames_;
     if (stats_.framesOut == 1) {
         note(QStringLiteral("[Parser] 首个完整帧输出: %1 chirps × %2 采样")
                  .arg(chirps)
-                 .arg(frame.sampleCount), true);
+                 .arg(frameSampleCount_), true);
     }
     return true;
+}
+
+void RadarParser::resetFrameAccumulator()
+{
+    // std::move 之后 frameSamples_ 已空；这里只需重置计数与容量提示
+    frameSamples_.clear();
+    frameChirpCount_ = 0;
+    frameSampleCount_ = 0;
+    frameSampleMismatch_ = false;
+    frameMismatchSamples_ = 0;
 }
 
 double RadarParser::parseSpeedFps() const
@@ -209,7 +235,7 @@ void RadarParser::reset()
 {
     const int dropped = pending_.size();
     pending_.clear();
-    currentFrameChirps_.clear();
+    resetFrameAccumulator();
     currentFrameNum_ = -1;
     diagnostics_.clear();
     if (dropped > 0) {
@@ -254,44 +280,48 @@ void RadarParser::note(const QString &line, bool always)
     diagnostics_.append(QLatin1Char('\n'));
 }
 
-bool RadarParser::parseOuterPacket(const QByteArray &payload, ChirpData &c1, ChirpData &c2)
+bool RadarParser::decodeChirp(const char *payload, int payloadSize, int offset, ChirpView *out) const
 {
-    int nextOffset = 0;
-    if (!parseOneChirp(payload, 0, c1, nextOffset)) {
-        return false;
-    }
-    if (!parseOneChirp(payload, nextOffset, c2, nextOffset)) {
-        return false;
-    }
-    return true;
-}
-
-bool RadarParser::parseOneChirp(const QByteArray &payload, int offset, ChirpData &chirp, int &nextOffset)
-{
-    if (offset + kChirpHeadLen > payload.size()) {
+    if (offset + kChirpHeadLen > payloadSize) {
         return false;
     }
 
-    const uchar *head = reinterpret_cast<const uchar *>(payload.constData() + offset);
+    const uchar *head = reinterpret_cast<const uchar *>(payload + offset);
     const int sampleNum = ((((head[2] & 0x0F) << 8) | head[3]) + 1) * 2;
     const int dataLen = sampleNum * 2;
     const int tailOffset = offset + kChirpHeadLen + dataLen;
-    if (tailOffset + kChirpTailLen > payload.size()) {
+    if (tailOffset + kChirpTailLen > payloadSize) {
         return false;
     }
 
-    chirp.samples.clear();
-    chirp.samples.reserve(sampleNum);
-    const char *sampleData = payload.constData() + offset + kChirpHeadLen;
-    for (int i = 0; i < sampleNum; ++i) {
-        const qint16 v = qFromBigEndian<qint16>(reinterpret_cast<const uchar *>(sampleData + i * 2));
-        chirp.samples.push_back(static_cast<double>(v));
+    const uchar *tail = reinterpret_cast<const uchar *>(payload + tailOffset);
+    out->samples = payload + offset + kChirpHeadLen;
+    out->sampleNum = sampleNum;
+    out->frameNum = ((tail[2] >> 4) & 0x0F) + 1;
+    out->nextOffset = tailOffset + kChirpTailLen;
+    return true;
+}
+
+void RadarParser::appendChirp(const ChirpView &chirp)
+{
+    if (frameSampleCount_ == 0) {
+        frameSampleCount_ = chirp.sampleNum;
+    } else if (chirp.sampleNum != frameSampleCount_) {
+        // 一帧内采样数必须一致，否则 DSP 的步长失效；先记下来，
+        // 整帧丢弃，与原来在 finishFrame 里逐 chirp 检查的效果相同。
+        frameSampleMismatch_ = true;
+        frameMismatchSamples_ = chirp.sampleNum;
     }
 
-    const uchar *tail = reinterpret_cast<const uchar *>(payload.constData() + tailOffset);
-    chirp.frameNum = ((tail[2] >> 4) & 0x0F) + 1;
-    nextOffset = tailOffset + kChirpTailLen;
-    return true;
+    const int base = frameSamples_.size();
+    frameSamples_.resize(base + chirp.sampleNum);
+    double *dst = frameSamples_.data() + base;
+    const uchar *src = reinterpret_cast<const uchar *>(chirp.samples);
+    for (int i = 0; i < chirp.sampleNum; ++i) {
+        const quint16 raw = quint16((quint16(src[2 * i]) << 8) | quint16(src[2 * i + 1]));
+        dst[i] = static_cast<double>(static_cast<qint16>(raw));
+    }
+    ++frameChirpCount_;
 }
 
 void RadarParser::updateSpeed()

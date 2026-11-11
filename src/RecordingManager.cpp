@@ -213,11 +213,21 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints)
     dirPath_ = dirPath;
     savePoints_ = savePoints;
     framesSaved_ = 0;
+    rawBytes_ = 0;
     video_.close(); // 上一次采集残留（正常为已关闭状态）
+    rawFile_.close();
 
     QDir dir(dirPath_);
     if (!dir.mkpath(QStringLiteral("."))) {
         emit ioError(QStringLiteral("无法创建采集目录: %1").arg(dirPath_));
+        return false;
+    }
+
+    // 串口原始字节：整个采集窗口内原样追加，收尾时 flush。
+    // 由本线程持盘，主线程只负责转发，不碰磁盘。
+    rawFile_.setFileName(dir.filePath(QStringLiteral("raw_serial.dat")));
+    if (!rawFile_.open(QIODevice::WriteOnly)) {
+        emit ioError(QStringLiteral("无法创建 raw_serial.dat: %1").arg(rawFile_.errorString()));
         return false;
     }
 
@@ -241,6 +251,20 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints)
         return false;
     }
     return true;
+}
+
+void RecordingWriter::appendRaw(const QByteArray &data)
+{
+    if (data.isEmpty() || !rawFile_.isOpen()) {
+        return;
+    }
+    rawFile_.write(data);
+    const qint64 before = rawBytes_;
+    rawBytes_ += data.size();
+    // 每跨过 1 MB 边界 flush 一次，崩溃时最多丢尾部 1 MB
+    if ((before >> 20) != (rawBytes_ >> 20)) {
+        rawFile_.flush();
+    }
 }
 
 void RecordingWriter::saveBundle(const RecordBundle &b)
@@ -311,6 +335,12 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
 
 void RecordingWriter::finish(const QJsonObject &meta)
 {
+    // 原始字节先落盘再关：finish 由主线程以 BlockingQueuedConnection 投递，
+    // 排在本批 appendRaw 之后，顺序有保证。
+    if (rawFile_.isOpen()) {
+        rawFile_.flush();
+        rawFile_.close();
+    }
     framesCsv_.close();
     pointsJsonl_.close();
     video_.close();
@@ -400,6 +430,10 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes, bool
     writer_->moveToThread(&writerThread_);
     connect(this, &RecordingManager::bundleReady,
             writer_, &RecordingWriter::saveBundle, Qt::QueuedConnection);
+    // 串口原始字节同样投递到写线程落盘；主线程只转发、不碰磁盘。
+    // 与 bundleReady 同源同接收者，Qt 保证按投递顺序处理。
+    connect(this, &RecordingManager::rawBytesReady,
+            writer_, &RecordingWriter::appendRaw, Qt::QueuedConnection);
     connect(this, &RecordingManager::writerFinishRequested,
             writer_, &RecordingWriter::finish, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::finished,
@@ -424,17 +458,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes, bool
         return false;
     }
 
-    // 串口原始字节
-    rawBytes_ = 0;
-    rawFile_.setFileName(QDir(dirPath_).filePath(QStringLiteral("raw_serial.dat")));
-    if (!rawFile_.open(QIODevice::WriteOnly)) {
-        emit statusChanged(QStringLiteral("[采集] 无法创建 raw_serial.dat: %1")
-                                .arg(rawFile_.errorString()));
-        writerThread_.quit();
-        writerThread_.wait();
-        writer_ = nullptr;
-        return false;
-    }
+    // 串口原始字节由写线程建文件（见 RecordingWriter::start），这里只清计数
+    rawBytes_.store(0, std::memory_order_relaxed);
 
     pendingCloudByTs_.clear();
     bundlesSent_ = 0;
@@ -463,16 +488,13 @@ void RecordingManager::stop()
 
 void RecordingManager::onRawSerial(const QByteArray &data)
 {
-    if (!recording_ || !rawFile_.isOpen() || data.isEmpty()) {
+    if (!recording_ || data.isEmpty()) {
         return;
     }
-    rawFile_.write(data);
-    const qint64 before = rawBytes_;
-    rawBytes_ += data.size();
-    // 每跨过 1 MB 边界 flush 一次，崩溃时最多丢尾部 1 MB
-    if ((before >> 20) != (rawBytes_ >> 20)) {
-        rawFile_.flush();
-    }
+    // 只累加计数并转交写线程：这里原来直接 QFile::write，数据一上 8 MB/s
+    // 主线程每秒就要做上千次写系统调用，界面立刻发顿。
+    rawBytes_.fetch_add(data.size(), std::memory_order_relaxed);
+    emit rawBytesReady(data);
 }
 
 void RecordingManager::pruneStalePending()
@@ -544,7 +566,7 @@ void RecordingManager::onSecondTick()
         return;
     }
     const qint64 remainMs = QDateTime::currentDateTime().msecsTo(expireAt_);
-    const double rawMB = rawBytes_ / (1024.0 * 1024.0);
+    const double rawMB = rawBytes_.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
     // 向上取整：定时器回调有毫秒级抖动，截断会在 1.999s 时报「1」直接跳号
     const int remainSec = int(qMax<qint64>(0, (remainMs + 999) / 1000));
     emit statusChanged(QStringLiteral("[采集] 剩余 %1 s | 已存 %2 帧 | 原始 %3 MB")
@@ -564,16 +586,12 @@ void RecordingManager::finalize()
     expireTimer_.stop();
     ticker_.stop();
 
-    // 串口原始字节收尾（主线程）
-    rawFile_.flush();
-    rawFile_.close();
-
     const double actualSec = startedAt_.msecsTo(QDateTime::currentDateTime()) / 1000.0;
 
     QJsonObject meta;
     meta[QStringLiteral("startTime")] = startedAt_.toString(Qt::ISODateWithMs);
     meta[QStringLiteral("actualDurationSec")] = actualSec;
-    meta[QStringLiteral("rawSerialBytes")] = qint64(rawBytes_);
+    meta[QStringLiteral("rawSerialBytes")] = rawBytes_.load(std::memory_order_relaxed);
     meta[QStringLiteral("rawSerialFile")] = QStringLiteral("raw_serial.dat");
     QStringList notes = metaNotes_;
     notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
@@ -598,5 +616,5 @@ void RecordingManager::onWriterFinished(const QString &dirPath, int framesSaved)
     writerThread_.wait();
     writer_ = nullptr;
 
-    emit recordingFinished(dirPath, framesSaved, rawBytes_);
+    emit recordingFinished(dirPath, framesSaved, rawBytes_.load(std::memory_order_relaxed));
 }

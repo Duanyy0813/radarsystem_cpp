@@ -13,6 +13,8 @@
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
+
 #include "PointCloudTypes.h"
 
 // 单帧采集包：雷达处理结果 + 与该帧采集时刻对齐的视频帧。
@@ -88,13 +90,16 @@ class RecordingWriter : public QObject
     Q_OBJECT
 
 public slots:
-    // 创建目录、打开 frames.csv / points.jsonl；失败返回 false。
+    // 创建目录、打开 raw_serial.dat / frames.csv / points.jsonl；失败返回 false。
     // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）。
     // savePoints=false（CFAR 关闭）时不建 points.jsonl：本次采集只有
     // raw_serial.dat + camera.avi + frames.csv + metadata.json。
     bool start(const QString &dirPath, bool savePoints);
 
     void saveBundle(const RecordBundle &bundle);
+    // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
+    // 主线程不做任何文件 IO —— 慢盘上原来每几 KB 一次 write 足以卡住界面。
+    void appendRaw(const QByteArray &data);
     // 收尾：合成 camera.avi 收口、写 metadata.json、关闭文件、发 finished。
     // meta 由主线程组装（含原始字节数等只有主线程知道的统计）。
     void finish(const QJsonObject &meta);
@@ -105,11 +110,13 @@ signals:
 
 private:
     QString dirPath_;
+    QFile rawFile_;      // 串口原始字节（本质检流，字节序与到达顺序一致）
     QFile framesCsv_;
     QFile pointsJsonl_;
     MjpegAviWriter video_;
     bool savePoints_ = true;
     int framesSaved_ = 0;
+    qint64 rawBytes_ = 0;
 };
 
 // 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
@@ -156,6 +163,7 @@ signals:
     // 每秒一次（开始瞬间也发一次）：剩余秒数 + 本次总时长，供 UI 倒计时与语音播报
     void countdownTick(int remainingSec, int totalSec);
     void bundleReady(const RecordBundle &bundle); // 内部：主线程 -> 写线程
+    void rawBytesReady(const QByteArray &data);   // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 
 private slots:
@@ -176,8 +184,8 @@ private:
     QStringList metaNotes_;
     bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl
 
-    QFile rawFile_;                 // 串口原始字节（主线程流式写，追加小、开销低）
-    qint64 rawBytes_ = 0;
+    // 已转发的原始字节数（只在这里累加，真正写盘在写线程）。UI 与 metadata 只读。
+    std::atomic<qint64> rawBytes_{0};
     int bundlesSent_ = 0;
 
     // 时间戳 -> 点云帧，等 frameProcessed 到达后配对。

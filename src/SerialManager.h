@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QByteArray>
 #include <QObject>
 #include <QSerialPort>
 #include <QThread>
+#include <QTimer>
 #include <atomic>
 
 // 雷达推流速率极高（USB CDC 下可达 10+ MB/s），QSerialPort 的 readyRead
@@ -50,7 +52,22 @@ private:
     void closeImpl();
     bool sendImpl(const QByteArray &bytes, QString *errorMessage);
     void clearInputImpl();
+    void flushPending();
 
     QSerialPort *serial_;
     std::atomic_bool opened_{false};
+
+    // ---- 读取聚合 ----
+    // 雷达推流 8~10 MB/s 时 QSerialPort 每秒能触发上千次 readyRead。每一次
+    // 都是一次跨线程投递（主线程做统计转发、解析线程做解析），事件队列会被
+    // 打成上百个几千字节的小事件，主线程光是在队列里排队就够卡了。
+    // 所以驱动缓冲仍在 readyRead 里立刻读空（不会溢出），但读到的字节先攒在
+    // 这里，满 kFlushBytes 或过了 kFlushIntervalMs 再作为一批发出去。
+    // 聚合只影响"多久发一次"，不改变字节顺序与内容。
+    QByteArray pendingRead_;
+    // 必须是 this 的子对象指针：成员 QObject 不会随 moveToThread 一起迁移，
+    // 在串口线程里 start() 一个属于主线程的定时器会直接失效。
+    QTimer *flushTimer_ = nullptr;
+    static constexpr int kFlushIntervalMs = 8;   // 约 125 批/秒
+    static constexpr int kFlushBytes = 64 * 1024; // 大包直接发，不等定时器
 };

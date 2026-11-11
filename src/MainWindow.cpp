@@ -76,7 +76,10 @@ MainWindow::MainWindow(QWidget *parent)
     serialManager_ = new SerialManager();
     serialManager_->moveToThread(serialThread_);
     QObject::connect(serialThread_, &QThread::finished, serialManager_, &QObject::deleteLater);
-    serialThread_->start();
+    // 数据链路优先级高于界面：低配机上 GUI 一次 1080p 缩放就能占住 CPU
+    // 十几毫秒，串口线程若排在后面，驱动缓冲会溢出丢字节（丢包 = 帧凑不齐）。
+    // 串口线程本身只是读+转发，占用很低，抬高优先级不会饿死界面。
+    serialThread_->start(QThread::HighPriority);
 
     // 界面日志由 LogManager 统一驱动：同一行同时落文件和显示，
     // 不会出现"界面有、文件没有"的情况。
@@ -206,6 +209,11 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&parseThread_, &QThread::finished, parseWorker_, &QObject::deleteLater);
 
     connect(this, &MainWindow::rawDataArrived, parseWorker_, &ParseWorker::enqueueData, Qt::QueuedConnection);
+    // 串口字节直达解析线程：不再经主线程中转。主线程一旦被面板渲染占住，
+    // 中转队列就会积压，解析被推后，而串口侧的驱动缓冲不会等人。
+    // enqueueData 内部自带互斥保护队列，可安全地从串口线程排队调用。
+    connect(serialManager_, &SerialManager::dataReceived,
+            parseWorker_, &ParseWorker::enqueueData, Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::frameParsed, this, &MainWindow::onFrameParsed, Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::parserSpeedUpdated, this, &MainWindow::onParserSpeedUpdated, Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::parserDiagnostics, this, [this](const QString &text) {
@@ -218,7 +226,8 @@ MainWindow::MainWindow(QWidget *parent)
         logMessage(QStringLiteral("[Parser] 统计 %1").arg(text));
     }, Qt::QueuedConnection);
 
-    parseThread_.start();
+    // 解析线程同理：帧凑不齐就是数据丢失，不能排在界面后面
+    parseThread_.start(QThread::HighPriority);
 
     tcpPointCloudServer_ = new TcpPointCloudServer();
     tcpPointCloudServer_->moveToThread(&tcpThread_);
@@ -871,9 +880,10 @@ void MainWindow::onSerialDataReceived(const QByteArray &data)
     if (recorder_ && recorder_->isRecording()) {
         recorder_->onRawSerial(data);
     }
-    // 先让命令序列挑走 ACK 帧；雷达数据帧（ICLH）不会被识别为响应，继续交给解析器
+    // 先让命令序列挑走 ACK 帧；雷达数据帧（ICLH）不会被识别为响应，继续交给解析器。
+    // 解析数据本身由 SerialManager::dataReceived 直连 ParseWorker 投递（见构造函数），
+    // 这里只做统计、落盘转发和 ACK 匹配，主线程不再担任数据中转。
     commandSequencer_.onBytesReceived(data);
-    emit rawDataArrived(data);
 }
 
 void MainWindow::onSerialError(const QString &errorText)
@@ -891,6 +901,9 @@ void MainWindow::updateRates()
     pointsLabel_->setText(cfarEnabled_
                               ? QStringLiteral("Last Frame Points: %1").arg(lastFramePointCount_)
                               : QStringLiteral("Last Frame Points: - (CFAR off)"));
+    // 帧计数改由这里驱动：TCP 发布默认关闭后，原来挂在 frameSent 上的
+    // "Current Frame" 就再也不动了（没有客户端时不会发帧）。
+    currentFrameLabel_->setText(QStringLiteral("Current Frame: %1").arg(processedFrameCount_));
 
     rxBytesThisSecond_ = 0;
     framesThisSecond_ = 0;
@@ -997,9 +1010,9 @@ void MainWindow::onFrameProcessed(int pointCount, const QImage &rdImage, qint64 
     ++framesThisSecond_;
     ++processedFrameCount_;
     lastFramePointCount_ = pointCount;
-    // 帧计数改由这里驱动：TCP 发布默认关闭后，原来挂在 frameSent 上的
-    // "Current Frame" 就再也不动了（没有客户端时不会发帧）。
-    currentFrameLabel_->setText(QStringLiteral("Current Frame: %1").arg(processedFrameCount_));
+    // 帧计数不再在这里 setText：每帧一次 QString 格式化 + 标签排版 + 重绘，
+    // 10~15 帧/秒全花在主线程上，而人眼根本看不出 1 Hz 与 15 Hz 的差别。
+    // 改由 updateRates() 以 1 Hz 刷新（processedFrameCount_ 仍在逐帧累加）。
     // 界面渲染节流：低配机上每帧都做 QPixmap::fromImage + scaled 会直接把
     // GUI 线程占满（缩放一次就是上百万像素的重采样），而人眼对 10 Hz 以上
     // 的变化并不敏感。这里按最小间隔丢弃中间帧，只影响显示，不影响

@@ -5,9 +5,15 @@ SerialManager::SerialManager(QObject *parent)
     // 作为本对象的子对象一起 moveToThread；必须用指针而非值成员，
     // 否则 QSerialPort 留在创建线程里，readyRead 仍会被 UI 阻塞拖垮。
     , serial_(new QSerialPort(this))
+    , flushTimer_(new QTimer(this))
 {
     connect(serial_, &QSerialPort::readyRead, this, &SerialManager::onReadyRead);
     connect(serial_, &QSerialPort::errorOccurred, this, &SerialManager::onErrorOccurred);
+
+    // 单次定时器：一批数据发完后不再自动重启，等下一次 readyRead 再起。
+    flushTimer_->setSingleShot(true);
+    flushTimer_->setInterval(kFlushIntervalMs);
+    connect(flushTimer_, &QTimer::timeout, this, &SerialManager::flushPending);
 }
 
 SerialManager::~SerialManager() = default;
@@ -111,6 +117,10 @@ bool SerialManager::openImpl(const QString &portName, qint32 baudRate, QString *
 
 void SerialManager::closeImpl()
 {
+    // 关闭前把没交出去的尾巴丢掉：下次打开时它已经是过期数据
+    pendingRead_.clear();
+    flushTimer_->stop();
+
     if (!serial_->isOpen()) {
         opened_.store(false, std::memory_order_release);
         return;
@@ -141,6 +151,11 @@ bool SerialManager::sendImpl(const QByteArray &bytes, QString *errorMessage)
 
 void SerialManager::clearInputImpl()
 {
+    // 待发的聚合缓冲也要清：它是"已经读进来但还没交出去"的旧数据，
+    // 留着会被当成下一条命令的 ACK。
+    pendingRead_.clear();
+    flushTimer_->stop();
+
     if (!serial_->isOpen()) {
         return;
     }
@@ -154,10 +169,32 @@ void SerialManager::clearInputImpl()
 
 void SerialManager::onReadyRead()
 {
+    // 立刻读空驱动缓冲（防止 overrun 丢字节），但先攒着不往外发。
     const QByteArray data = serial_->readAll();
-    if (!data.isEmpty()) {
-        emit dataReceived(data);
+    if (data.isEmpty()) {
+        return;
     }
+    pendingRead_.append(data);
+
+    if (pendingRead_.size() >= kFlushBytes) {
+        flushPending();
+        return;
+    }
+    if (!flushTimer_->isActive()) {
+        flushTimer_->start();
+    }
+}
+
+void SerialManager::flushPending()
+{
+    flushTimer_->stop();
+    if (pendingRead_.isEmpty()) {
+        return;
+    }
+    // swap 而不是拷贝：这批最多 64 KB，直接交出所有权
+    QByteArray batch;
+    batch.swap(pendingRead_);
+    emit dataReceived(batch);
 }
 
 void SerialManager::onErrorOccurred(QSerialPort::SerialPortError error)

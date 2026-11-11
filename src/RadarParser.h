@@ -68,23 +68,38 @@ public:
     QString takeDiagnostics();
 
 private:
-    struct ChirpData
+    // 一个 chirp 在 payload 里的解码结果（只记指针，不拷贝数据）
+    struct ChirpView
     {
-        QVector<double> samples;
+        const char *samples = nullptr; // 指向大端 int16 采样区
+        int sampleNum = 0;
         int frameNum = 0;
+        int nextOffset = 0;
     };
 
-    bool parseOuterPacket(const QByteArray &payload, ChirpData &c1, ChirpData &c2);
-    bool parseOneChirp(const QByteArray &payload, int offset, ChirpData &chirp, int &nextOffset);
+    bool decodeChirp(const char *payload, int payloadSize, int offset, ChirpView *out) const;
+    // 把解码好的 chirp 直接追加进连续采样缓冲
+    void appendChirp(const ChirpView &chirp);
     void updateSpeed();
-    // Examine a frame group that just ended (frameNum changed). Returns true
-    // when the group holds exactly the fixed kChirpsPerFrame chirps.
-    bool finishFrame(const QVector<ChirpData> &group, QVector<RadarFrame> *outFrames);
+    // 检查累积缓冲是否恰为一整帧；凑齐则输出，否则记一次 framesDropped。
+    bool finishFrame(QVector<RadarFrame> *outFrames);
+    void resetFrameAccumulator();
     void note(const QString &line, bool always = false);
 
+    // 接收缓冲。consume() 用读游标推进，整轮解析结束后才统一丢弃已消费前缀，
+    // 不再每解析出一个小包就 memmove 一次剩余数据。
     QByteArray pending_;
+
+    // 当前帧的连续采样（chirp 首尾相接），以及其 chirp 数。
+    // 原来每个 chirp 都是独立的 QVector<double>，一帧 3072 个小块，
+    // 分配/释放各 3072 次，最后还要逐块拼进整帧缓冲；这里一帧只有一块。
+    QVector<double> frameSamples_;
+    int frameChirpCount_ = 0;
+    int frameSampleCount_ = 0;      // 本帧每 chirp 采样数（0 = 还没见过）
+    bool frameSampleMismatch_ = false; // 帧内出现不同采样数的 chirp
+    int frameMismatchSamples_ = 0;     // 用于诊断文本
+
     int currentFrameNum_ = -1;
-    QVector<ChirpData> currentFrameChirps_;
     qint64 totalFrames_ = 0;
     qint64 lastFrames_ = 0;
     double speedFps_ = 0.0;

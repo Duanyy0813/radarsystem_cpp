@@ -42,6 +42,13 @@ signals:
 
 private:
     std::atomic<bool> recordMode_{false};
+
+    // 预览缩放节流。1080p→640 的平滑缩放每帧要几毫秒，而界面最多按
+    // 10 Hz 消费预览图；30 fps 全做等于白烧大半个核。间隔内的帧直接复用
+    // 上一张预览（不能留空：空图会让上层判定"本帧无视频"，录像漏写帧）。
+    QImage lastPreview_;
+    qint64 lastPreviewMs_ = 0;
+    static constexpr qint64 kPreviewIntervalMs = 80; // ~12.5 fps
 };
 
 // 摄像头采集 + 时间戳环形缓冲。
