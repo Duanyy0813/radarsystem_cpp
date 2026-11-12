@@ -1,11 +1,15 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QObject>
 #include <QSerialPort>
 #include <QThread>
 #include <QTimer>
+#include <QVector>
 #include <atomic>
+
+#include "DataArrival.h"
 
 // 雷达推流速率极高（USB CDC 下可达 10+ MB/s），QSerialPort 的 readyRead
 // 必须在驱动缓冲溢出前被及时处理。若串口对象运行在主线程，主线程只要
@@ -43,7 +47,10 @@ public:
     void setLowLatency(bool on);
 
 signals:
-    void dataReceived(const QByteArray &data);
+    // marks: 这批字节里每个子批的到达时刻（见 DataArrival.h）。聚合会把多次
+    // readyRead 合成一批发出去，所以必须把这些子批边界一起带上，否则上层只能
+    // 拿到「整批发出的时刻」，帧时间戳会跟着聚合窗口一起抖动。
+    void dataReceived(const QByteArray &data, const QVector<ArrivalMark> &marks);
     void serialError(const QString &errorText);
     void stateChanged(bool opened);
 
@@ -71,6 +78,9 @@ private:
     // 这里，满 kFlushBytes 或过了 kFlushIntervalMs 再作为一批发出去。
     // 聚合只影响"多久发一次"，不改变字节顺序与内容。
     QByteArray pendingRead_;
+    // 与 pendingRead_ 一一对应的子批到达标记：endOffset 以 pendingRead_ 的长度
+    // 为基准（见 flushPending 的说明）。
+    QVector<ArrivalMark> pendingMarks_;
     bool lowLatency_ = false;
     // 必须是 this 的子对象指针：成员 QObject 不会随 moveToThread 一起迁移，
     // 在串口线程里 start() 一个属于主线程的定时器会直接失效。

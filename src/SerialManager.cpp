@@ -7,6 +7,10 @@ SerialManager::SerialManager(QObject *parent)
     , serial_(new QSerialPort(this))
     , flushTimer_(new QTimer(this))
 {
+    // 信号参数要跨线程排队传递，必须先注册元类型
+    qRegisterMetaType<ArrivalMark>("ArrivalMark");
+    qRegisterMetaType<QVector<ArrivalMark>>("QVector<ArrivalMark>");
+
     connect(serial_, &QSerialPort::readyRead, this, &SerialManager::onReadyRead);
     connect(serial_, &QSerialPort::errorOccurred, this, &SerialManager::onErrorOccurred);
 
@@ -119,6 +123,7 @@ void SerialManager::closeImpl()
 {
     // 关闭前把没交出去的尾巴丢掉：下次打开时它已经是过期数据
     pendingRead_.clear();
+    pendingMarks_.clear();
     flushTimer_->stop();
 
     if (!serial_->isOpen()) {
@@ -154,6 +159,7 @@ void SerialManager::clearInputImpl()
     // 待发的聚合缓冲也要清：它是"已经读进来但还没交出去"的旧数据，
     // 留着会被当成下一条命令的 ACK。
     pendingRead_.clear();
+    pendingMarks_.clear();
     flushTimer_->stop();
 
     if (!serial_->isOpen()) {
@@ -198,7 +204,14 @@ void SerialManager::onReadyRead()
     if (data.isEmpty()) {
         return;
     }
+
+    // 这批字节的到达时刻。readyRead 是驱动报告「缓冲区里有数据」时发出的，
+    // readAll() 一返回就取墙钟，这是用户态能拿到的最接近「数据被主机接收」
+    // 的时刻；再往后拖（等解析、等帧凑齐）只会叠加本进程自己的调度延迟。
+    const qint64 arrivedMs = QDateTime::currentMSecsSinceEpoch();
+
     pendingRead_.append(data);
+    pendingMarks_.append(ArrivalMark{pendingRead_.size(), arrivedMs});
 
     // 命令配置阶段不做聚合：43 条命令是 ACK 锁步的，每条都等 8 ms
     // 会累积成几百毫秒的配置时间。
@@ -215,12 +228,15 @@ void SerialManager::flushPending()
 {
     flushTimer_->stop();
     if (pendingRead_.isEmpty()) {
+        pendingMarks_.clear();
         return;
     }
     // swap 而不是拷贝：这批最多 64 KB，直接交出所有权
     QByteArray batch;
     batch.swap(pendingRead_);
-    emit dataReceived(batch);
+    QVector<ArrivalMark> marks;
+    marks.swap(pendingMarks_);
+    emit dataReceived(batch, marks);
 }
 
 void SerialManager::onErrorOccurred(QSerialPort::SerialPortError error)

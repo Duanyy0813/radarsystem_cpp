@@ -878,7 +878,7 @@ void MainWindow::sendNextDataChunk()
     const QByteArray chunk = loadedData_.mid(dataSendPos_, sendSize);
     dataSendPos_ += sendSize;
 
-    emit rawDataArrived(chunk);
+    emit rawDataArrived(chunk, {});
 }
 void MainWindow::onSerialDataReceived(const QByteArray &data)
 {

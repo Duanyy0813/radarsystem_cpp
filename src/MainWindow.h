@@ -80,7 +80,9 @@ private slots:
     void updateTcpStatus();
 
 signals:
-    void rawDataArrived(const QByteArray &data);
+    // 第二参数是串口侧打的到达时刻标记；回放没有真实到达时刻，传空表，
+    // 由 ParseWorker 按「投递那一刻」补戳。
+    void rawDataArrived(const QByteArray &data, const QVector<ArrivalMark> &marks);
     void startTcpServer(quint16 port);
 
 private:

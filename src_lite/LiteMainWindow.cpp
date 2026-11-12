@@ -811,8 +811,10 @@ void LiteMainWindow::feedLoadedData()
     const int sendSize = qMin(kChunk, remaining);
     const QByteArray chunk = loadedData_.mid(int(loadPos_), sendSize);
     loadPos_ += sendSize;
+    // 回放没有串口到达时刻：传空标记，由解析线程按投递这一刻补戳
     QMetaObject::invokeMethod(parseWorker_, "enqueueData", Qt::QueuedConnection,
-                              Q_ARG(QByteArray, chunk));
+                              Q_ARG(QByteArray, chunk),
+                              Q_ARG(QVector<ArrivalMark>, QVector<ArrivalMark>()));
     // 自测：同一批字节也当串口数据喂给采集器，覆盖 raw_serial.dat 落盘路径
     if (selfTest_ && recorder_ && recorder_->isRecording()) {
         recorder_->onRawSerial(chunk);

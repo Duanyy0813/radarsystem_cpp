@@ -20,6 +20,7 @@ add_executable(RadarSystem
     src/MainWindow.h
     src/MainWindow.cpp
     src/SerialManager.h
+    src/DataArrival.h
     src/SerialManager.cpp
     src/CommandSequencer.h
     src/CommandSequencer.cpp
@@ -79,6 +80,7 @@ add_executable(RadarSystemLite
     src_lite/RdWorker.h
     src_lite/RdWorker.cpp
     src/SerialManager.h
+    src/DataArrival.h
     src/SerialManager.cpp
     src/CommandSequencer.h
     src/CommandSequencer.cpp

@@ -1,7 +1,9 @@
 #include "RadarParser.h"
 
 #include <QDebug>
+#include <QDateTime>
 #include <QtEndian>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -22,14 +24,31 @@ constexpr int kMaxBufferSize = 1024 * 1024;
 constexpr int kMaxChirpsPerFrame = RadarProtocol::kChirpsPerFrame;
 }
 
-QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
+QVector<RadarFrame> RadarParser::consume(const QByteArray &raw, const QVector<ArrivalMark> &marks)
 {
     if (!speedTimer_.isValid()) {
         speedTimer_.start();
     }
 
     stats_.bytesIn += raw.size();
+    // 本批 raw 首字节在整条数据流里的绝对偏移：marks 里的偏移是相对本批的，
+    // 解析器要用绝对偏移查表，所以在这里换算一次。
+    const qint64 batchBase = streamOffset_;
     pending_.append(raw);
+    streamOffset_ += raw.size();
+
+    // 记下这批字节的到达时刻。没有标记（回放/测试）时按「现在」补一条，
+    // 这样帧时间戳至少仍是单调的，且不会退化成一个巨大的负数。
+    if (marks.isEmpty()) {
+        arrivalMarks_.append(ArrivalMark{batchBase + raw.size(),
+                                         QDateTime::currentMSecsSinceEpoch()});
+    } else {
+        for (const ArrivalMark &m : marks) {
+            const qint64 end = qBound<qint64>(0, m.endOffset, raw.size());
+            arrivalMarks_.append(ArrivalMark{batchBase + end, m.arrivedMs});
+        }
+    }
+
     QVector<RadarFrame> outFrames;
 
     const char *base = pending_.constData();
@@ -108,7 +127,10 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
             if (currentFrameNum_ == -1) {
                 currentFrameNum_ = frameNum;
             } else if (frameNum != currentFrameNum_) {
-                if (finishFrame(&outFrames)) {
+                // 上一帧到此为止：本包首字节（pos）前一个字节就是它的最后一个
+                // 字节，用这个位置查「当时哪批数据刚到主机」，作为该帧时间戳。
+                const qint64 frameEndGlobal = pendingStartGlobal() + pos - 1;
+                if (finishFrame(&outFrames, pos > 0 ? frameEndGlobal : -1)) {
                     updateSpeed();
                 }
                 resetFrameAccumulator();
@@ -138,11 +160,13 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
 
     // 整轮解析结束后才丢弃已消费的前缀：未解析完的半包原样留着等下一批字节
     if (pos > 0) {
+        const qint64 consumedGlobal = pendingStartGlobal() + pos;
         if (pos >= pending_.size()) {
             pending_.clear();
         } else {
             pending_.remove(0, pos);
         }
+        pruneArrivalMarks(consumedGlobal);
     }
 
     // Now that parsing is done, a healthy stream has bagsOk > 0. If bytes keep
@@ -167,7 +191,32 @@ QVector<RadarFrame> RadarParser::consume(const QByteArray &raw)
     return outFrames;
 }
 
-bool RadarParser::finishFrame(QVector<RadarFrame> *outFrames)
+qint64 RadarParser::arrivalMsForGlobal(qint64 globalPos) const
+{
+    if (arrivalMarks_.isEmpty()) {
+        return 0;
+    }
+    // 第一个 endOffset > globalPos 的标记，就是包含该字节的那一批
+    const auto it = std::lower_bound(arrivalMarks_.cbegin(), arrivalMarks_.cend(), globalPos,
+                                     [](const ArrivalMark &m, qint64 v) {
+                                         return m.endOffset <= v;
+                                     });
+    if (it == arrivalMarks_.cend()) {
+        return arrivalMarks_.last().arrivedMs;
+    }
+    return it->arrivedMs;
+}
+
+void RadarParser::pruneArrivalMarks(qint64 consumedGlobal)
+{
+    // 保留最后一条「已消费」的标记：半包可能跨批，后续查的偏移仍可能落在
+    // 它里面，留一条能给出正确上界，而不是把表清空后回退到当前时刻。
+    while (arrivalMarks_.size() > 1 && arrivalMarks_.at(1).endOffset <= consumedGlobal) {
+        arrivalMarks_.removeFirst();
+    }
+}
+
+bool RadarParser::finishFrame(QVector<RadarFrame> *outFrames, qint64 frameEndGlobalPos)
 {
     const int chirps = frameChirpCount_;
     stats_.lastChirpCount = chirps;
@@ -200,7 +249,12 @@ bool RadarParser::finishFrame(QVector<RadarFrame> *outFrames)
     }
 
     RadarFrame frame;
-    frame.timestamp = QDateTime::currentDateTime();
+    // 时间戳 = 该帧最后一个字节被主机接收的时刻。原来用 currentDateTime()，
+    // 那是「解析完这一帧」的时刻：串口聚合窗口、跨线程排队、解析耗时全被算进
+    // 时间戳里，既偏晚又随负载抖动，和摄像头帧的时间戳不在同一基准上。
+    const qint64 arrivedMs = (frameEndGlobalPos >= 0) ? arrivalMsForGlobal(frameEndGlobalPos) : 0;
+    frame.timestamp = (arrivedMs > 0) ? QDateTime::fromMSecsSinceEpoch(arrivedMs)
+                                      : QDateTime::currentDateTime();
     frame.chirpCount = chirps;
     frame.sampleCount = frameSampleCount_;
     // 整块搬运：原来要逐 chirp 追加 3072 次，每帧白拷 3 MB
@@ -235,6 +289,9 @@ void RadarParser::reset()
 {
     const int dropped = pending_.size();
     pending_.clear();
+    // 重新开始推流后旧字节的到达时刻没有意义了，一并清掉
+    arrivalMarks_.clear();
+    streamOffset_ = 0;
     resetFrameAccumulator();
     currentFrameNum_ = -1;
     diagnostics_.clear();

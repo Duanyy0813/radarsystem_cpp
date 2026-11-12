@@ -7,6 +7,8 @@
 #include <QString>
 #include <QVector>
 
+#include "DataArrival.h"
+
 // One doppler loop covers every virtual antenna of the fixed 3 TX x 8 RX
 // array, and the frame length is a FIXED hardware property of this radar:
 // every complete frame is exactly kDopplerLoops doppler loops x kVirtualRx
@@ -22,6 +24,8 @@ constexpr int kChirpsPerFrame = kDopplerLoops * kVirtualRx; // fixed 3072 chirps
 
 struct RadarFrame
 {
+    // 该帧原始数据被主机接收完成的时刻（不是解析出这一帧的时刻）。
+    // 取值方式见 DataArrival.h：按帧尾字节落在哪个串口批次，取该批的到达戳。
     QDateTime timestamp;
     QVector<double> realSamples;
     int chirpCount = 0;
@@ -49,7 +53,10 @@ struct ParserStats
 class RadarParser
 {
 public:
-    QVector<RadarFrame> consume(const QByteArray &raw);
+    // marks: 本批 raw 里各子批的到达时刻（相对于 raw 起点）。解析器据此给
+    // 每帧取「帧尾字节被主机接收的时刻」作为 timestamp；为空时回退到当前时刻
+    // （测试程序、回放等没有真实到达时刻的场合）。
+    QVector<RadarFrame> consume(const QByteArray &raw, const QVector<ArrivalMark> &marks = {});
     double parseSpeedFps() const;
 
     // Drop all buffered bytes and the half-assembled frame. Called when the
@@ -82,13 +89,27 @@ private:
     void appendChirp(const ChirpView &chirp);
     void updateSpeed();
     // 检查累积缓冲是否恰为一整帧；凑齐则输出，否则记一次 framesDropped。
-    bool finishFrame(QVector<RadarFrame> *outFrames);
+    // frameEndGlobalPos 是该帧最后一个字节在整条数据流里的绝对偏移，用来查到达时刻。
+    bool finishFrame(QVector<RadarFrame> *outFrames, qint64 frameEndGlobalPos);
     void resetFrameAccumulator();
     void note(const QString &line, bool always = false);
+
+    // pending_ 的首字节在整条数据流里的绝对偏移
+    qint64 pendingStartGlobal() const { return streamOffset_ - pending_.size(); }
+    // 查「绝对偏移 pos 这个字节是在哪个批次里被收到的」对应的墙钟毫秒。
+    qint64 arrivalMsForGlobal(qint64 globalPos) const;
+    // 丢掉已经解析完的到达标记，只留一条兜底（避免标记列表无限增长）
+    void pruneArrivalMarks(qint64 consumedGlobal);
 
     // 接收缓冲。consume() 用读游标推进，整轮解析结束后才统一丢弃已消费前缀，
     // 不再每解析出一个小包就 memmove 一次剩余数据。
     QByteArray pending_;
+
+    // 已交给 consume() 的总字节数：pendingStartGlobal() 用它换算 pending_ 内
+    // 的下标到整条数据流的绝对偏移。
+    qint64 streamOffset_ = 0;
+    // (绝对偏移上界, 到达时刻)，按偏移递增。只保留尚未解析完的那一段。
+    QVector<ArrivalMark> arrivalMarks_;
 
     // 当前帧的连续采样（chirp 首尾相接），以及其 chirp 数。
     // 原来每个 chirp 都是独立的 QVector<double>，一帧 3072 个小块，
