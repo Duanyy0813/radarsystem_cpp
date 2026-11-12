@@ -336,18 +336,29 @@ void LiteMainWindow::buildUi()
     videoLabel_->setMinimumSize(640, 360);
     videoLabel_->setAlignment(Qt::AlignCenter);
     videoLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    videoLabel_->setText(QStringLiteral("Video"));
+    videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
 
     rdMapLabel_ = new QLabel(center);
     rdMapLabel_->setMinimumSize(360, 360);
     rdMapLabel_->setAlignment(Qt::AlignCenter);
     rdMapLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    rdMapLabel_->setText(QStringLiteral("RD map"));
+    rdMapLabel_->setText(QStringLiteral("RD 谱（等待雷达帧）"));
+
+    // 每块显示都带一行小标题，否则有画面之后就分不清哪边是什么
+    auto makeTitled = [center](const QString &title, QLabel *content) {
+        auto *box = new QVBoxLayout();
+        box->setSpacing(2);
+        auto *caption = new QLabel(title, center);
+        caption->setStyleSheet(QStringLiteral("color:#444; font-weight:bold;"));
+        box->addWidget(caption);
+        box->addWidget(content, 1);
+        return box;
+    };
 
     auto *displayRow = new QHBoxLayout();
-    displayRow->setSpacing(6);
-    displayRow->addWidget(videoLabel_, 3);
-    displayRow->addWidget(rdMapLabel_, 2);
+    displayRow->setSpacing(8);
+    displayRow->addLayout(makeTitled(QStringLiteral("视频"), videoLabel_), 3);
+    displayRow->addLayout(makeTitled(QStringLiteral("RD 谱（距离-多普勒功率图）"), rdMapLabel_), 2);
     root->addLayout(displayRow, 1);
 
     // ---- 状态与日志 ----
@@ -850,7 +861,18 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
             return;
         }
         setCaptureMode(true);
+        recordButton_->setText(QStringLiteral("停止采集"));
         recStatusLabel_->setText(QStringLiteral("REC: selftest"));
+
+        // 采集跑起来后截一张界面图，方便无人值守时确认布局与内容
+        QTimer::singleShot(1200, this, [this]() {
+            const QString path =
+                QCoreApplication::applicationDirPath() + QStringLiteral("/selftest_ui.png");
+            if (grab().save(path)) {
+                std::printf("SELFTEST: 界面截图 %s\n", path.toLocal8Bit().constData());
+                std::fflush(stdout);
+            }
+        });
     });
 }
 
@@ -880,7 +902,7 @@ void LiteMainWindow::onCameraStartClicked()
         cameraStatusLabel_->setText(QStringLiteral("Cam: 未开启"));
         lastCamImage_ = QImage();
         videoLabel_->setPixmap(QPixmap());
-        videoLabel_->setText(QStringLiteral("Video"));
+        videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
         logMessage(QStringLiteral("[Camera] 已关闭"));
         return;
     }
