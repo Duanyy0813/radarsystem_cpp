@@ -19,6 +19,8 @@
 #include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPixmap>
@@ -918,16 +920,38 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
                         csv.close();
                     }
 
-                    // 本次只勾「雷达数据」：应当有 raw + csv，不应该有 avi / points
+                    // 本次只勾「雷达数据」：应当有 raw + csv，不应该有 avi / points。
+                    // raw_serial.dat 只含完整帧，所以文件会比喂进去的字节略小：
+                    // 首尾残帧被剔除，剔除量必须与 metadata 对得上账。
+                    QJsonObject meta;
+                    QFile metaFile(d.filePath(QStringLiteral("metadata.json")));
+                    if (metaFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                        meta = QJsonDocument::fromJson(metaFile.readAll()).object();
+                        metaFile.close();
+                    }
+                    bool startsAtFrame = false;
+                    QFile rawFile(rawInfo.filePath());
+                    if (rawFile.open(QIODevice::ReadOnly)) {
+                        startsAtFrame = rawFile.read(4) == QByteArray("ICLH");
+                        rawFile.close();
+                    }
+                    const qint64 fileBytes = meta.value(QStringLiteral("rawSerialFileBytes")).toInt(-1);
+                    const int rawFrames = meta.value(QStringLiteral("rawSerialFrames")).toInt(-1);
+                    const qint64 trimmed = meta.value(QStringLiteral("rawTrimmedBytes")).toInt(-1);
+                    const bool rawOk = startsAtFrame
+                                       && fileBytes == rawInfo.size()
+                                       && rawFrames == csvRows
+                                       && trimmed == selfTestRawBytes_ - rawInfo.size()
+                                       && rawInfo.size() < selfTestRawBytes_;
                     const bool ok = framesSaved > 0 && rawInfo.exists() && !hasAvi && !hasPoints
-                                    && csvRows == framesSaved
-                                    && rawInfo.size() == selfTestRawBytes_
+                                    && csvRows == framesSaved && rawOk
                                     && !lastRdImage_.isNull()
                                     && lastRdImage_.width() == 128 && lastRdImage_.height() == 128;
 
-                    std::printf("SELFTEST: 帧数=%d  frames.csv=%d 行  raw=%lld B（喂入 %lld B）\n",
+                    std::printf("SELFTEST: 帧数=%d  frames.csv=%d 行  raw=%lld B（喂入 %lld B，"
+                                "剔除 %lld B / 完整帧 %d）\n",
                                 framesSaved, csvRows, (long long)rawInfo.size(),
-                                (long long)selfTestRawBytes_);
+                                (long long)selfTestRawBytes_, (long long)trimmed, rawFrames);
                     std::printf("SELFTEST: 产物 raw=%d csv=%d avi=%d points=%d  RD谱=%dx%d\n",
                                 rawInfo.exists() ? 1 : 0, hasCsv ? 1 : 0, hasAvi ? 1 : 0,
                                 hasPoints ? 1 : 0, lastRdImage_.width(), lastRdImage_.height());

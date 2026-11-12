@@ -1,6 +1,7 @@
 #include "RecordingManager.h"
 
 #include "AppPaths.h"
+#include "RadarParser.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -13,6 +14,11 @@
 
 namespace
 {
+// 整帧切片必须与解析器用同一个帧长，否则 raw 与 csv 会按不同的边界切帧。
+// 以后帧长改成运行时学习，这里会编译失败提醒同步。
+static_assert(RawFrameSlicer::kChirpsPerFrame == RadarProtocol::kChirpsPerFrame,
+              "RawFrameSlicer and RadarParser must agree on chirps per frame");
+
 // 小端字节辅助：AVI/BITMAPINFOHEADER 均为小端
 void appendU32(QByteArray &ba, quint32 v)
 {
@@ -230,7 +236,7 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
     saveVideo_ = saveVideo;
     videoFromCameraFrames_ = videoFromCameraFrames;
     framesSaved_ = 0;
-    rawBytes_ = 0;
+    rawFlushMb_ = 0;
     firstFrameAnnounced_ = false;
     videoIdxByCamTs_.clear();
     video_.close(); // 上一次采集残留（正常为已关闭状态）
@@ -242,7 +248,9 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
         return false;
     }
 
-    // 串口原始字节：整个采集窗口内原样追加，收尾时 flush。
+    // 串口原始字节：整个采集窗口内先按帧切好，只把完整帧写进 raw_serial.dat。
+    // 录制起止几乎必然落在某帧传输中途，那一帧的头/尾字节在窗口外，写进文件
+    // 既是一个不可用的残帧，又会让「csv 第 i 行 ↔ raw 第 i 帧」整体错位。
     // 由本线程持盘，主线程只负责转发，不碰磁盘。
     if (saveRadar) {
         rawFile_.setFileName(dir.filePath(QStringLiteral("raw_serial.dat")));
@@ -250,8 +258,13 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
             emit ioError(QStringLiteral("无法创建 raw_serial.dat: %1").arg(rawFile_.errorString()));
             return false;
         }
+        rawSlicer_.begin([this](const char *data, std::size_t size) {
+            return rawFile_.isOpen()
+                && rawFile_.write(data, qint64(size)) == qint64(size);
+        });
     } else {
         rawFile_.setFileName(QString());
+        rawSlicer_.begin({}); // 不保存原始数据时切片器不接收数据
     }
 
     framesCsv_.setFileName(dir.filePath(QStringLiteral("frames.csv")));
@@ -281,11 +294,14 @@ void RecordingWriter::appendRaw(const QByteArray &data)
     if (data.isEmpty() || !rawFile_.isOpen()) {
         return;
     }
-    rawFile_.write(data);
-    const qint64 before = rawBytes_;
-    rawBytes_ += data.size();
+    rawSlicer_.append(data.constData(), std::size_t(data.size()));
+    if (rawSlicer_.failedWrites() == 1) {
+        emit ioError(QStringLiteral("raw_serial.dat 写入失败，后续帧仍会尝试写入"));
+    }
     // 每跨过 1 MB 边界 flush 一次，崩溃时最多丢尾部 1 MB
-    if ((before >> 20) != (rawBytes_ >> 20)) {
+    const int mb = int(rawSlicer_.written() >> 20);
+    if (mb != rawFlushMb_) {
+        rawFlushMb_ = mb;
         rawFile_.flush();
     }
 }
@@ -419,7 +435,9 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
 void RecordingWriter::finish(const QJsonObject &meta)
 {
     // 原始字节先落盘再关：finish 由主线程以 BlockingQueuedConnection 投递，
-    // 排在本批 appendRaw 之后，顺序有保证。
+    // 排在本批 appendRaw 之后，顺序有保证。收尾时切片器把最后一组的尾巴丢掉
+    // （它不可能在 frames.csv 里有对应行），所以文件一定停在帧边界上。
+    rawSlicer_.end();
     if (rawFile_.isOpen()) {
         rawFile_.flush();
         rawFile_.close();
@@ -430,6 +448,19 @@ void RecordingWriter::finish(const QJsonObject &meta)
 
     QJsonObject root = meta;
     root[QStringLiteral("framesSaved")] = framesSaved_;
+
+    // raw_serial.dat 只含完整帧。记录整帧切片的结果，方便解释
+    // 「串口明明收到 N 字节，文件却小了一点」以及复核 csv ↔ raw 一一对应。
+    if (!rawFile_.fileName().isEmpty()) {
+        root[QStringLiteral("rawSerialFrames")] = rawSlicer_.writtenFrames();
+        root[QStringLiteral("rawSerialFileBytes")] = rawSlicer_.written();
+        root[QStringLiteral("rawTrimmedBytes")] = rawSlicer_.droppedBytes();
+        root[QStringLiteral("rawTrimmedFrames")] = rawSlicer_.droppedFrames();
+        root[QStringLiteral("rawBadPackets")] = rawSlicer_.badPackets();
+        if (rawSlicer_.failedWrites() > 0) {
+            root[QStringLiteral("rawWriteFailures")] = rawSlicer_.failedWrites();
+        }
+    }
 
     // 本次采集实际保存了哪些内容（关闭项明确标注，避免下游把"没这个文件"
     // 误判成"采集中途丢了"）
@@ -867,9 +898,12 @@ void RecordingManager::finalize()
                                 "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
     notes.append(QStringLiteral("frames.csv: 对齐偏差上界=半个相机帧周期（30fps≈17ms），"
                                 "超出则判为无匹配（该行视频列为空）"));
+    notes.append(QStringLiteral("raw_serial.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
+                                "已在落盘前剔除，剔除量见 rawTrimmedBytes / rawTrimmedFrames；"
+                                "文件从帧边界开始、到帧边界结束"));
     notes.append(QStringLiteral("frames.csv 与 raw_serial.dat 逐帧对应：录制起点所在的那一帧"
-                                "（串口字节不全在窗口内，raw 里凑不齐 3072 chirp）不计入，"
-                                "丢弃数见 droppedStraddleFrame"));
+                                "（串口字节不全在窗口内，凑不齐 3072 chirp）不计入，"
+                                "丢弃数见 droppedStraddleFrame；rawSerialFrames 应等于 csv 行数"));
     if (savePoints_) {
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
                                     "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));

@@ -289,7 +289,8 @@ sizeHint 不参与布局最小尺寸计算，否则窗口最小高度会被逐�
 每次采集生成一个目录 `<exe>/captures/capture_<时间>/`：
 
 ```
-raw_serial.dat         录制窗口内的串口原始字节（含 ICLH 帧，可用 Load Data 回放）
+raw_serial.dat         录制窗口内的完整雷达帧（frameNum 整帧切片，首尾残帧已剔除；
+                       含 ICLH 帧，可用 Load Data 回放）
 frames.csv             每帧索引/时间戳/视频对齐偏差/点数（一行一帧）；
                        radarTsMs = 该帧原始数据被主机接收的时刻，
                        camOffsetMs = 视频帧时刻 − radarTsMs
@@ -304,8 +305,12 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 
 设计要点（`src/RecordingManager.*`）：
 
-- **原始字节流式落盘**：主线程直接追加 `raw_serial.dat`（写入小、开销可忽略），
-  每 1 MB flush 一次，回放兼容现有 `Load Data` 链路。
+- **原始字节整帧落盘**：写线程里 `RawFrameSlicer`（纯 C++ 头文件，
+  `src/RawFrameSlice.h`）按 frameNum 切帧，只有凑满 3072 chirp（1536 包）的帧
+  才写进 `raw_serial.dat`；录制起止落在帧中途时，残帧与游离字节直接丢弃。
+  文件因此从帧首开始、到帧尾结束，每跨 1 MB flush 一次，回放兼容 `Load Data`。
+  切片统计写入 `metadata.json`：`rawSerialFrames` / `rawSerialFileBytes` /
+  `rawTrimmedBytes` / `rawTrimmedFrames` / `rawBadPackets`。
 - **其余产物走独立写线程**：JSONL 与视频追加全在主线程会重新引入卡顿。
   主线程只做配对和打包（`QByteArray` 浅拷贝），`RecordingWriter` 在写线程
   串行保存所有帧数据与 `frames.csv`，收尾时写 `metadata.json`。
@@ -317,12 +322,14 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
   视频清晰度与摄像头采集分辨率完全一致；收尾时按首末帧时间戳回填实测帧率。
   保存的视频帧与界面同步显示是同一帧（最近邻匹配），`camOffsetMs` 列记录
   二者的时间偏差，空表示采集时相机未开启。
-- **`frames.csv` 与 `raw_serial.dat` 逐帧一一对应**：录制起点几乎必然落在某帧
-  的传输中途，那一帧的串口字节有一部分在窗口开始之前、不会进 `raw_serial.dat`。
-  `RecordingManager` 用「窗口内收到的字节数 < 一帧的线上字节数（3072×128 =
-  829,440 B）」判掉这一帧（`droppedStraddleFrame`，正常每次 1 个）。不判掉的话
-  csv 会比 raw 多一行，按行号从 raw 取数据会整体错开一帧。
-  `tools/check_capture.py` 可以把一次采集的四份产物全部对账。
+- **`frames.csv` 与 `raw_serial.dat` 逐帧一一对应**：录制起点/终点几乎必然落在
+  某帧的传输中途，残帧的数据不完整，留着还会让「按 csv 行号从 raw 取帧」整体
+  错开一格。`RawFrameSlicer` 在落盘前把这些残帧剔除，`RecordingManager` 也用
+  「窗口内收到的字节数 < 一帧的线上字节数（3072×270 = 829,440 B）」判掉起点那一帧
+  （`droppedStraddleFrame`，正常每次 1 个）；两者都只在「看到下一帧首包」时收尾，
+  所以写进 raw 的帧集合与 csv 的行严格一致。收尾时最后一组即使凑满 3072 chirp
+  也不写（csv 里不会有这一行），宁可少存一帧也不制造错位。
+  `tools/check_capture.py` 可以把一次采集的四份产物全部对账，包括首尾是否停在帧边界。
 - **视频帧源（`RecordSaveOptions::videoFromCameraFrames`）**：
   - `false`（完整版沿用）：每个雷达帧取一张相机帧，视频帧率 = 雷达帧率
     （10~16fps）。帧数少、文件小，但播放器普遍按 30fps 播 MJPEG AVI，
@@ -385,13 +392,15 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 
 ```bash
 ./build/RadarSystemLiteCore.exe --selftest path/to/raw_serial.dat 3
-# SELFTEST: 帧数=37  frames.csv=37 行  raw=30720000 B（喂入 30720000 B）
+# SELFTEST: 帧数=47  frames.csv=47 行  raw=38983680 B（喂入 40755200 B，剔除 1771520 B / 完整帧 47）
 # SELFTEST: 产物 raw=1 csv=1 avi=0 points=0  RD谱=128x128
 # SELFTEST: PASS
 ```
 
-自测校验四件事：落盘帧数 == `frames.csv` 行数、`raw_serial.dat` 字节数与喂入量
-逐字节相等、没勾选的内容确实没有生成文件、RD 谱是 128×128。
+自测校验：落盘帧数 == `frames.csv` 行数 == `rawSerialFrames`、`raw_serial.dat`
+从 `ICLH` 帧首开始、`rawSerialFileBytes` 等于文件实际大小、`rawTrimmedBytes`
+等于「喂入字节 − 文件字节」（首尾残帧已剔除）、没勾选的内容没有生成文件、
+RD 谱是 128×128。
 
 ### 摄像头对齐：为什么精简版一开始偏了半帧
 
@@ -730,6 +739,8 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `src/CameraSync.*`: 摄像头采集 + 时间戳环形缓冲 + 与雷达帧的最近邻对齐
 - `src/FrameClock.h`: 设备时间戳 → 墙钟的换算（滑窗拟合偏移与速率差，纯头文件，
   无 Qt 依赖；`tools/frameclock_test.cpp` 可离线跑）
+- `src/RawFrameSlice.h`: 串口字节的整帧切片（按 frameNum 分组，只让完整帧进
+  `raw_serial.dat`；纯头文件，无 Qt 依赖；`tools/rawslice_test.cpp` 可拿真机 raw 离线跑）
 - `src/RecordingManager.*`: 采集落盘（两个版本共用；`RecordSaveOptions` 控制存什么）
 - `src/AppPaths.h`: 解析「程序根目录」（`RADAR_APP_ROOT` → 退回 exe 目录），
   让日志/采集/配置在分类布局下仍落在包根

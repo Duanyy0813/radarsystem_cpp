@@ -16,6 +16,7 @@
 #include <atomic>
 
 #include "PointCloudTypes.h"
+#include "RawFrameSlice.h"
 
 // 单帧采集包：雷达处理结果 + 与该帧采集时刻对齐的视频帧。
 // 经排队连接送到写线程，所以需要注册成 metatype（QByteArray/QVector 浅拷贝）。
@@ -90,7 +91,7 @@ struct RecordSaveOptions
 {
     bool savePoints = true; // points.jsonl（点云版专用，精简版恒为 false）
     bool saveVideo = true;  // camera.avi
-    bool saveRadar = true;  // raw_serial.dat（可回放的原始串口字节）
+    bool saveRadar = true;  // raw_serial.dat（只含完整帧的可回放串口字节）
     // 视频帧从哪来：
     //   false = 每个雷达帧取一张相机帧（旧行为，视频帧率 = 雷达帧率 ~15.8fps）
     //   true  = 相机帧流独立落盘（视频帧率 = 相机帧率 30fps）
@@ -118,6 +119,9 @@ public slots:
     void saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
     // 主线程不做任何文件 IO —— 慢盘上原来每几 KB 一次 write 足以卡住界面。
+    // 字节不直接落盘：先过整帧切片（见 RawFrameSlice.h），只有完整帧写进
+    // raw_serial.dat，窗口首尾的残帧丢弃 —— 残帧的 chirp 数凑不满 3072，
+    // 留着会让「csv 第 i 行 ↔ raw 第 i 帧」整体错位一格。
     void appendRaw(const QByteArray &data);
     // 收尾：合成 camera.avi 收口、写 metadata.json、关闭文件、发 finished。
     // meta 由主线程组装（含原始字节数等只有主线程知道的统计）。
@@ -144,14 +148,17 @@ private:
     // 这样 frames.csv 的 camFrameIdx 在"相机帧流"模式下依然指向正确的视频帧。
     QHash<qint64, int> videoIdxByCamTs_;
     int framesSaved_ = 0;
-    qint64 rawBytes_ = 0;
+    // raw_serial.dat 的整帧切片：只让完整帧落盘（窗口首尾的残帧丢弃）
+    RawFrameSlicer rawSlicer_;
+    int rawFlushMb_ = 0;   // 已落盘 MB 数，跨过 1 MB 边界时 flush 一次
     bool firstFrameAnnounced_ = false;
 };
 
 // 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
 //
 // 一次采集 = <exe>/captures/capture_<时间>/ 目录：
-//   raw_serial.dat         录制窗口内的串口原始字节（含 ICLH 帧，Load Data 可回放）
+//   raw_serial.dat         录制窗口内完整的雷达帧（整帧边界对齐，首尾残帧已剔除，
+//                          Load Data 可回放）
 //   frames.csv             每帧索引、时间戳、视频对齐偏差、点数（一行一帧）
 //   points.jsonl           点云（一行 = 一帧的点云，JSON Lines）
 //   camera.avi             全部视频帧合成的 MJPEG AVI（相机未开则无此文件）

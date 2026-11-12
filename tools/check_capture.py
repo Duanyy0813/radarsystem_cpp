@@ -12,6 +12,13 @@
   4. camera.avi 结构（帧数、idx1、时长）与 csv 的 camFrameIdx 是否自洽
   5. raw_serial.dat 逐包扫描（ICLH/ICLT、frameNum 分组、是否有重同步）
   6. csv 行与 raw 里的完整帧是否一一对应（差一帧就是首帧被裁掉了）
+  7. raw_serial.dat 是否只含完整帧：帧首之前无游离字节、帧尾无残余、无残帧组，
+     且与 metadata 里的 rawSerialFrames / rawSerialFileBytes / rawTrimmedBytes 对账
+
+注：老版本（2026-11-12 之前）的采集会把录制窗口首尾的残帧也写进 raw，
+第 7 项会告警，属预期。
+回放文件循环拼接出来的采集产物，帧号会跳回文件开头、时间戳↔字节偏移也会
+偏离直线，这两项告警同样是回放特性，不是真机数据问题。
 
 退出码 0=全部正常，1=有告警。
 """
@@ -154,8 +161,15 @@ def check(dirpath):
     for k in ("droppedBeforeWindow", "droppedStraddleFrame"):
         if k in meta:
             print(f"  裁剪 {k} = {meta[k]}")
+    if "rawSerialFrames" in meta:
+        print(f"  整帧切片: rawSerialFrames={meta['rawSerialFrames']} | "
+              f"rawSerialFileBytes={meta.get('rawSerialFileBytes')} | "
+              f"rawTrimmedBytes={meta.get('rawTrimmedBytes')} / "
+              f"{meta.get('rawTrimmedFrames')} 组 | rawBadPackets={meta.get('rawBadPackets')}")
     if meta.get("framesSaved") not in (None, len(rows)):
         report(WARN, f"metadata.framesSaved={meta.get('framesSaved')} 与 csv 行数 {len(rows)} 不一致")
+    if "rawSerialFrames" in meta and meta["rawSerialFrames"] != len(rows):
+        report(WARN, f"metadata.rawSerialFrames={meta['rawSerialFrames']} 与 csv 行数 {len(rows)} 不一致")
 
     # ---- 2. csv 内部 ----
     print("\n-- frames.csv --")
@@ -219,9 +233,30 @@ def check(dirpath):
     partial = [g for g in raw["groups"] if g[1] != CHIRP_PER_FRAME]
     print(f"  帧组 {len(raw['groups'])} 个（完整 {len(raw['complete'])}，"
           f"首尾半帧 {[(g[0], g[1]) for g in partial]}）")
+    report(OK if not partial else WARN,
+           "只有完整帧（无首尾残帧）" if not partial
+           else f"含 {len(partial)} 个残帧（新版本应在落盘前剔除）")
+    report(OK if raw["head_bytes"] == 0 and raw["tail_bytes"] == 0 else WARN,
+           "文件从帧首开始、到帧尾结束（无游离字节）"
+           if raw["head_bytes"] == 0 and raw["tail_bytes"] == 0
+           else "首尾有游离字节（不是整帧边界）")
     # frameNum 应逐帧 +1（4bit 回绕）
     seq_ok = all((b[0] - a[0]) % 16 == 1 for a, b in zip(raw["complete"], raw["complete"][1:]))
     report(OK if seq_ok else WARN, "frameNum 逐帧 +1（无跳帧/重同步）")
+    if not seq_ok:
+        jumps = [(i + 1, a[0], b[0]) for i, (a, b) in
+                 enumerate(zip(raw["complete"], raw["complete"][1:])) if (b[0] - a[0]) % 16 != 1]
+        print(f"  帧号跳变位置（行号, 前, 后）{jumps[:5]}；回放文件循环拼接时会跳回开头，属预期")
+
+    # 与 metadata 的整帧切片统计对账
+    if "rawSerialFileBytes" in meta:
+        file_ok = (meta.get("rawSerialFileBytes") == raw["bytes"]
+                   and meta.get("rawSerialFrames") == len(raw["complete"])
+                   and meta.get("rawTrimmedBytes")
+                   == meta.get("rawSerialBytes", 0) - raw["bytes"])
+        report(OK if file_ok else WARN,
+               "metadata 的整帧切片统计与文件对得上" if file_ok
+               else "metadata 的整帧切片统计与文件不一致")
 
     # ---- 6. csv 与 raw 对账 ----
     print("\n-- csv ↔ raw 对账 --")
@@ -244,15 +279,17 @@ def check(dirpath):
             report(OK if worst < 20 else WARN,
                    "行与字节流对得上" if worst < 20
                    else "残差偏大，csv 行与 raw 字节流可能错位")
+            if worst >= 20:
+                print("  （回放循环拼接 / 投递时刻抖动会让时间戳↔字节偏移偏离直线，"
+                      "真机采集正常应 < 2 ms）")
     else:
         print()
         d = len(rows) - len(complete)
         if d > 0:
             report(WARN, f"csv 比 raw 多 {d} 行：有行对应 raw 里凑不齐完整帧的帧"
-                         f"（录制起点落在帧传输中途；新版会裁掉，见 droppedStraddleFrame）")
+                         f"（录制起点落在帧传输中途，见 droppedStraddleFrame）")
         else:
-            report(WARN, f"csv 比 raw 少 {-d} 行：raw 末尾的完整帧在停止后才收齐，"
-                         f"没有对应记录（不影响已写入的行）")
+            report(WARN, f"csv 比 raw 少 {-d} 行：raw 里有帧没有对应记录")
     return warn
 
 
