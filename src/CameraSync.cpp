@@ -13,6 +13,8 @@
 #include <QBuffer>
 #include <QImage>
 
+#include <algorithm>
+
 // ---------- CameraFrameConverter ----------
 
 void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
@@ -179,6 +181,7 @@ bool CameraSyncController::start(int deviceIndex)
     }
     pending_ = 0;
     droppedByBacklog_ = 0;
+    frameClock_.reset();
 
     camera_->start();
     return true;
@@ -239,8 +242,15 @@ void CameraSyncController::onVideoFrame(const QVideoFrame &frame)
     }
 
     // 帧到达即打戳 —— 时间戳必须与雷达帧同源（都是本机墙钟），
-    // 匹配才在"采集时刻轴"上成立
-    const qint64 tsMs = QDateTime::currentMSecsSinceEpoch();
+    // 匹配才在"采集时刻轴"上成立。
+    //
+    // 但"到达时刻"本身带着 USB/驱动/调度的一整套抖动（实测 σ≈5 ms、极值近
+    // 40 ms），直接用它当采集时刻，最近邻偏差就会突破"半个帧周期"这个理论上限。
+    // WMF 后端在 QVideoFrame::startTime() 里给了帧自己的时间戳
+    // （IMFSample 的 100ns 时刻），那才是帧被产出的时刻；FrameClock 负责把它
+    // 换算到墙钟并吸收相机与系统时钟的速率差。
+    const qint64 arrivalMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 tsMs = frameClock_.toWallMs(qint64(frame.startTime()), arrivalMs);
     pending_.fetch_add(1, std::memory_order_relaxed);
     emit convertRequested(frame, tsMs); // QVideoFrame 浅拷贝跨线程，开销可忽略
 }
@@ -330,6 +340,24 @@ QImage CameraSyncController::frameNearest(qint64 tsMs, qint64 *offsetMsOut,
         best = lo - 1;
     }
 
+    // 最近邻的物理上限：摄像头按固定帧率出图，任意时刻到最近一帧的距离不会
+    // 超过半个帧周期（30fps → 16.7 ms）。超出就说明这段时刻压根没有画面
+    // （首帧早于视频第一帧、相机中途掉帧、缓冲被裁掉），如实返回"无匹配"，
+    // 而不是硬套一张差了三四十毫秒的图 —— 那正是此前 csv 里首帧 +49 ms 的来源。
+    const qint64 interval = frameIntervalLocked();
+    if (interval > 0 && qAbs(buffer_.at(best).tsMs - tsMs) > qMax<qint64>(10, interval / 2)) {
+        if (offsetMsOut) {
+            *offsetMsOut = 0;
+        }
+        if (jpegOut) {
+            jpegOut->clear();
+        }
+        if (jpegSizeOut) {
+            *jpegSizeOut = QSize();
+        }
+        return QImage();
+    }
+
     if (offsetMsOut) {
         *offsetMsOut = buffer_.at(best).tsMs - tsMs;
     }
@@ -340,6 +368,46 @@ QImage CameraSyncController::frameNearest(qint64 tsMs, qint64 *offsetMsOut,
         *jpegSizeOut = buffer_.at(best).jpegSize;
     }
     return buffer_.at(best).image;
+}
+
+qint64 CameraSyncController::frameIntervalLocked() const
+{
+    const int n = int(buffer_.size());
+    if (n < 4) {
+        return 0; // 样本太少，中位数不可信，先不做判据
+    }
+    const int take = qMin(n - 1, 30);
+    QVector<qint64> gaps;
+    gaps.reserve(take);
+    for (int i = n - take; i < n; ++i) {
+        const qint64 gap = buffer_.at(i).tsMs - buffer_.at(i - 1).tsMs;
+        if (gap > 0) {
+            gaps.append(gap);
+        }
+    }
+    if (gaps.size() < 3) {
+        return 0;
+    }
+    // 取中位数而不是均值：偶发的一两帧掉帧（间隔翻倍）不该把上限放大
+    std::sort(gaps.begin(), gaps.end());
+    return gaps.at(gaps.size() / 2);
+}
+
+qint64 CameraSyncController::frameIntervalMs() const
+{
+    QMutexLocker lock(&mutex_);
+    return frameIntervalLocked();
+}
+
+QString CameraSyncController::clockText() const
+{
+    if (frameClock_.usingDeviceClock()) {
+        return QStringLiteral("设备时间戳（%1 帧，速率差 %2 ppm）")
+            .arg(frameClock_.deviceFrames())
+            .arg(frameClock_.rateErrorPpm(), 0, 'f', 0);
+    }
+    return QStringLiteral("到达时刻（后端未给设备时间戳，%1 帧）")
+        .arg(frameClock_.arrivalFrames());
 }
 
 QImage CameraSyncController::latestFrame(qint64 *tsMsOut)

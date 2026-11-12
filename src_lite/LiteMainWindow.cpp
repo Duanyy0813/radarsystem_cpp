@@ -1317,6 +1317,12 @@ void LiteMainWindow::updateCameraStatus()
                        .arg(cameraSync_->activeFormatText())
                        .arg(camFps)
                        .arg(cameraSync_->bufferedCount());
+    // 对齐偏差的理论上限 = 半个实测帧周期（30fps → 17 ms）。落盘对齐一旦超过
+    // 它，就说明那一帧没有对应画面（该行视频列为空），而不是"配得不准"。
+    const qint64 interval = cameraSync_->frameIntervalMs();
+    if (interval > 0) {
+        text += QStringLiteral(" | 对齐≤%1 ms").arg(interval / 2);
+    }
     if (lastPaintedCamTsMs_ > 0) {
         const qint64 latency = QDateTime::currentMSecsSinceEpoch() - lastPaintedCamTsMs_;
         text += QStringLiteral(" | 预览延迟 %1 ms").arg(latency);
@@ -1332,7 +1338,12 @@ void LiteMainWindow::updateCameraStatus()
     // fps 掉没掉、预览延迟是不是在慢慢上涨（上涨=有队列在堆积）。
     if (++camStatusLogTick_ >= 10) {
         camStatusLogTick_ = 0;
-        LogManager::instance().write(QStringLiteral("CAM"), text, false);
+        // 时钟来源决定对齐精度：设备时间戳（WMF 帧时刻）抖动只有毫秒级，
+        // 退回到达时刻则受 USB/驱动排队影响，能到几十毫秒
+        LogManager::instance().write(QStringLiteral("CAM"),
+                                     text + QStringLiteral(" | 时钟 %1")
+                                                .arg(cameraSync_->clockText()),
+                                     false);
     }
 }
 

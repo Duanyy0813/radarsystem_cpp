@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FrameClock.h"
+
 #include <QByteArray>
 #include <QImage>
 #include <QMutex>
@@ -90,7 +92,13 @@ public:
     void setRecordMode(bool on);
 
     // 取与 tsMs（墙钟毫秒）最接近的缓冲帧；offsetMsOut 返回 (帧时间 - tsMs)。
-    // jpegOut/jpegSizeOut（可选）返回该帧的原始分辨率 JPEG 及尺寸（录制用）
+    // jpegOut/jpegSizeOut（可选）返回该帧的原始分辨率 JPEG 及尺寸（录制用）。
+    //
+    // 最近邻有一个物理上限：摄像头按固定帧率出图，任意时刻到最近一帧的距离
+    // 不可能超过半个帧周期（30fps → 16.7 ms）。超出说明"这个雷达帧的时刻
+    // 根本没有对应的视频帧"（比如首帧早于视频的第一帧、相机中途掉帧），
+    // 此时返回空图、offsetMsOut=0，让上层如实写"本帧无视频"，而不是硬套一张
+    // 差了三四十毫秒的画面。
     QImage frameNearest(qint64 tsMs, qint64 *offsetMsOut = nullptr,
                         QByteArray *jpegOut = nullptr, QSize *jpegSizeOut = nullptr);
 
@@ -124,6 +132,15 @@ public:
     // 启动后实际生效的采集格式描述（诊断/日志用）
     QString activeFormatText() const;
 
+    // 实测帧周期（相邻缓冲帧时间戳差的中位数，ms）。0 表示样本不足。
+    // UI 用它把"最近邻最坏偏差 = 半帧周期"这个理论上限显示出来，
+    // frameNearest 也用它作为配对是否成立的判据。
+    qint64 frameIntervalMs() const;
+
+    // 帧时间戳用的是哪种时钟（诊断/日志用）：设备时间戳（WMF 给的 IMFSample
+    // 时刻）优先，拿不到时退回"到达时刻"。后者抖动大得多，对齐精度会退化。
+    QString clockText() const;
+
 signals:
     // 每收到一帧入缓冲后发一次
     void frameCaptured(qint64 tsMs);
@@ -143,6 +160,7 @@ private slots:
 
 private:
     void pruneLocked();
+    qint64 frameIntervalLocked() const;
 
     QCamera *camera_ = nullptr;
     QMediaCaptureSession *session_ = nullptr;
@@ -160,6 +178,10 @@ private:
     // 共享给 UI 线程读取：onVideoFrame 与 UI 都在主线程，但加锁保险
     QVector<Entry> buffer_; // 时间升序
     mutable QMutex mutex_;
+    // 设备时间戳 -> 墙钟 的换算（只在主线程 onVideoFrame 里用，不需要加锁）。
+    // 详见 FrameClock.h：到达时刻抖动 ±10 ms 级，会让"半帧周期"这个理论上限
+    // 直接失效；设备时间戳是驱动产出的时刻，均匀得多。
+    FrameClock frameClock_;
     int framesStored_ = 0;       // 启动以来累计入库帧数（诊断）
     std::atomic<int> pending_{0}; // 已投递未完成转换的帧数（积压控制）
     qint64 droppedByBacklog_ = 0; // 因积压丢弃的帧数

@@ -230,6 +230,12 @@ private:
     QDateTime expireAt_;
     int durationSec_ = 0;   // 本次采集总时长，倒计时播报用
     int lastTickSec_ = -1;  // 上一次已播报的剩余秒数（去重用）
+    // 录制窗口起点（墙钟 ms）：早于它的雷达帧不计入 frames.csv。
+    // 点击瞬间可能已有一帧在串口管线里收齐，它的采集时刻在窗口之外，
+    // 而摄像头此刻才刚切进录制模式，视频第一帧必然晚它一整帧以上 ——
+    // 放进来的话首行就是一条"偏差超半个帧周期"的假对齐。
+    qint64 windowStartMs_ = 0;
+    int droppedBeforeWindow_ = 0;
     QString dirPath_;
     QStringList metaNotes_;
     bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl

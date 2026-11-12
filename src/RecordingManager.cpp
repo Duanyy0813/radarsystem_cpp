@@ -586,6 +586,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     // 可达几十毫秒），用它当起点会把这段算进"采集时长"，到点收尾就会早关一点。
     startedAt_ = QDateTime::currentDateTime();
     expireAt_ = startedAt_.addSecs(durationSec);
+    windowStartMs_ = startedAt_.toMSecsSinceEpoch();
+    droppedBeforeWindow_ = 0;
     recording_ = true;
 
     expireTimer_.start(qMax(1, durationSec) * 1000);
@@ -661,6 +663,13 @@ void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
     if (!recording_) {
         return;
     }
+    if (frameTsMs < windowStartMs_) {
+        // 点击瞬间已经在串口管线里的那一帧：它的采集时刻早于录制窗口。
+        // 写进去只会得到一个"窗口外"的首行，而且那时摄像头还没进录制模式，
+        // 视频第一帧必然比它晚一整帧以上 —— 正是首帧对齐偏差超理论值的原因。
+        ++droppedBeforeWindow_;
+        return;
+    }
 
     RecordBundle bundle;
     bundle.index = bundlesSent_;
@@ -705,6 +714,11 @@ void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 fram
                                     bool hasCam, qint64 camOffsetMs)
 {
     if (!recording_) {
+        return;
+    }
+    if (frameTsMs < windowStartMs_) {
+        // 同 onRadarFrameProcessed：窗口起点之前收齐的帧不计入（见那里的注释）
+        ++droppedBeforeWindow_;
         return;
     }
 
@@ -785,9 +799,16 @@ void RecordingManager::finalize()
     }
     meta[QStringLiteral("rawSerialBytes")] = rawBytes_.load(std::memory_order_relaxed);
     meta[QStringLiteral("rawSerialFile")] = QStringLiteral("raw_serial.dat");
+    // 窗口起点之前收齐的帧（点击瞬间还在串口管线里的那一帧）不计入 frames.csv，
+    // 否则首行就是"采集窗口之外"的数据，且必然配不到视频
+    if (droppedBeforeWindow_ > 0) {
+        meta[QStringLiteral("droppedBeforeWindow")] = droppedBeforeWindow_;
+    }
     QStringList notes = metaNotes_;
     notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
                                 "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
+    notes.append(QStringLiteral("frames.csv: 对齐偏差上界=半个相机帧周期（30fps≈17ms），"
+                                "超出则判为无匹配（该行视频列为空）"));
     if (savePoints_) {
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
                                     "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));
