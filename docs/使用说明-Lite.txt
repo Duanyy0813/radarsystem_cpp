@@ -30,6 +30,19 @@
                     camFrameIdx = 该雷达帧对应的视频帧序号（可直接定位画面）
   metadata.json     本次采集的元信息（含实际保存了哪些内容）
 
+frames.csv 与 raw_serial.dat 逐帧一一对应：按 frames.csv 的第 N 行，就能在
+raw_serial.dat 里找到第 N 个完整帧。录制起点几乎必然落在某一帧的传输中途，
+那一帧的串口字节有一部分在窗口开始之前、不会进 raw_serial.dat，程序会把
+它丢掉（否则 csv 会多一行、回放时整体错开一格）。丢了几个记在 metadata.json
+的 droppedStraddleFrame 里，正常是 1。
+
+要核对一批采集有没有问题，仓库里带了个脚本（需要 Python，不在发布包内）：
+
+    python tools\check_capture.py captures\capture_xxx
+
+它逐包扫一遍 raw_serial.dat，把 csv 行数、帧号连续性、视频帧号、对齐偏差、
+帧完整性全对一遍账，最后给「全部正常」或具体告警。
+
 四、语音播报
 ------------
 勾选「语音播报」（默认开）后，每次采集开始/结束各有一次语音提示：

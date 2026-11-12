@@ -39,6 +39,18 @@ void patchU32(QFile &file, qint64 pos, quint32 v)
     const quint32 le = qToLittleEndian(v);
     file.write(reinterpret_cast<const char *>(&le), 4);
 }
+
+// 一个雷达帧在串口线上占多少字节，用来判断"这一帧的字节是否全在录制窗口内"。
+// 串口包（ICLH…ICLT）每包带 2 个 chirp：包头 8 + 包尾 4 + 2×(chirp 头 4 +
+// 采样 2×samples + chirp 尾 4)。合并后每 chirp 是 2×samples + 14 字节。
+// 3072 chirps × 128 采样 → 3072×270 = 829,440 字节，与真机 raw 实测一致。
+qint64 frameWireBytes(int chirps, int samples)
+{
+    if (chirps <= 0 || samples <= 0) {
+        return 0;
+    }
+    return qint64(chirps) * (2 * qint64(samples) + 14);
+}
 } // namespace
 
 // ---------- MjpegAviWriter ----------
@@ -588,6 +600,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     expireAt_ = startedAt_.addSecs(durationSec);
     windowStartMs_ = startedAt_.toMSecsSinceEpoch();
     droppedBeforeWindow_ = 0;
+    firstBundleChecked_ = false;
+    droppedStraddle_ = 0;
     recording_ = true;
 
     expireTimer_.start(qMax(1, durationSec) * 1000);
@@ -655,6 +669,37 @@ void RecordingManager::onPointCloudReady(const PointCloudFrame &frame)
     }
 }
 
+bool RecordingManager::firstFrameStraddles(int chirps, int samples, qint64 frameTsMs)
+{
+    if (firstBundleChecked_) {
+        return false;
+    }
+    firstBundleChecked_ = true;
+
+    const qint64 need = frameWireBytes(chirps, samples);
+    if (need <= 0) {
+        return false; // 帧长未知（没有点云配对的完整版路径），不冒险
+    }
+    const qint64 have = rawBytes_.load(std::memory_order_relaxed);
+    if (have >= need) {
+        return false;
+    }
+
+    // 录制起点几乎必然落在某一帧的传输中途：这一帧的前半段字节在窗口开始之前
+    // 就已经进了串口，不会被写进 raw_serial.dat。真机上实测（22:09:26 那次）：
+    // 首行 camOffsetMs=+13 ms 看着完全正常，但它在 raw 里只找到 828/3072 个
+    // chirp —— 拿 csv 的第 0 行去 raw 里取数据是取不到的，回放会比 csv 少一帧。
+    // 它的数据本来就不完整，留着只会误导下游，直接丢。
+    ++droppedStraddle_;
+    emit statusChanged(QStringLiteral("[采集][时序] 丢弃首帧：它开始于录制窗口之前"
+                                      "（窗口内只收到 %1 / %2 字节，raw 里凑不齐这一帧）"
+                                      "，该帧雷达时刻 %3")
+                           .arg(have)
+                           .arg(need)
+                           .arg(frameTsMs));
+    return true;
+}
+
 void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
                                              const QByteArray &camJpeg,
                                              int camWidth, int camHeight,
@@ -691,6 +736,11 @@ void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
         pendingCloudByTs_.erase(it);
     }
 
+    // 首帧裁剪要等配对之后才知道帧长（完整版只在点云里带 chirpCount）
+    if (firstFrameStraddles(bundle.chirpCount, bundle.sampleCount, frameTsMs)) {
+        return;
+    }
+
     ++bundlesSent_;
     emit bundleReady(bundle);
 
@@ -719,6 +769,9 @@ void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 fram
     if (frameTsMs < windowStartMs_) {
         // 同 onRadarFrameProcessed：窗口起点之前收齐的帧不计入（见那里的注释）
         ++droppedBeforeWindow_;
+        return;
+    }
+    if (firstFrameStraddles(chirpCount, sampleCount, frameTsMs)) {
         return;
     }
 
@@ -804,11 +857,19 @@ void RecordingManager::finalize()
     if (droppedBeforeWindow_ > 0) {
         meta[QStringLiteral("droppedBeforeWindow")] = droppedBeforeWindow_;
     }
+    // 录制起点落在某帧传输中途 → 那一帧的字节不全在 raw_serial.dat 里，已丢弃。
+    // 正常情况下每次采集都是 1（录制起点不可能正好落在帧边界上）。
+    if (droppedStraddle_ > 0) {
+        meta[QStringLiteral("droppedStraddleFrame")] = droppedStraddle_;
+    }
     QStringList notes = metaNotes_;
     notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
                                 "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
     notes.append(QStringLiteral("frames.csv: 对齐偏差上界=半个相机帧周期（30fps≈17ms），"
                                 "超出则判为无匹配（该行视频列为空）"));
+    notes.append(QStringLiteral("frames.csv 与 raw_serial.dat 逐帧对应：录制起点所在的那一帧"
+                                "（串口字节不全在窗口内，raw 里凑不齐 3072 chirp）不计入，"
+                                "丢弃数见 droppedStraddleFrame"));
     if (savePoints_) {
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
                                     "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));

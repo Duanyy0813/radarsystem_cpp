@@ -220,6 +220,10 @@ private slots:
 private:
     void finalize();
     void pruneStalePending();
+    // 首帧判定：录制起点落在该帧传输中途时，它的串口字节有一部分在窗口之外、
+    // 不会进 raw_serial.dat，写进 frames.csv 只会让回放比 csv 少一帧。
+    // 返回 true 表示这一帧应当丢弃。chirps/samples 为 0（未知帧长）时判不了，按不丢处理。
+    bool firstFrameStraddles(int chirps, int samples, qint64 frameTsMs);
 
     bool recording_ = false;
     qint64 clickAtMs_ = 0;        // 点击「开始采集」的时刻（0=非按钮触发）
@@ -236,6 +240,10 @@ private:
     // 放进来的话首行就是一条"偏差超半个帧周期"的假对齐。
     qint64 windowStartMs_ = 0;
     int droppedBeforeWindow_ = 0;
+    // 首帧结构性裁剪：录制起点几乎必然落在某个雷达帧的传输中途，那一帧的字节
+    // 有一部分在窗口之外、不会进 raw_serial.dat。见 .cpp 里的注释。
+    bool firstBundleChecked_ = false;
+    int droppedStraddle_ = 0;
     QString dirPath_;
     QStringList metaNotes_;
     bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl

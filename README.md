@@ -317,6 +317,12 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
   视频清晰度与摄像头采集分辨率完全一致；收尾时按首末帧时间戳回填实测帧率。
   保存的视频帧与界面同步显示是同一帧（最近邻匹配），`camOffsetMs` 列记录
   二者的时间偏差，空表示采集时相机未开启。
+- **`frames.csv` 与 `raw_serial.dat` 逐帧一一对应**：录制起点几乎必然落在某帧
+  的传输中途，那一帧的串口字节有一部分在窗口开始之前、不会进 `raw_serial.dat`。
+  `RecordingManager` 用「窗口内收到的字节数 < 一帧的线上字节数（3072×128 =
+  829,440 B）」判掉这一帧（`droppedStraddleFrame`，正常每次 1 个）。不判掉的话
+  csv 会比 raw 多一行，按行号从 raw 取数据会整体错开一帧。
+  `tools/check_capture.py` 可以把一次采集的四份产物全部对账。
 - **视频帧源（`RecordSaveOptions::videoFromCameraFrames`）**：
   - `false`（完整版沿用）：每个雷达帧取一张相机帧，视频帧率 = 雷达帧率
     （10~16fps）。帧数少、文件小，但播放器普遍按 30fps 播 MJPEG AVI，
@@ -729,4 +735,6 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
   让日志/采集/配置在分类布局下仍落在包根
 - `tools/launcher/launcher.cpp`: 发布包启动器（注入 PATH、拉起 bin/ 下的主程序）
 - `tools/deploy_lite.py`: 生成最小发布包（导入表闭包 + 按用途分类 + 插件白名单，`--media-backend`）
+- `tools/check_capture.py`: 采集产物核查（逐包扫 `raw_serial.dat`，与 `frames.csv`、
+  `camera.avi`、`metadata.json` 对账；只读，不改文件）
 - `docs/使用说明-Lite.txt`: 现场使用说明的源文件（打包时复制为 `使用说明.txt`）
