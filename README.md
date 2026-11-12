@@ -359,7 +359,7 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 程序内置自测入口（不需要雷达和摄像头，用录制文件走完整链路并校验产物）：
 
 ```bash
-./build/RadarSystemLite.exe --selftest path/to/raw_serial.dat 3
+./build/RadarSystemLiteCore.exe --selftest path/to/raw_serial.dat 3
 # SELFTEST: 帧数=37  frames.csv=37 行  raw=30720000 B（喂入 30720000 B）
 # SELFTEST: 产物 raw=1 csv=1 avi=0 points=0  RD谱=128x128
 # SELFTEST: PASS
@@ -411,14 +411,66 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 - 落盘全部在写线程，主线程只做打包；串口原始字节由写线程持盘（每 1 MB flush）。
 - 界面刷新按 80 ms 节流，RD 图与视频预览的重绘只影响观感，不影响采集内容。
 
-### 发布包：只带真正会被加载的文件
+### 发布包：只带真正会被加载的文件，并按用途分类摆放
 
-`tools/deploy_lite.py` 不用 windeployqt，而是从导入表递归求闭包：
+`tools/deploy_lite.py` 不用 windeployqt，而是从导入表递归求闭包，再按用途把
+DLL 分到 `bin/` 与 `libs/*/`：
 
 ```bash
-python tools/deploy_lite.py --exe build/RadarSystemLite.exe \
-    --qt-bin C:/msys64/ucrt64/bin --out package/RadarSystemLite-win64
+cmake --build build_lite
+python tools/deploy_lite.py \
+    --exe build_lite/RadarSystemLiteCore.exe \
+    --launcher build_lite/Launcher.exe \
+    --qt-bin C:/msys64/ucrt64/bin \
+    --out package/RadarSystemLite-win64
 ```
+
+生成的目录（根目录只有三个文件）：
+
+```
+RadarSystemLite-win64/
+  RadarSystemLite.exe      启动器，双击这个
+  使用说明.txt
+  commond_official.txt     一键雷达配置读的官方序列（65 行，含 #delay）
+  bin/                     RadarSystemLiteCore.exe + Qt6*.dll + qt.conf
+  libs/icu/                ICU：Unicode 与本地化数据（占一半体积）
+  libs/text/               glib / harfbuzz / freetype / graphite2 / pcre2 / intl / iconv
+  libs/image/              jpeg / png / zlib / zstd / brotli / bz2
+  libs/fftw/               FFTW3
+  libs/core/               gcc / stdc++ / winpthread / double-conversion / md4c
+  plugins/platforms|styles|multimedia|texttospeech|imageformats/
+```
+
+#### 为什么需要一个启动器
+
+Windows 的加载器只按「exe 所在目录 → 系统目录 → 当前目录 → PATH」查找静态
+导入的 DLL，**子目录不会自动被搜索**；MinGW 又不支持 delay-load，没法让主
+程序在 `main()` 之后再补解析依赖（静态导入在 `main` 之前就绑定了）。所以想
+把 DLL 分类进子目录，就必须有一个能在 PATH 生效之前跑起来的入口。
+
+`tools/launcher/launcher.cpp` 只做四件事：
+
+1. 把 `bin/` 与 `libs/` 下每个子目录挂到 PATH 最前面；
+2. 设 `RADAR_APP_ROOT` 指向包根；
+3. 把工作目录设到包根；
+4. `CreateProcess` 拉起 `bin/RadarSystemLiteCore.exe`，透传命令行参数与退出码
+   （`--selftest` 的输出和返回码照常可用）。
+
+它不链接 Qt，并用 `-static` 完全静态链接 C/C++ 运行时（只用
+`-static-libgcc -static-libstdc++` 不够，`std::wstring` 会拉进
+`libwinpthread-1.dll`），所以自身只依赖 KERNEL32 / USER32 / UCRT。
+
+`libs/` 下的分类目录是启动器**运行时枚举**的，不是硬编码 —— 增删分类不必改
+启动器，只要新目录建在 `libs/` 下就会自动挂上 PATH（生成 FFmpeg 版包时
+`libs/ffmpeg` 就是这么生效的）。
+
+`RADAR_APP_ROOT` 是为了让 `logs/`、`captures/`、`selftest_ui.png` 与
+`commond_official.txt` 留在包根，而不是跟着 exe 掉进 `bin/` 里。
+`src/AppPaths.h` 统一解析：有该变量就用它，没有就退回
+`applicationDirPath()` —— 所以在源码目录直接构建运行（`build_lite/`）行为不变。
+
+`qt.conf` 放在 `bin/` 下，内容是 `Plugins = ../plugins`（Qt 以 exe 所在目录
+为基准解析相对路径）。没有它 Qt 会去 Qt 安装目录找插件，发布包里不存在。
 
 windeployqt 按「Qt 模块」拷贝依赖，会把整棵 FFmpeg 编解码器树一起带进来
 （x265 / aom / rav1e / SVT-AV1 / x264 / jxl / librsvg / gnutls，约 139 MB）——
@@ -428,9 +480,10 @@ windeployqt 按「Qt 模块」拷贝依赖，会把整棵 FFmpeg 编解码器树
 
 | | windeployqt | deploy_lite.py |
 | --- | --- | --- |
-| 文件数 | 131 | 41 |
+| 文件数 | 131 | 43 |
 | 包体积 | 536 MB | 84 MB（zip 34 MB） |
 | DLL 个数 | 114 | 32 |
+| 根目录 | 114 个 DLL 平铺 | 3 个文件 + `bin/` `libs/` `plugins/` |
 
 摄像头后端：Qt 6 在 Windows 上默认加载 ffmpeg 后端，同时也提供
 `multimedia/windowsmediaplugin.dll`（WMF）。两者都实现了 `QCamera` /
@@ -440,10 +493,11 @@ windeployqt 按「Qt 模块」拷贝依赖，会把整棵 FFmpeg 编解码器树
 若某台机器的摄像头驱动在 WMF 下有问题，加 `--media-backend ffmpeg` 重新生成，
 会连带打包 FFmpeg 后端（体积回到 220 MB 左右）；两个插件都在时 Qt 优先用 ffmpeg。
 
-包内只保留 6 个插件：`platforms/qwindows`、`styles/qmodernwindowsstyle`、
-`multimedia/windowsmediaplugin`、`texttospeech/qtexttospeech_sapi`、
-`imageformats/qjpeg`、`imageformats/qico`。`tls/`、`networkinformation/`、
-`generic/`（触摸）、`imageformats/qgif`、`qtexttospeech_mock` 都不需要。
+包内只保留 6 个插件，都在 `plugins/` 下：`platforms/qwindows`、
+`styles/qmodernwindowsstyle`、`multimedia/windowsmediaplugin`、
+`texttospeech/qtexttospeech_sapi`、`imageformats/qjpeg`、`imageformats/qico`。
+`tls/`、`networkinformation/`、`generic/`（触摸）、`imageformats/qgif`、
+`qtexttospeech_mock` 都不需要。
 
 `D3Dcompiler_47.dll` 也已去掉：Qt6 的 D3D11 RHI 走系统自带的
 `C:\Windows\System32\d3dcompiler_47.dll`（Win8 起必备），不再需要随包分发。
@@ -455,10 +509,10 @@ Run these commands inside **MSYS2 UCRT64 shell**:
 ```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-serialport mingw-w64-ucrt-x86_64-qt6-multimedia mingw-w64-ucrt-x86_64-qt6-multimedia-wmf mingw-w64-ucrt-x86_64-qt6-datavis3d mingw-w64-ucrt-x86_64-qt6-speech
 cmake -S . -B build -G Ninja
-cmake --build build                  # 两个目标一起编
-cmake --build build --target RadarSystemLite   # 只编精简版
+cmake --build build                  # 三个目标一起编
+cmake --build build --target RadarSystemLite   # 只编精简版主程序
 ./build/RadarSystem.exe
-./build/RadarSystemLite.exe
+./build/RadarSystemLiteCore.exe      # 精简版主程序（发布包里改名放入 bin/）
 ```
 
 倒计时语音播报依赖 `Qt6::TextToSpeech`（Windows 下走系统 SAPI 音色，
@@ -639,5 +693,8 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `src_lite/LiteMainWindow.*`: 精简版主界面（配置 / 摄像头 / 采集 / 视频 + RD 谱）
 - `src_lite/RdWorker.*`: 精简版处理线程，只算 RD 谱
 - `src/RecordingManager.*`: 采集落盘（两个版本共用；`RecordSaveOptions` 控制存什么）
-- `tools/deploy_lite.py`: 生成最小发布包（导入表闭包 + 插件白名单，`--media-backend`）
+- `src/AppPaths.h`: 解析「程序根目录」（`RADAR_APP_ROOT` → 退回 exe 目录），
+  让日志/采集/配置在分类布局下仍落在包根
+- `tools/launcher/launcher.cpp`: 发布包启动器（注入 PATH、拉起 bin/ 下的主程序）
+- `tools/deploy_lite.py`: 生成最小发布包（导入表闭包 + 按用途分类 + 插件白名单，`--media-backend`）
 - `docs/使用说明-Lite.txt`: 现场使用说明的源文件（打包时复制为 `使用说明.txt`）

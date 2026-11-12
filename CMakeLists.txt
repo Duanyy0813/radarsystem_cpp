@@ -109,3 +109,21 @@ target_link_libraries(RadarSystemLite
         Qt6::TextToSpeech
         PkgConfig::FFTW3
 )
+
+# 发布包里主程序落在 bin/ 下、根目录放启动器，两者都叫 RadarSystemLite.exe 容易
+# 混淆，所以主程序输出名带 Core 后缀；启动器由 tools/deploy_lite.py 复制成根目录
+# 的 RadarSystemLite.exe（用户双击/命令行调用的都是它）。
+set_target_properties(RadarSystemLite PROPERTIES OUTPUT_NAME RadarSystemLiteCore)
+
+# 启动器：纯 Win32，不链接 Qt，静态链接 gcc/stdc++ 运行时。目的是在 PATH 生效
+# 之前就能跑起来 —— 它负责把 bin/ 与 libs/* 注入 PATH，再拉起主程序。
+add_executable(RadarSystemLauncher tools/launcher/launcher.cpp)
+set_target_properties(RadarSystemLauncher PROPERTIES OUTPUT_NAME Launcher)
+target_link_libraries(RadarSystemLauncher PRIVATE user32)
+if(MINGW)
+    # 完全静态链接：只留 KERNEL32/USER32/UCRT 这些系统 DLL。
+    # 只用 -static-libgcc/-static-libstdc++ 不够 —— 它们不含 libwinpthread，
+    # 而 std::wstring 的构造会拉进 winpthread。启动器必须在 PATH 生效之前
+    # 就能跑起来，所以一个外部依赖都不能有。
+    target_link_options(RadarSystemLauncher PRIVATE -static)
+endif()

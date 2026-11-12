@@ -1,5 +1,7 @@
 #include "RecordingManager.h"
 
+#include "AppPaths.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QJsonArray>
@@ -513,7 +515,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
 
     const QDateTime now = QDateTime::currentDateTime();
     const QString stamp = now.toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
-    const QDir base(QCoreApplication::applicationDirPath() + QStringLiteral("/captures"));
+    // 采集产物放在包根（启动器给的 RADAR_APP_ROOT），不跟着 exe 掉进 bin/
+    const QDir base(AppPaths::rootDir() + QStringLiteral("/captures"));
     dirPath_ = base.filePath(QStringLiteral("capture_%1").arg(stamp));
     metaNotes_ = metaNotes;
     options_ = options;

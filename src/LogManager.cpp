@@ -1,5 +1,7 @@
 #include "LogManager.h"
 
+#include "AppPaths.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -65,7 +67,8 @@ bool LogManager::open(const QString &dir)
     if (!dir.isEmpty()) {
         candidates << dir;
     } else {
-        candidates << QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("logs"));
+        // 发布包里主程序在 bin/、包根由启动器经 RADAR_APP_ROOT 指定，日志要落在包根
+        candidates << QDir(AppPaths::rootDir()).filePath(QStringLiteral("logs"));
         const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
         if (!appData.isEmpty()) {
             candidates << QDir(appData).filePath(QStringLiteral("logs"));

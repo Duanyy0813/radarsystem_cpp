@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""生成 RadarSystemLite 的最小发布包（只带真正会被加载的文件）。
+"""生成 RadarSystemLite 的最小发布包（只带真正会被加载的文件，并按用途分类摆放）。
+
+### 为什么不用 windeployqt
 
 windeployqt 按「Qt 模块」拷贝依赖，会把整个 FFmpeg 编解码器树（x265/aom/
 rav1e/SVT-AV1/x264/jxl/rsvg/gnutls/icu…）一起带进来 —— 那是 QMediaPlayer /
@@ -8,20 +10,42 @@ QMediaRecorder 这类「解码/编码媒体文件」能力才需要的。精简�
 QCamera + QMediaCaptureSession + QVideoSink 取帧，自己用 QImage 编 JPEG、
 手写 MJPEG AVI，完全不碰 FFmpeg。
 
-本脚本改成「从导入表递归求闭包」：
-  1. 根 = exe + 显式保留的 Qt 插件（平台/样式/摄像头后端/语音/JPEG 图片格式）
+所以改成「从导入表递归求闭包」：
+  1. 根 = 主程序 exe + 启动器 + 显式保留的 Qt 插件（平台/样式/摄像头后端/语音/JPEG）
   2. 对每个 PE 用 objdump -p 读导入表，凡能在 Qt/MSYS2 的 bin 目录里找到的
      就复制，找不到的视为系统 DLL（kernel32、d3d11 等）跳过
   3. 输出清单与体积，便于对比
 
-摄像头后端选择：Qt 6 在 Windows 上默认用 ffmpeg 后端，但它同时提供
-windowsmediaplugin（WMF）。两者都实现了 QCamera/QImageCapture/QVideoSink，
-只保留 WMF 后 Qt 会自动回退（实测 `Available backends QList("windows")`），
-于是整棵 FFmpeg 树都可以去掉。
+### 目录布局与它的硬约束
+
+Windows 的加载器只会从「exe 所在目录 → 系统目录 → 当前目录 → PATH」找静态
+导入的 DLL，子目录不会自动被搜索；MinGW 又不支持 delay-load，没法让主程序
+自己在 main 之后补解析依赖。所以分类摆放必须配合一个启动器：
+
+    包根/
+      RadarSystemLite.exe      启动器（tools/launcher）：把 bin/ 与 libs/* 注入
+                               PATH、设好工作目录与 RADAR_APP_ROOT，再拉起主程序
+      使用说明.txt
+      commond_official.txt     一键配置读的官方序列（65 行，含 #delay）
+      bin/                     主程序 + Qt6 模块 + qt.conf
+      libs/<类别>/              第三方与工具链 DLL（启动器运行时枚举，不写死）
+      plugins/<类别>/           Qt 插件
+
+新增一个 libs 子目录不需要改启动器 —— 它会枚举 libs/ 下所有目录挂到 PATH。
+
+### 摄像头后端
+
+Qt 6 在 Windows 上默认用 ffmpeg 后端，但它同时提供 windowsmediaplugin（WMF）。
+两者都实现了 QCamera/QImageCapture/QVideoSink，只保留 WMF 后 Qt 会自动回退
+（实测 `Available backends QList("windows")`），于是整棵 FFmpeg 树都可以去掉。
+个别相机驱动在 WMF 下异常时用 --media-backend ffmpeg 或 both。
 
 用法：
-    python tools/deploy_lite.py --exe build_rel/RadarSystemLite.exe \\
-        --qt-bin C:/msys64/ucrt64/bin --out package/RadarSystemLite-win64
+    python tools/deploy_lite.py \\
+        --exe build_lite/RadarSystemLiteCore.exe \\
+        --launcher build_lite/Launcher.exe \\
+        --qt-bin C:/msys64/ucrt64/bin \\
+        --out package/RadarSystemLite-win64
 """
 
 import argparse
@@ -31,16 +55,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+# ---------------------------------------------------------------------------
 # 运行时真正需要的插件。删掉任何一个都会丢功能，加一个就多一份体积：
-#   platforms/qwindows            窗口系统（没有它程序起不来）
-#   styles/qmodernwindowsstyle    Win10/11 原生控件样式
+#   platforms/qwindows              窗口系统（没有它程序起不来）
+#   styles/qmodernwindowsstyle      Win10/11 原生控件样式
 #   texttospeech/qtexttospeech_sapi 采集开始/结束播报
-#   imageformats/qjpeg            QImage 编解码 JPEG（录 AVI、存截图都要）
-#   imageformats/qico             窗口/任务栏图标
-# 摄像头后端按 --media-backend 追加（见 MEDIA_PLUGINS）：
-#   wmf    只留 Windows 原生 WMF 后端（默认，最省体积，不需要 FFmpeg）
-#   ffmpeg 只留 FFmpeg 后端（会连带整棵编解码器树，约 +139 MB）
-#   both   两个都留（Qt 优先 ffmpeg，删掉它自动回退 WMF）
+#   imageformats/qjpeg              QImage 编解码 JPEG（录 AVI、存截图都要）
+#   imageformats/qico               窗口/任务栏图标
+# 摄像头后端按 --media-backend 追加（见 MEDIA_PLUGINS）。
+# ---------------------------------------------------------------------------
 KEEP_PLUGINS = [
     "platforms/qwindows.dll",
     "styles/qmodernwindowsstyle.dll",
@@ -58,6 +81,43 @@ MEDIA_PLUGINS = {
     "both": [WMF_PLUGIN, FFMPEG_PLUGIN],
 }
 
+# ---------------------------------------------------------------------------
+# DLL 分类。键 = 相对包根的目录，值 = (说明, 匹配函数)。
+# 目录名同时是 PATH 里的一个条目，启动器会枚举 libs/ 下所有子目录，所以这里
+# 增删分类不需要改启动器代码。顺序有意义：先匹配先生效。
+# ---------------------------------------------------------------------------
+def _starts(*prefixes):
+    lowered = tuple(p.lower() for p in prefixes)
+    return lambda name: name.lower().startswith(lowered)
+
+
+LIB_GROUPS = [
+    ("bin", "Qt 模块（主程序直接链接）", _starts("qt6")),
+    ("libs/icu", "ICU：Unicode 与本地化数据（单个最大的依赖）", _starts("libicu")),
+    ("libs/fftw", "FFTW3：RD 谱的 FFT", _starts("libfftw")),
+    ("libs/text", "文字与字体渲染：glib / harfbuzz / freetype / graphite2 / pcre2 / intl / iconv",
+     _starts("libglib", "libintl", "libiconv", "libpcre2", "libharfbuzz",
+             "libfreetype", "libgraphite2")),
+    ("libs/image", "图像编解码与压缩：jpeg / png / zlib / zstd / brotli / bz2",
+     _starts("libjpeg", "libpng", "zlib", "libzstd", "libbrotli", "libbz2", "libb2-",
+             "libtiff", "libwebp")),
+    ("libs/core", "C/C++ 运行时与基础工具：gcc / stdc++ / winpthread / double-conversion / md4c",
+     _starts("libgcc", "libstdc++", "libwinpthread", "libdouble-conversion", "libmd4c")),
+    ("libs/core", "其余第三方库（兜底）", lambda name: True),
+]
+
+# 分类目录都必须在启动器的 PATH 覆盖范围内：bin/ 与 libs/<任意一层>
+assert all(g[0] == "bin" or g[0].startswith("libs/") for g in LIB_GROUPS)
+
+# 只有 FFmpeg 后端才会带来的一堆编解码器，单独一类，免得混进 libs/core
+FFMPEG_HINTS = ("avcodec", "avformat", "avutil", "swscale", "swresample",
+                "avfilter", "avdevice", "x265", "x264", "aom", "rav1e", "svt-av1",
+                "jxl", "rsvg", "cairo", "pango", "gnutls", "hogweed", "nettle",
+                "unistring", "tasn1", "p11-kit", "idn2", "gmp", "mp3lame",
+                "opus", "vorbis", "vpx", "webp", "dav1d", "zimg", "placebo",
+                "ass", "fontconfig", "expat", "fribidi", "datrie", "thai",
+                "graphite2", "lzo", "snappy", "srt", "ssh", "xml2")
+
 # 随包分发的数据文件：(仓库内路径, 包内文件名)
 # commond_official.txt 才是「一键雷达配置」真正读的那份（官方上位机日志逐帧
 # 提取，65 行含 #delay 时序标注）；commond/commond.txt 是 43 条的精简清单，
@@ -66,6 +126,13 @@ DATA_FILES = [
     ("commond/commond_official.txt", "commond_official.txt"),
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
 ]
+
+# qt.conf 放在 bin/（主程序同目录）。Qt 以 exe 所在目录为基准解析这里的相对
+# 路径，所以 ../plugins 指回包根的 plugins/。没有它 Qt 会去 Qt 安装目录或
+# exe 目录下找插件，两种都不存在于发布包。
+QT_CONF = """[Paths]
+Plugins = ../plugins
+"""
 
 
 def pe_imports(path):
@@ -95,9 +162,27 @@ def resolve(name, search_dirs):
     return None
 
 
+def classify(dll_name, media_backend):
+    """按用途给 DLL 选目录。返回 (相对包根的目录, 是否落到兜底规则)。
+
+    兜底会被单独标出来 —— 依赖换了版本多出一个新 DLL 时，能立刻看到
+    "这个还没归类"，而不是悄悄混进 libs/core。
+    """
+    low = dll_name.lower()
+    if media_backend != "wmf" and "ffmpeg" not in low:
+        # 只有带了 FFmpeg 后端时才可能真出现这一批
+        if any(h in low for h in FFMPEG_HINTS):
+            return "libs/ffmpeg", False
+    for rel, _desc, match in LIB_GROUPS[:-1]:   # 最后一条是兜底，单独处理
+        if match(dll_name):
+            return rel, False
+    return "libs/core", True
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", required=True, help="RadarSystemLite.exe 路径")
+    ap.add_argument("--exe", required=True, help="主程序 RadarSystemLiteCore.exe 路径")
+    ap.add_argument("--launcher", help="启动器 Launcher.exe 路径（复制为根目录 RadarSystemLite.exe）")
     ap.add_argument("--qt-bin", required=True, help="Qt/MSYS2 的 bin 目录（含 Qt6*.dll）")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--repo", default=".", help="仓库根目录（取数据文件）")
@@ -109,7 +194,11 @@ def main():
 
     exe = Path(args.exe)
     if not exe.is_file():
-        sys.exit("找不到 exe: %s" % exe)
+        sys.exit("找不到主程序: %s" % exe)
+
+    launcher = Path(args.launcher) if args.launcher else None
+    if launcher is not None and not launcher.is_file():
+        sys.exit("找不到启动器: %s" % launcher)
 
     repo = Path(args.repo)
     out = Path(args.out)
@@ -129,23 +218,38 @@ def main():
                 item.unlink()
     out.mkdir(parents=True, exist_ok=True)
 
-    # ---- 复制 exe 与插件 ----
-    shutil.copy2(exe, out / exe.name)
-    roots = [out / exe.name]
+    # ---- 启动器（根目录，用户双击/命令行调用的入口） ----
+    root_exe_name = "RadarSystemLite.exe"
+    if launcher is not None:
+        shutil.copy2(launcher, out / root_exe_name)
+    else:
+        shutil.copy2(exe, out / root_exe_name)
+        print("  [警告] 未提供 --launcher：根目录直接放主程序，"
+              "此时 DLL 必须全在根目录，分类布局无法生效")
+
+    # ---- 主程序进 bin/ ----
+    bin_dir = out / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe, bin_dir / exe.name)
+    (bin_dir / "qt.conf").write_text(QT_CONF, encoding="utf-8")
+
+    roots = [bin_dir / exe.name, out / root_exe_name]
+
+    # ---- 插件进 plugins/ ----
     plugin_copied = []
     plugins = list(KEEP_PLUGINS) + MEDIA_PLUGINS[args.media_backend]
     for rel in plugins:
         src = qt_plugin_root / rel
         if not src.is_file():
             sys.exit("缺少插件: %s" % src)
-        dst = out / rel
+        dst = out / "plugins" / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         roots.append(dst)
         plugin_copied.append(rel)
 
-    # ---- 导入表闭包 ----
-    copied = {}
+    # ---- 导入表闭包，边解析边按类归档 ----
+    placed = {}   # dll 名小写 -> (相对包根目录, 文件名, 是否兜底)
     queue = list(roots)
     seen = set()
     while queue:
@@ -158,12 +262,21 @@ def main():
             src = resolve(dep, search_dirs)
             if src is None:
                 continue  # 系统 DLL
-            dst = out / src.name
-            if not dst.exists():
-                shutil.copy2(src, dst)
-            copied[src.name.lower()] = src.name
-            if dst not in queue:
-                queue.append(dst)
+            low = src.name.lower()
+            if low in placed:
+                continue
+            rel_dir, fallback = classify(src.name, args.media_backend)
+            dst = out / rel_dir / src.name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            placed[low] = (rel_dir, src.name, fallback)
+            queue.append(dst)
+
+    # ---- 自检：每个复制的 DLL 都必须落在启动器会挂到 PATH 的目录里 ----
+    bad = [name for rel_dir, name, _f in placed.values()
+           if not (rel_dir == "bin" or rel_dir.startswith("libs/"))]
+    if bad and launcher is not None:
+        sys.exit("以下 DLL 不在启动器的搜索目录内，程序会起不来：%s" % bad)
 
     # ---- 数据文件 ----
     data_copied = []
@@ -176,20 +289,30 @@ def main():
             print("  [警告] 缺少数据文件: %s" % rel)
 
     # ---- 报告 ----
-    def size_of(files):
-        return sum((out / f).stat().st_size for f in files) / 1048576.0
-
-    dlls = sorted(p.name for p in out.glob("*.dll"))
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 1048576.0
+    root_files = sorted(p.name for p in out.iterdir() if p.is_file())
+    root_dirs = sorted(p.name for p in out.iterdir() if p.is_dir())
     print("发布包: %s" % out)
-    print("  DLL %d 个（其中拷贝自依赖解析 %d 个）" % (len(dlls), len(copied)))
+    print("  根目录: %s | %s/" % (", ".join(root_files), ", ".join(root_dirs)))
     print("  摄像头后端: %s" % args.media_backend)
-    print("  插件 %d 个: %s" % (len(plugin_copied), ", ".join(plugin_copied)))
+    print("  插件 %d 个" % len(plugin_copied))
     print("  数据 %d 个: %s" % (len(data_copied), ", ".join(data_copied)))
-    print("  合计 %.1f MB" % total)
-    biggest = sorted(dlls, key=lambda f: -(out / f).stat().st_size)[:8]
-    print("  最大的几个: " + ", ".join(
-        "%s %.1fMB" % (f, (out / f).stat().st_size / 1048576.0) for f in biggest))
+    print("  合计 %d 个 DLL / %.1f MB" % (len(placed), total))
+    print()
+    by_dir = {}
+    fallback = {}
+    for rel_dir, name, is_fallback in placed.values():
+        by_dir.setdefault(rel_dir, []).append(name)
+        if is_fallback:
+            fallback.setdefault(rel_dir, []).append(name)
+    for d in sorted(by_dir):
+        files = sorted(by_dir[d])
+        size = sum((out / d / f).stat().st_size for f in files) / 1048576.0
+        desc = next((g[1] for g in LIB_GROUPS if g[0] == d), "")
+        print("  %-14s %2d 个  %6.1f MB  %s" % (d + "/", len(files), size, desc))
+        print("                 %s" % ", ".join(files))
+        if fallback.get(d):
+            print("                 [未分类，落兜底] %s" % ", ".join(sorted(fallback[d])))
 
 
 if __name__ == "__main__":

@@ -98,25 +98,52 @@ clickToFirstFrameMs，可直接用于事后核对。
 
 十、发布包里都有什么
 --------------------
-解压后只有一个目录，没有安装步骤，双击 RadarSystemLite.exe 即可运行：
+解压后只有一个目录，没有安装步骤，双击根目录的 RadarSystemLite.exe 即可运行。
+程序按用途分了目录，根目录只留三个文件：
 
-  RadarSystemLite.exe     主程序
-  Qt6*.dll                用到的 Qt 模块（Core/Gui/Widgets/
-                          SerialPort/Multimedia/TextToSpeech）
-  lib*.dll                这些模块依赖的库（ICU 字库数据、freetype、
-                          harfbuzz、FFTW3 等）
-  platforms\qwindows.dll  窗口系统（删掉程序起不来）
-  styles\                  Win10/11 原生控件样式
-  multimedia\windowsmediaplugin.dll  摄像头后端（Windows 原生 WMF）
-  texttospeech\           语音播报（SAPI 音色）
-  imageformats\qjpeg.dll  JPEG 编解码（录 AVI、存截图要用）
-  commond_official.txt    雷达配置命令
+  RadarSystemLite.exe     启动器：双击这个。它把 bin\ 与 libs\ 下的目录挂到
+                          程序的 DLL 搜索路径上，再拉起 bin\ 里的主程序
   使用说明.txt            本文件
+  commond_official.txt    雷达配置命令（「一键雷达配置」读的就是这份）
 
-发布包只含导入表上真正会被加载的 32 个 DLL（约 83 MB）。早先用 windeployqt
-部署时会顺带拷进整套 FFmpeg 编解码器（x265/aom/rav1e/SVT-AV1/x264 等，
-约 139 MB），那是播放、编码视频文件才需要的；本程序只用摄像头取帧，再用
-QImage 自己编 JPEG、手写 MJPEG AVI，用不到那套东西。
+  bin\                    主程序与 Qt 模块
+    RadarSystemLiteCore.exe   真正的主程序（任务管理器里看到的是这个名字）
+    Qt6*.dll                  Core / Gui / Widgets / SerialPort /
+                              Multimedia / Network / TextToSpeech
+    qt.conf                   告诉 Qt 插件目录在 ..\plugins
+
+  libs\                   主程序依赖的第三方库，按用途分组
+    icu\                    ICU：Unicode 与本地化数据（占一半体积）
+    text\                   文字与字体渲染：glib / harfbuzz / freetype /
+                            graphite2 / pcre2 / intl / iconv
+    image\                  图像与压缩：jpeg / png / zlib / zstd / brotli / bz2
+    fftw\                   FFTW3：RD 谱的 FFT
+    core\                   C/C++ 运行时（gcc / stdc++ / winpthread）与
+                            double-conversion、md4c
+
+  plugins\                Qt 插件
+    platforms\qwindows.dll              窗口系统（删掉程序起不来）
+    styles\qmodernwindowsstyle.dll      Win10/11 原生控件样式
+    multimedia\windowsmediaplugin.dll   摄像头后端（Windows 原生 WMF）
+    texttospeech\qtexttospeech_sapi.dll 语音播报（SAPI 音色）
+    imageformats\qjpeg.dll, qico.dll    JPEG 编解码、窗口图标
+
+采集跑起来之后，captures\ 与 logs\ 出现在**根目录**（与 bin\ 同级），
+不会跑到 bin\ 里面去。
+
+整个包只含导入表上真正会被加载的 32 个 DLL（约 84 MB，zip 约 34 MB）。
+早先用 windeployqt 部署时会顺带拷进整套 FFmpeg 编解码器（x265/aom/rav1e/
+SVT-AV1/x264 等，约 139 MB），那是播放、编码视频文件才需要的；本程序只用
+摄像头取帧，再用 QImage 自己编 JPEG、手写 MJPEG AVI，用不到那套东西。
+
+★ 两条不要做的事：
+  · 不要直接把 bin\RadarSystemLiteCore.exe 拷到桌面或别的目录运行。它依赖
+    的 DLL 分散在 libs\ 下，只有启动器会把那些目录挂上搜索路径，单独拷贝
+    会报「找不到 Qt6Core.dll」。
+  · 不要为了"整理"把 libs\ 下的目录移到别处。Windows 只按「exe 所在目录 →
+    系统目录 → 当前目录 → PATH」找依赖，子目录不会自动被搜索。在 libs\
+    下面调整分组（例如把某个 DLL 从 libs\icu\ 挪到 libs\text\）没问题，
+    启动器会把 libs\ 下的每个目录都挂上；挪到 libs\ 之外就找不到了。
 
 十一、摄像头打不开怎么办
 ------------------------

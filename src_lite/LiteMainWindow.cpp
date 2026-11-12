@@ -7,6 +7,8 @@
 #include "RdWorker.h"
 #include "RecordingManager.h"
 
+#include "AppPaths.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -697,11 +699,13 @@ void LiteMainWindow::startOfficialConfig()
     }
 
     // commond_official.txt 由官方上位机日志逐帧提取（含 #delay 时序标注），
-    // 构建时复制到运行目录
-    const QString exeDir = QCoreApplication::applicationDirPath();
+    // 随包放在根目录（发布包里主程序在 bin/ 下，靠 RADAR_APP_ROOT 回到包根）
+    const QString exeDir = AppPaths::rootDir();
     const QStringList candidates = {
         QDir(exeDir).filePath(QStringLiteral("commond_official.txt")),
-        QDir(exeDir).filePath(QStringLiteral("commond/commond_official.txt"))
+        QDir(exeDir).filePath(QStringLiteral("commond/commond_official.txt")),
+        // 兼容"主程序与配置同目录"的旧布局
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("commond_official.txt"))
     };
     QString path;
     for (const QString &candidate : candidates) {
@@ -939,8 +943,7 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
 
         // 采集跑起来后截一张界面图，方便无人值守时确认布局与内容
         QTimer::singleShot(1200, this, [this]() {
-            const QString path =
-                QCoreApplication::applicationDirPath() + QStringLiteral("/selftest_ui.png");
+            const QString path = AppPaths::rootDir() + QStringLiteral("/selftest_ui.png");
             if (grab().save(path)) {
                 std::printf("SELFTEST: 界面截图 %s\n", path.toLocal8Bit().constData());
                 std::fflush(stdout);
