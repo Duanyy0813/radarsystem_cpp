@@ -1327,6 +1327,13 @@ void LiteMainWindow::updateCameraStatus()
                     .arg(lastCamOffsetMs_);
     }
     cameraStatusLabel_->setText(text);
+
+    // 每 10 秒往日志里落一条，现场只拿到 logs/ 也能判断链路是否健康：
+    // fps 掉没掉、预览延迟是不是在慢慢上涨（上涨=有队列在堆积）。
+    if (++camStatusLogTick_ >= 10) {
+        camStatusLogTick_ = 0;
+        LogManager::instance().write(QStringLiteral("CAM"), text, false);
+    }
 }
 
 void LiteMainWindow::logMessage(const QString &message)

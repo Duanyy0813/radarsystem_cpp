@@ -127,6 +127,7 @@ private:
     qint64 lastCamOffsetMs_ = 0;
     bool hasCamOffset_ = false;
     int lastCamFrames_ = 0;   // 上一秒的累计入库帧数（算相机实际 fps 用）
+    int camStatusLogTick_ = 0; // 相机统计落日志的节拍（每秒 +1，满 10 写一条）
     void updateCameraStatus();
 
     // ---- 采集 ----
