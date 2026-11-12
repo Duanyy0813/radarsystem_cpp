@@ -102,6 +102,11 @@ public:
     // 取最新一帧（雷达停流时的实时回退显示）
     QImage latestFrame(qint64 *tsMsOut = nullptr);
 
+    // 丢掉早于 tsMs 的缓冲帧。开录前调用：缓冲里通常压着开录前几秒的画面，
+    // 首帧配对按"最近邻"会取到点击之前的那张（那帧还没有全分辨率 JPEG），
+    // 结果就是视频第一帧空缺、或者开头出现一段采集前的画面。
+    void pruneBefore(qint64 tsMs);
+
     // 缓冲里最新一帧的时间戳（无帧返回 0）。
     // 对齐逻辑需要它回答一个问题：「雷达帧之后是否已经有摄像头帧入库」——
     // 没有的话此刻做最近邻匹配只能往前找，会系统性地把视频提前半帧。
@@ -118,6 +123,10 @@ signals:
     void frameCaptured(qint64 tsMs);
     void cameraError(const QString &text);
     void cameraInfo(const QString &text);
+    // 录制模式下每一帧的原始分辨率 JPEG（相机自身帧率，不看雷达帧）。
+    // 视频按这条流落盘才是忠实录像：30fps 的相机就存 30fps，
+    // 播放时长与真实时间 1:1，不会因为雷达帧率低而被"抽帧变快"。
+    void recordFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 内部：主线程 -> 转换线程
     void convertRequested(const QVideoFrame &frame, qint64 tsMs);
 

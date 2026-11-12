@@ -208,13 +208,17 @@ bool MjpegAviWriter::close()
 
 // ---------- RecordingWriter ----------
 
-bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar)
+bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar,
+                            bool videoFromCameraFrames)
 {
     dirPath_ = dirPath;
     savePoints_ = savePoints;
     saveVideo_ = saveVideo;
+    videoFromCameraFrames_ = videoFromCameraFrames;
     framesSaved_ = 0;
     rawBytes_ = 0;
+    firstFrameAnnounced_ = false;
+    videoIdxByCamTs_.clear();
     video_.close(); // 上一次采集残留（正常为已关闭状态）
     rawFile_.close();
 
@@ -272,6 +276,38 @@ void RecordingWriter::appendRaw(const QByteArray &data)
     }
 }
 
+void RecordingWriter::saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size)
+{
+    if (!saveVideo_ || !videoFromCameraFrames_ || jpeg.isEmpty()
+        || size.width() <= 0 || size.height() <= 0) {
+        return;
+    }
+    QDir dir(dirPath_);
+    if (!video_.isOpen()
+        && !video_.open(dir.filePath(QStringLiteral("camera.avi")), size.width(), size.height())) {
+        emit ioError(QStringLiteral("无法创建 camera.avi"));
+        return;
+    }
+    if (!video_.isOpen()) {
+        return;
+    }
+    const int idx = video_.addFrame(jpeg, tsMs);
+    if (idx >= 0) {
+        videoIdxByCamTs_.insert(tsMs, idx);
+        // 只保留最近几秒的映射：雷达帧落盘只可能用到最近的时间戳
+        if ((idx & 0xFF) == 0) {
+            const qint64 cutoff = tsMs - 5000;
+            for (auto it = videoIdxByCamTs_.begin(); it != videoIdxByCamTs_.end();) {
+                if (it.key() < cutoff) {
+                    it = videoIdxByCamTs_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+}
+
 void RecordingWriter::saveBundle(const RecordBundle &b)
 {
     if (!framesCsv_.isOpen()) {
@@ -282,7 +318,28 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
 
     // 视频帧 -> camera.avi（首帧打开文件并定分辨率）
     QString camFrameIdx;
-    if (saveVideo_ && b.hasCam && !b.camJpeg.isEmpty()) {
+    if (saveVideo_ && videoFromCameraFrames_) {
+        // 相机帧流模式：视频已经在 saveCameraFrame 里按 30fps 写满了，
+        // 这里只负责把雷达帧指向那个视频帧序号。
+        // camOffsetMs 是 frameNearest 给的「相机帧时刻 - 雷达帧时刻」，
+        // 正常情况下 radarTs+offset 就是相机帧时间戳，能精确命中；万一
+        // 时间戳来自不同快照（旧版 csv、测试数据），退化成找最近的一帧。
+        const qint64 camTs = b.radarTsMs + b.camOffsetMs;
+        int idx = videoIdxByCamTs_.value(camTs, -1);
+        if (idx < 0 && !videoIdxByCamTs_.isEmpty()) {
+            qint64 bestDiff = 40; // 超过半帧（30fps≈17ms）就不算匹配
+            for (auto it = videoIdxByCamTs_.cbegin(); it != videoIdxByCamTs_.cend(); ++it) {
+                const qint64 diff = qAbs(it.key() - camTs);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    idx = it.value();
+                }
+            }
+        }
+        if (idx >= 0) {
+            camFrameIdx = QString::number(idx);
+        }
+    } else if (saveVideo_ && b.hasCam && !b.camJpeg.isEmpty()) {
         if (!video_.isOpen()
             && !video_.open(dir.filePath(QStringLiteral("camera.avi")),
                             b.camWidth, b.camHeight)) {
@@ -322,7 +379,10 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
         pointsJsonl_.write("\n");
     }
 
-    const bool hasCamRow = !camFrameIdx.isEmpty();
+    // camTsMs / camOffsetMs 只要"这帧配到了相机帧"就写（对齐信息独立成立），
+    // camFrameIdx 则取决于该帧是否真的进了 video——相机帧流模式下偶发查不到
+    // 映射时，前两列仍然有效，不至于把整行对齐信息一起丢空。
+    const bool hasCamRow = b.hasCam || !camFrameIdx.isEmpty();
     framesCsv_.write(QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9\n")
                          .arg(b.index)
                          .arg(b.sequence)
@@ -336,6 +396,10 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
                          .arg(b.sampleCount)
                          .toUtf8());
     ++framesSaved_;
+    if (!firstFrameAnnounced_) {
+        firstFrameAnnounced_ = true;
+        emit firstFrameSaved(QDateTime::currentMSecsSinceEpoch(), b.radarTsMs, hasCamRow);
+    }
 }
 
 void RecordingWriter::finish(const QJsonObject &meta)
@@ -464,10 +528,17 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     // 与 bundleReady 同源同接收者，Qt 保证按投递顺序处理。
     connect(this, &RecordingManager::rawBytesReady,
             writer_, &RecordingWriter::appendRaw, Qt::QueuedConnection);
+    connect(this, &RecordingManager::cameraFrameReady,
+            writer_, &RecordingWriter::saveCameraFrame, Qt::QueuedConnection);
     connect(this, &RecordingManager::writerFinishRequested,
             writer_, &RecordingWriter::finish, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::finished,
             this, &RecordingManager::onWriterFinished, Qt::QueuedConnection);
+    connect(writer_, &RecordingWriter::firstFrameSaved,
+            this, [this](qint64 epochMs, qint64 radarTsMs, bool withVideo) {
+                firstFrameSavedMs_ = epochMs;
+                emit firstFrameSaved(epochMs, radarTsMs, withVideo);
+            }, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::ioError, this, [this](const QString &text) {
         emit statusChanged(QStringLiteral("[采集] 写入错误: %1").arg(text));
     });
@@ -479,7 +550,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     QMetaObject::invokeMethod(writer_, "start", Qt::BlockingQueuedConnection,
                               Q_RETURN_ARG(bool, writerOk),
                               Q_ARG(QString, dirPath_), Q_ARG(bool, options_.savePoints),
-                              Q_ARG(bool, options_.saveVideo), Q_ARG(bool, options_.saveRadar));
+                              Q_ARG(bool, options_.saveVideo), Q_ARG(bool, options_.saveRadar),
+                              Q_ARG(bool, options_.videoFromCameraFrames));
     if (!writerOk) {
         // start 在主线程直接调（写线程还没喂过事件，无竞争）；
         // 失败则不进入采集状态
@@ -494,9 +566,13 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
 
     pendingCloudByTs_.clear();
     bundlesSent_ = 0;
+    rawStarted_ = false;
+    firstFrameSavedMs_ = 0;
     durationSec_ = durationSec;
-    startedAt_ = now;
-    expireAt_ = now.addSecs(durationSec);
+    // startedAt_ 取写线程就绪之后的时刻：上面建目录/开文件是阻塞调用（慢盘上
+    // 可达几十毫秒），用它当起点会把这段算进"采集时长"，到点收尾就会早关一点。
+    startedAt_ = QDateTime::currentDateTime();
+    expireAt_ = startedAt_.addSecs(durationSec);
     recording_ = true;
 
     expireTimer_.start(qMax(1, durationSec) * 1000);
@@ -505,6 +581,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     emit statusChanged(QStringLiteral("[采集] 开始：时长 %1 s，目录 %2")
                            .arg(durationSec)
                            .arg(QDir::toNativeSeparators(dirPath_)));
+    emit statusChanged(QStringLiteral("[采集][时序] 录制窗口起点 t=%1")
+                           .arg(startedAt_.toMSecsSinceEpoch()));
     // 开始瞬间先发一次，UI 立即显示总时长、语音立即报「开始采集」
     emit countdownTick(durationSec, durationSec_);
     return true;
@@ -521,6 +599,13 @@ void RecordingManager::onRawSerial(const QByteArray &data)
 {
     if (!recording_ || data.isEmpty()) {
         return;
+    }
+    // 第一条原始字节到达 = 串口链路在录制窗口内确实在推数据（与帧落盘相互印证）
+    if (!rawStarted_) {
+        rawStarted_ = true;
+        emit statusChanged(QStringLiteral("[采集][时序] 收到首条原始数据 %1 字节，距开录 %2 ms")
+                               .arg(data.size())
+                               .arg(startedAt_.msecsTo(QDateTime::currentDateTime())));
     }
     // 只累加计数并转交写线程：这里原来直接 QFile::write，数据一上 8 MB/s
     // 主线程每秒就要做上千次写系统调用，界面立刻发顿。
@@ -591,6 +676,15 @@ void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
     }
 }
 
+void RecordingManager::onCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size)
+{
+    if (!recording_ || jpeg.isEmpty() || !options_.saveVideo
+        || !options_.videoFromCameraFrames) {
+        return;
+    }
+    emit cameraFrameReady(tsMs, jpeg, size);
+}
+
 void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
                                     const QByteArray &camJpeg, int camWidth, int camHeight,
                                     bool hasCam, qint64 camOffsetMs)
@@ -651,6 +745,23 @@ void RecordingManager::finalize()
     QJsonObject meta;
     meta[QStringLiteral("startTime")] = startedAt_.toString(Qt::ISODateWithMs);
     meta[QStringLiteral("actualDurationSec")] = actualSec;
+    // 采集时序：点击 → 录制窗口打开（startTime）→ 首帧落盘。
+    // 这三段合起来回答"点下按钮后多久才真正开始采到数据"。
+    {
+        const qint64 startMs = startedAt_.toMSecsSinceEpoch();
+        meta[QStringLiteral("clickTimeMs")] = clickAtMs_;
+        meta[QStringLiteral("captureStartMs")] = startMs;
+        if (clickAtMs_ > 0) {
+            meta[QStringLiteral("clickToStartMs")] = startMs - clickAtMs_;
+        }
+        if (firstFrameSavedMs_ > 0) {
+            meta[QStringLiteral("firstFrameSavedMs")] = firstFrameSavedMs_;
+            meta[QStringLiteral("startToFirstFrameMs")] = firstFrameSavedMs_ - startMs;
+            if (clickAtMs_ > 0) {
+                meta[QStringLiteral("clickToFirstFrameMs")] = firstFrameSavedMs_ - clickAtMs_;
+            }
+        }
+    }
     meta[QStringLiteral("rawSerialBytes")] = rawBytes_.load(std::memory_order_relaxed);
     meta[QStringLiteral("rawSerialFile")] = QStringLiteral("raw_serial.dat");
     QStringList notes = metaNotes_;

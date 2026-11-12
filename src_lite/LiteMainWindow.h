@@ -127,6 +127,10 @@ private:
     // 语音播报（只念「开始采集 / 采集完成」两处，不念倒计时）
     CountdownAnnouncer *announcer_ = nullptr;
     bool captureStopManual_ = false;    // 提前点停止（播「采集已停止」而非「采集完成」）
+    // 点击「开始采集」的墙钟时刻（ms）。采集结束后一条日志里给出：
+    // 点击 -> 进入采集状态 -> 首帧落盘 各段耗时，用来判断"是不是立即开始采"。
+    qint64 captureClickMs_ = 0;
+    qint64 captureStopClickMs_ = 0;   // 点「停止采集」的时刻（收尾耗时的起点）
 
     // ---- 摄像头对齐等待队列 ----
     // 雷达帧在 T 时刻收齐，而 T 之后的摄像头帧要到 T+30~40 ms 才入库
@@ -191,8 +195,7 @@ private:
 
     // ---- 统计与节流 ----
     QTimer rateTimer_;
-    qint64 rxBytesThisSecond_ = 0;
-    int framesThisSecond_ = 0;
+    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;
     qint64 processedFrames_ = 0;
     double parserFps_ = 0.0;
     qint64 lastUiPaintMs_ = 0;

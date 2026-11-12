@@ -448,8 +448,31 @@ void LiteMainWindow::buildDataPipeline()
 
     // ---- 采集（自带写线程）----
     recorder_ = new RecordingManager(this);
-    connect(recorder_, &RecordingManager::statusChanged, this, &LiteMainWindow::logMessage);
-    connect(recorder_, &RecordingManager::countdownTick, this, &LiteMainWindow::onCaptureCountdown);
+    connect(recorder_, &RecordingManager::statusChanged, this, &LiteMainWindow::logMessage);    connect(recorder_, &RecordingManager::countdownTick, this, &LiteMainWindow::onCaptureCountdown);
+    // 首帧落盘：给出「点击 -> 首帧进文件」的端到端延迟，以及该帧的雷达时间戳。
+    // 这是判断"是否立即开始采集"的唯一硬指标——点下按钮只代表打开了录制窗口，
+    // 真正写进文件的第一帧取决于下一个雷达帧何时收齐、以及对齐等待多久。
+    connect(recorder_, &RecordingManager::firstFrameSaved, this,
+            [this](qint64 epochMs, qint64 radarTsMs, bool withVideo) {
+                // captureClickMs_ == 0 表示不是走按钮（自测/回放直接开录），
+                // 没有"点击时刻"可比，只报各个绝对时刻。
+                if (captureClickMs_ <= 0) {
+                    logMessage(QStringLiteral("[采集][时序] 首帧落盘 t=%1（雷达帧 t=%2，含视频=%3）")
+                                   .arg(epochMs)
+                                   .arg(radarTsMs)
+                                   .arg(withVideo ? QStringLiteral("是") : QStringLiteral("否")));
+                    return;
+                }
+                const qint64 fromClick = epochMs - captureClickMs_;
+                // 雷达帧时间戳 - 点击时刻 = 这一帧的数据是在点击之后多久被主机收齐的。
+                // 接近 0 说明点下去立刻就有帧；明显为负说明录的是点击前的帧，为正
+                // 则是等了不到一个帧周期（~63 ms）。
+                logMessage(QStringLiteral("[采集][时序] 首帧落盘 +%1 ms（该帧雷达时刻相对点击 %2%3 ms，含视频=%4）")
+                               .arg(fromClick)
+                               .arg(radarTsMs - captureClickMs_ >= 0 ? QStringLiteral("+") : QString())
+                               .arg(radarTsMs - captureClickMs_)
+                               .arg(withVideo ? QStringLiteral("是") : QStringLiteral("否")));
+            });
     connect(recorder_, &RecordingManager::recordingFinished, this,
             [this](const QString &dirPath, int framesSaved, qint64 rawBytes) {
                 recordButton_->setText(QStringLiteral("开始采集"));
@@ -461,6 +484,13 @@ void LiteMainWindow::buildDataPipeline()
                                .arg(framesSaved)
                                .arg(rawBytes / (1024.0 * 1024.0), 0, 'f', 2)
                                .arg(QDir::toNativeSeparators(dirPath)));
+                // 收尾耗时：从点「停止」到文件全部关好。自动到时收尾没有点击时刻，
+                // 用 0 表示（跳过这条）。
+                if (captureStopClickMs_ > 0) {
+                    logMessage(QStringLiteral("[采集][时序] 停止收尾完成 +%1 ms（点击→文件关闭）")
+                                   .arg(QDateTime::currentMSecsSinceEpoch() - captureStopClickMs_));
+                    captureStopClickMs_ = 0;
+                }
                 // 到时自动收尾播「采集完成」，提前手动停止播「采集已停止」
                 if (announcer_) {
                     announcer_->announceStop(!captureStopManual_);
@@ -496,6 +526,13 @@ void LiteMainWindow::buildDataPipeline()
     // 不必用固定时间去"猜"摄像头什么时候到
     connect(cameraSync_, &CameraSyncController::frameCaptured,
             this, &LiteMainWindow::flushAligned);
+    // 录制期相机帧逐帧进 camera.avi（不经过雷达帧），视频帧率 = 相机帧率
+    connect(cameraSync_, &CameraSyncController::recordFrameReady, this,
+            [this](qint64 tsMs, const QByteArray &jpeg, const QSize &size) {
+                if (recorder_) {
+                    recorder_->onCameraFrame(tsMs, jpeg, size);
+                }
+            });
 
     alignTimer_.setInterval(kAlignTickMs);
     connect(&alignTimer_, &QTimer::timeout, this, &LiteMainWindow::flushAligned);
@@ -983,9 +1020,19 @@ void LiteMainWindow::onRecordClicked()
 {
     if (recorder_->isRecording()) {
         captureStopManual_ = true;
+        captureStopClickMs_ = QDateTime::currentMSecsSinceEpoch();
+        logMessage(QStringLiteral("[采集][时序] 点击停止 t=%1（距开录 %2 ms）")
+                       .arg(captureStopClickMs_)
+                       .arg(captureClickMs_ > 0 ? captureStopClickMs_ - captureClickMs_ : 0));
         recorder_->stop(); // 提前停止也会完整落盘
         return;
     }
+
+    // 点击时刻：整条采集延迟链的起点。后面每一步都跟它比，日志里能直接看出
+    // "点了按钮之后到底等了多久才开始真正落盘"。
+    captureClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    recorder_->setClickTimestamp(captureClickMs_);
+    logMessage(QStringLiteral("[采集][时序] 点击按钮 t=%1").arg(captureClickMs_));
 
     const bool camRunning = cameraSync_ && cameraSync_->isRunning();
     const bool camWanted = saveVideoCheck_->isChecked();
@@ -1003,6 +1050,10 @@ void LiteMainWindow::onRecordClicked()
     opt.savePoints = false;               // 精简版不做点云
     opt.saveVideo = camWanted && camRunning;
     opt.saveRadar = radarWanted && serialReady;
+    // 视频按相机自己的帧流写：相机 30fps 就存 30fps，播放时长与真实时间 1:1。
+    // 若按雷达帧抽帧（~15.8fps），播放器多半按 30fps 播，5 秒录像会被播成
+    // 2.6 秒的快放——这就是"视频里动作时刻对不上"的直接原因。
+    opt.videoFromCameraFrames = opt.saveVideo;
 
     if (!opt.saveVideo && !opt.saveRadar) {
         QMessageBox::information(this, QStringLiteral("无可保存内容"),
@@ -1023,16 +1074,34 @@ void LiteMainWindow::onRecordClicked()
     // 开录前先把还压在等待队列里的帧放掉：它们的雷达时间戳早于本次采集起点，
     // 留在队列里会以"采集已开始"的身份被写进新目录
     flushAligned();
+    logMessage(QStringLiteral("[采集][时序] 等待队列已清空 +%1 ms")
+                   .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
+
+    // 同一次点击里，摄像头缓冲可能压着开录前几秒的画面，而这些帧没有全分辨率
+    // JPEG（记录模式还没打开）。首帧配对按最近邻很可能取到它们，结果就是
+    // 视频第一帧空缺、或者开头闪一段采集前的画面。直接砍掉点击之前的帧。
+    if (cameraSync_ && cameraSync_->isRunning()) {
+        cameraSync_->pruneBefore(captureClickMs_);
+        logMessage(QStringLiteral("[采集][时序] 已丢弃点击前的相机帧，缓冲剩 %1 帧")
+                       .arg(cameraSync_->bufferedCount()));
+    }
 
     // 先切采集模式再开写：摄像头那边要"下一帧"才开始出原始 JPEG，
     // 反过来的话第一个雷达帧很可能拿不到视频（现场采集里见过首行为空）
     setCaptureMode(true);
+    logMessage(QStringLiteral("[采集][时序] 已切采集模式 +%1 ms")
+                   .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
+
     if (!recorder_->start(captureSecondsSpin_->value(), notes, opt)) {
         setCaptureMode(false);
         recordButton_->setText(QStringLiteral("开始采集"));
         recStatusLabel_->setText(QStringLiteral("REC: 启动失败"));
         return;
     }
+    // 到这里录制窗口已经打开，后续来一帧就落一帧。真正的首帧数据要等
+    // 下一个雷达帧收齐（帧周期 ~63 ms）+ 对齐等待（~30 ms），见 firstFrameSaved 那条日志。
+    logMessage(QStringLiteral("[采集][时序] 录制窗口打开 +%1 ms（此后到达的帧全部落盘）")
+                   .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
 
     // 播报与采集同时进行，不等它念完：精简版只录 MJPEG 视频、没有音轨，
     // 提示语不会混进录像；而"开始采集"要念一秒多，等它等于每次采集都白白

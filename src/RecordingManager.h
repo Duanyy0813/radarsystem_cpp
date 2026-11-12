@@ -91,6 +91,12 @@ struct RecordSaveOptions
     bool savePoints = true; // points.jsonl（点云版专用，精简版恒为 false）
     bool saveVideo = true;  // camera.avi
     bool saveRadar = true;  // raw_serial.dat（可回放的原始串口字节）
+    // 视频帧从哪来：
+    //   false = 每个雷达帧取一张相机帧（旧行为，视频帧率 = 雷达帧率 ~15.8fps）
+    //   true  = 相机帧流独立落盘（视频帧率 = 相机帧率 30fps）
+    // 后者才是"忠实录像"：帧率与真实时间一致，任何播放器按 30fps 播也不会变快；
+    // frames.csv 的 camFrameIdx 仍指向该雷达帧对应的视频帧序号。
+    bool videoFromCameraFrames = false;
 };
 
 // 写线程工作对象：JPEG 追加与 JSONL 写入都串行在这里，
@@ -103,9 +109,13 @@ public slots:
     // 创建目录并按需打开 raw_serial.dat / frames.csv / points.jsonl；失败返回 false。
     // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）。
     // saveRadar=false 时不建 raw_serial.dat，savePoints=false 时不建 points.jsonl。
-    bool start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar);
+    bool start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar,
+               bool videoFromCameraFrames);
 
     void saveBundle(const RecordBundle &bundle);
+    // 相机帧流式落盘（videoFromCameraFrames 模式）。按到达顺序追加进 camera.avi，
+    // 视频帧率因此等于相机帧率，与真实时间 1:1。
+    void saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
     // 主线程不做任何文件 IO —— 慢盘上原来每几 KB 一次 write 足以卡住界面。
     void appendRaw(const QByteArray &data);
@@ -116,6 +126,10 @@ public slots:
 signals:
     void finished(const QString &dirPath, int framesSaved);
     void ioError(const QString &text);
+    // 首帧真正写进 frames.csv / camera.avi 的时刻（写线程里打，单位墙钟 ms）。
+    // 用来回答「点了采集之后，数据到底多久才开始落盘」——建目录、开文件、
+    // 等下一个雷达帧、等对齐用的摄像头帧，这些都算在这段延迟里。
+    void firstFrameSaved(qint64 epochMs, qint64 radarTsMs, bool withVideo);
 
 private:
     QString dirPath_;
@@ -125,8 +139,13 @@ private:
     MjpegAviWriter video_;
     bool savePoints_ = true;
     bool saveVideo_ = true;
+    bool videoFromCameraFrames_ = false;
+    // 视频帧序号按相机时间戳记账：雷达帧落盘时用 camOffsetMs 反查对应的视频帧号，
+    // 这样 frames.csv 的 camFrameIdx 在"相机帧流"模式下依然指向正确的视频帧。
+    QHash<qint64, int> videoIdxByCamTs_;
     int framesSaved_ = 0;
     qint64 rawBytes_ = 0;
+    bool firstFrameAnnounced_ = false;
 };
 
 // 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
@@ -152,6 +171,10 @@ public:
 
     bool isRecording() const;
 
+    // 记下"点击开始采集"的墙钟时刻（ms），只进 metadata，用于事后核对
+    // 点击 → 录制窗口打开 → 首帧落盘 这条延迟链。0 表示非按钮触发（自测）。
+    void setClickTimestamp(qint64 epochMs) { clickAtMs_ = epochMs; }
+
 public slots:
     // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘。
     // savePoints=false 时不产出 points.jsonl（CFAR/点云关闭的轻量采集）。
@@ -173,13 +196,20 @@ public slots:
     void onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
                       const QByteArray &camJpeg, int camWidth, int camHeight,
                       bool hasCam, qint64 camOffsetMs);
+    // 相机帧流（videoFromCameraFrames 模式）：每帧都写进 camera.avi。
+    // 与雷达帧解耦——视频不再等雷达帧，帧率 = 相机帧率。
+    void onCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
 
 signals:
     void recordingFinished(const QString &dirPath, int framesSaved, qint64 rawBytes);
     void statusChanged(const QString &text);
     // 每秒一次（开始瞬间也发一次）：剩余秒数 + 本次总时长，供 UI 倒计时与语音播报
     void countdownTick(int remainingSec, int totalSec);
+    // 首帧真正落盘的时刻（由写线程转发）。epochMs 为写线程写入时刻，
+    // radarTsMs 为该帧的雷达采集时间戳，withVideo 表示这帧是否配到了视频。
+    void firstFrameSaved(qint64 epochMs, qint64 radarTsMs, bool withVideo);
     void bundleReady(const RecordBundle &bundle); // 内部：主线程 -> 写线程
+    void cameraFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     void rawBytesReady(const QByteArray &data);   // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 
@@ -192,6 +222,8 @@ private:
     void pruneStalePending();
 
     bool recording_ = false;
+    qint64 clickAtMs_ = 0;        // 点击「开始采集」的时刻（0=非按钮触发）
+    qint64 firstFrameSavedMs_ = 0; // 首帧落盘时刻（ms，0=还没落盘）
     QTimer expireTimer_;    // 到时自动收尾
     QTimer ticker_;         // 每秒报状态 + 倒计时
     QDateTime startedAt_;
@@ -205,6 +237,7 @@ private:
     // 已转发的原始字节数（只在这里累加，真正写盘在写线程）。UI 与 metadata 只读。
     std::atomic<qint64> rawBytes_{0};
     int bundlesSent_ = 0;
+    bool rawStarted_ = false;       // 首条原始字节是否已到达（只用于打一条时序日志）
 
     // 时间戳 -> 点云帧，等 frameProcessed 到达后配对。
     // 多个 ProcessingWorker 可能乱序完成，hash 配对不受顺序影响。

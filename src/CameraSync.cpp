@@ -247,6 +247,16 @@ void CameraSyncController::onConverted(qint64 tsMs, const QImage &preview,
                                       const QByteArray &jpeg, const QSize &imageSize)
 {
     pending_.fetch_sub(1, std::memory_order_relaxed);
+    // 先发录像流，再入库：
+    //   storeFrame 会立刻发 frameCaptured，进而驱动对齐队列把雷达帧投给写线程；
+    //   如果录像帧晚一步发，写线程可能先收到雷达帧、再收到它引用的视频帧，
+    //   camFrameIdx 就会查不到（csv 里视频帧号为空）。顺序反过来就没有这个缝。
+    // 录制期每一帧都给录像一份：视频按相机自己的帧率落盘（30fps 相机 = 30fps
+    // 视频），而不是"每个雷达帧抽一张"。抽帧会让 5 秒的采集只写出 ~15.8fps，
+    // 播放器按 30fps 播就变成 2.6 秒的快放，动作自然出现在错误的时刻。
+    if (!jpeg.isEmpty()) {
+        emit recordFrameReady(tsMs, jpeg, imageSize);
+    }
     storeFrame(tsMs, preview, jpeg, imageSize);
 }
 
@@ -347,6 +357,22 @@ qint64 CameraSyncController::newestTs() const
 {
     QMutexLocker lock(&mutex_);
     return buffer_.isEmpty() ? 0 : buffer_.constLast().tsMs;
+}
+
+void CameraSyncController::pruneBefore(qint64 tsMs)
+{
+    if (tsMs <= 0) {
+        return;
+    }
+    QMutexLocker lock(&mutex_);
+    // 缓冲按时间升序，从头删到第一条 >= tsMs 的位置
+    int drop = 0;
+    while (drop < buffer_.size() && buffer_.at(drop).tsMs < tsMs) {
+        ++drop;
+    }
+    if (drop > 0) {
+        buffer_.remove(0, drop);
+    }
 }
 
 int CameraSyncController::bufferedCount() const
