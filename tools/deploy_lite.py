@@ -182,7 +182,10 @@ def classify(dll_name, media_backend):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True, help="主程序 RadarSystemLiteCore.exe 路径")
-    ap.add_argument("--launcher", help="启动器 Launcher.exe 路径（复制为根目录 RadarSystemLite.exe）")
+    # 必需而不是可选：没有启动器就只能把 DLL 全平铺在根目录，那是已经被替换掉的
+    # 旧布局。若允许"不带启动器也生成分类包"，产出的包一定起不来，所以直接拒绝。
+    ap.add_argument("--launcher", required=True,
+                    help="启动器 Launcher.exe 路径（复制为根目录的 RadarSystemLite.exe）")
     ap.add_argument("--qt-bin", required=True, help="Qt/MSYS2 的 bin 目录（含 Qt6*.dll）")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--repo", default=".", help="仓库根目录（取数据文件）")
@@ -196,8 +199,8 @@ def main():
     if not exe.is_file():
         sys.exit("找不到主程序: %s" % exe)
 
-    launcher = Path(args.launcher) if args.launcher else None
-    if launcher is not None and not launcher.is_file():
+    launcher = Path(args.launcher)
+    if not launcher.is_file():
         sys.exit("找不到启动器: %s" % launcher)
 
     repo = Path(args.repo)
@@ -220,12 +223,7 @@ def main():
 
     # ---- 启动器（根目录，用户双击/命令行调用的入口） ----
     root_exe_name = "RadarSystemLite.exe"
-    if launcher is not None:
-        shutil.copy2(launcher, out / root_exe_name)
-    else:
-        shutil.copy2(exe, out / root_exe_name)
-        print("  [警告] 未提供 --launcher：根目录直接放主程序，"
-              "此时 DLL 必须全在根目录，分类布局无法生效")
+    shutil.copy2(launcher, out / root_exe_name)
 
     # ---- 主程序进 bin/ ----
     bin_dir = out / "bin"
@@ -275,7 +273,7 @@ def main():
     # ---- 自检：每个复制的 DLL 都必须落在启动器会挂到 PATH 的目录里 ----
     bad = [name for rel_dir, name, _f in placed.values()
            if not (rel_dir == "bin" or rel_dir.startswith("libs/"))]
-    if bad and launcher is not None:
+    if bad:
         sys.exit("以下 DLL 不在启动器的搜索目录内，程序会起不来：%s" % bad)
 
     # ---- 数据文件 ----
