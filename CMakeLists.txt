@@ -113,12 +113,28 @@ target_link_libraries(RadarSystemLite
 # 发布包里主程序落在 bin/ 下、根目录放启动器，两者都叫 RadarSystemLite.exe 容易
 # 混淆，所以主程序输出名带 Core 后缀；启动器由 tools/deploy_lite.py 复制成根目录
 # 的 RadarSystemLite.exe（用户双击/命令行调用的都是它）。
-set_target_properties(RadarSystemLite PROPERTIES OUTPUT_NAME RadarSystemLiteCore)
+#
+# WIN32_EXECUTABLE：链接成 GUI 子系统。默认的 CUI 子系统双击运行时，系统会为
+# 它分配一个控制台窗口（那个多出来的黑框）。设置成 ON 之后 Qt6::Core 会自动链
+# 入 Qt6::EntryPointPrivate 提供的 WinMain 转发（顺带把 main 重命名为 qMain），
+# 所以源码里的 main() 不用动。--selftest 的输出不受影响：从命令行启动时标准
+# 句柄照常继承，只是不再有专属控制台可打印。
+set_target_properties(RadarSystemLite PROPERTIES
+    OUTPUT_NAME RadarSystemLiteCore
+    WIN32_EXECUTABLE ON
+)
 
 # 启动器：纯 Win32，不链接 Qt，静态链接 gcc/stdc++ 运行时。目的是在 PATH 生效
 # 之前就能跑起来 —— 它负责把 bin/ 与 libs/* 注入 PATH，再拉起主程序。
+#
+# 它自己也得是 GUI 子系统：CUI 的启动器双击时一样会先弹出一个控制台窗口，
+# 哪怕它随后只做 CreateProcess。改成 GUI 之后入口是 WinMain，命令行参数全部
+# 用 GetCommandLineW() 取原文，不经过 CRT 的 ANSI 解析。
 add_executable(RadarSystemLauncher tools/launcher/launcher.cpp)
-set_target_properties(RadarSystemLauncher PROPERTIES OUTPUT_NAME Launcher)
+set_target_properties(RadarSystemLauncher PROPERTIES
+    OUTPUT_NAME Launcher
+    WIN32_EXECUTABLE ON
+)
 target_link_libraries(RadarSystemLauncher PRIVATE user32)
 if(MINGW)
     # 完全静态链接：只留 KERNEL32/USER32/UCRT 这些系统 DLL。

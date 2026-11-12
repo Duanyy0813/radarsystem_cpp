@@ -95,10 +95,16 @@ clickToFirstFrameMs，可直接用于事后核对。
     RadarSystemLite.exe --selftest <raw_serial.dat> 3
 - 需要把串口原始字节也写进运行日志（排查命令/帧格式）时加 --log-serial，
   日志体积会明显增大。
+- 程序没有独立控制台，自测结果请重定向到文件后查看（在有控制台的终端里
+  直接运行也能看到，只是 cmd 不会等它结束）：
+    RadarSystemLite.exe --selftest D:\data\RadarData_1.dat 5 > selftest.log 2>&1
 
 十、发布包里都有什么
 --------------------
 解压后只有一个目录，没有安装步骤，双击根目录的 RadarSystemLite.exe 即可运行。
+程序是窗口程序（Windows GUI 子系统），双击运行不会附带黑色命令窗口；启动
+过程中的信息（串口、解析、录制）都写进根目录的 logs\ 里，界面下方的日志区
+显示的是同一份内容。要现场排查就给用户拷 logs\ 目录，不需要教他看命令行。
 程序按用途分了目录，根目录只留三个文件：
 
   RadarSystemLite.exe     启动器：双击这个。它把 bin\ 与 libs\ 下的目录挂到
@@ -153,7 +159,8 @@ SVT-AV1/x264 等，约 139 MB），那是播放、编码视频文件才需要的
 走 WMF 路径有问题（少数工业相机如此），此时改用 FFmpeg 后端即可：在有源码
 的环境里重新生成一个带 FFmpeg 的完整包
 
-    python tools\deploy_lite.py --exe build\RadarSystemLite.exe ^
+    python tools\deploy_lite.py --exe build_lite\RadarSystemLiteCore.exe ^
+        --launcher build_lite\Launcher.exe ^
         --qt-bin C:\msys64\ucrt64\bin --out package\RadarSystemLite-full ^
         --media-backend ffmpeg
 

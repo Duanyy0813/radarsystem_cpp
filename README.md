@@ -460,6 +460,16 @@ Windows 的加载器只按「exe 所在目录 → 系统目录 → 当前目录 
 `-static-libgcc -static-libstdc++` 不够，`std::wstring` 会拉进
 `libwinpthread-1.dll`），所以自身只依赖 KERNEL32 / USER32 / UCRT。
 
+启动器与主程序都被链接成 **GUI 子系统**（`WIN32_EXECUTABLE ON`）。默认的 CUI
+子系统双击运行时，Windows 会先给进程分配一个控制台窗口 —— 那个黑框与程序
+功能无关，只是「这是个控制台程序」的外在表现。改成 GUI 之后双击不再弹窗，
+代价是入口换成 `WinMain`：启动器自己实现了 `WinMain`（参数一律从
+`GetCommandLineW()` 取原文，中文路径安全），主程序则交给 Qt 的
+`Qt6::EntryPointPrivate` 把 `main()` 转发过去 —— 设置 `WIN32_EXECUTABLE` 后
+`Qt6::Core` 会自动链接它并把 `main` 重命名为 `qMain`，源码不用改。
+`--selftest` 的输出不受影响：从终端启动时标准句柄照常继承，只是程序不再拥有
+专属控制台，建议把输出重定向到文件（cmd 对 GUI 程序也不会等它结束）。
+
 `libs/` 下的分类目录是启动器**运行时枚举**的，不是硬编码 —— 增删分类不必改
 启动器，只要新目录建在 `libs/` 下就会自动挂上 PATH（生成 FFmpeg 版包时
 `libs/ffmpeg` 就是这么生效的）。

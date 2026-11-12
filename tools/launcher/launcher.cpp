@@ -114,9 +114,11 @@ void reportFailure(const std::wstring &message)
 
 } // namespace
 
-// 入口用普通 main：CUI 子系统与主程序一致，命令行参数一律从
-// GetCommandLineW() 取原文（不经过 argv 的本地编码转换，中文路径才安全）
-int main()
+// 入口用 WinMain（目标被链接成 GUI 子系统）：CUI 子系统的程序被双击时，系统
+// 会先给它分配一个控制台窗口 —— 哪怕它接下来只做 CreateProcess 也会闪一个黑框。
+// 命令行参数一律从 GetCommandLineW() 取原文，不经过 CRT 的 ANSI 解析，中文
+// 路径才安全；lpCmdLine 本身不用。
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 {
     const std::wstring selfDir = parentDir(moduleDir());
     if (selfDir.empty()) {
