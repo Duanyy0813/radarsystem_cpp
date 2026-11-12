@@ -59,8 +59,11 @@ MEDIA_PLUGINS = {
 }
 
 # 随包分发的数据文件：(仓库内路径, 包内文件名)
+# commond_official.txt 才是「一键雷达配置」真正读的那份（官方上位机日志逐帧
+# 提取，65 行含 #delay 时序标注）；commond/commond.txt 是 43 条的精简清单，
+# 程序不读它，别搞混。
 DATA_FILES = [
-    ("commond/commond.txt", "commond_official.txt"),
+    ("commond/commond_official.txt", "commond_official.txt"),
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
 ]
 
