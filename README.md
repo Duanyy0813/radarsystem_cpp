@@ -411,6 +411,43 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 - 落盘全部在写线程，主线程只做打包；串口原始字节由写线程持盘（每 1 MB flush）。
 - 界面刷新按 80 ms 节流，RD 图与视频预览的重绘只影响观感，不影响采集内容。
 
+### 发布包：只带真正会被加载的文件
+
+`tools/deploy_lite.py` 不用 windeployqt，而是从导入表递归求闭包：
+
+```bash
+python tools/deploy_lite.py --exe build/RadarSystemLite.exe \
+    --qt-bin C:/msys64/ucrt64/bin --out package/RadarSystemLite-win64
+```
+
+windeployqt 按「Qt 模块」拷贝依赖，会把整棵 FFmpeg 编解码器树一起带进来
+（x265 / aom / rav1e / SVT-AV1 / x264 / jxl / librsvg / gnutls，约 139 MB）——
+那是 `QMediaPlayer` / `QMediaRecorder` 解码、编码媒体文件才需要的。精简版只用
+`QCamera` + `QMediaCaptureSession` + `QVideoSink` 取帧，再用 `QImage::save()`
+自己编 JPEG、手写 MJPEG AVI，完全不经过 FFmpeg。
+
+| | windeployqt | deploy_lite.py |
+| --- | --- | --- |
+| 文件数 | 131 | 41 |
+| 包体积 | 536 MB | 84 MB（zip 34 MB） |
+| DLL 个数 | 114 | 32 |
+
+摄像头后端：Qt 6 在 Windows 上默认加载 ffmpeg 后端，同时也提供
+`multimedia/windowsmediaplugin.dll`（WMF）。两者都实现了 `QCamera` /
+`QImageCapture` / `QMediaCaptureSession`，只保留 WMF 时 Qt 会自动回退
+（实测日志 `Available backends QList("windows")`），所以整棵 FFmpeg 树都能去掉。
+
+若某台机器的摄像头驱动在 WMF 下有问题，加 `--media-backend ffmpeg` 重新生成，
+会连带打包 FFmpeg 后端（体积回到 220 MB 左右）；两个插件都在时 Qt 优先用 ffmpeg。
+
+包内只保留 6 个插件：`platforms/qwindows`、`styles/qmodernwindowsstyle`、
+`multimedia/windowsmediaplugin`、`texttospeech/qtexttospeech_sapi`、
+`imageformats/qjpeg`、`imageformats/qico`。`tls/`、`networkinformation/`、
+`generic/`（触摸）、`imageformats/qgif`、`qtexttospeech_mock` 都不需要。
+
+`D3Dcompiler_47.dll` 也已去掉：Qt6 的 D3D11 RHI 走系统自带的
+`C:\Windows\System32\d3dcompiler_47.dll`（Win8 起必备），不再需要随包分发。
+
 ## Build (MSYS2 UCRT64)
 
 Run these commands inside **MSYS2 UCRT64 shell**:
@@ -602,3 +639,5 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `src_lite/LiteMainWindow.*`: 精简版主界面（配置 / 摄像头 / 采集 / 视频 + RD 谱）
 - `src_lite/RdWorker.*`: 精简版处理线程，只算 RD 谱
 - `src/RecordingManager.*`: 采集落盘（两个版本共用；`RecordSaveOptions` 控制存什么）
+- `tools/deploy_lite.py`: 生成最小发布包（导入表闭包 + 插件白名单，`--media-backend`）
+- `docs/使用说明-Lite.txt`: 现场使用说明的源文件（打包时复制为 `使用说明.txt`）

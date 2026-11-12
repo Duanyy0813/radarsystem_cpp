@@ -86,3 +86,4 @@ package/
 
 # 发布用的 Release 构建目录
 build_rel/
+build_lite/
