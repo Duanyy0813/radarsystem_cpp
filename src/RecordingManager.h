@@ -225,10 +225,11 @@ private:
     qint64 clickAtMs_ = 0;        // 点击「开始采集」的时刻（0=非按钮触发）
     qint64 firstFrameSavedMs_ = 0; // 首帧落盘时刻（ms，0=还没落盘）
     QTimer expireTimer_;    // 到时自动收尾
-    QTimer ticker_;         // 每秒报状态 + 倒计时
+    QTimer ticker_;         // 100 ms 轮询剩余时间，秒数变化时才对外报（见 .cpp）
     QDateTime startedAt_;
     QDateTime expireAt_;
     int durationSec_ = 0;   // 本次采集总时长，倒计时播报用
+    int lastTickSec_ = -1;  // 上一次已播报的剩余秒数（去重用）
     QString dirPath_;
     QStringList metaNotes_;
     bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl

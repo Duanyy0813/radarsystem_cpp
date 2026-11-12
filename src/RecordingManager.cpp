@@ -468,10 +468,20 @@ RecordingManager::RecordingManager(QObject *parent)
 {
     qRegisterMetaType<RecordBundle>("RecordBundle");
 
+    // 收尾定时器同样用精确定时：CoarseTimer 允许 5% 误差，10 s 的采集可能提前
+    // 半秒就关窗口，少存几帧；长采集时误差按比例放大。
     expireTimer_.setSingleShot(true);
+    expireTimer_.setTimerType(Qt::PreciseTimer);
     connect(&expireTimer_, &QTimer::timeout, this, [this]() { finalize(); });
 
-    ticker_.setInterval(1000);
+    // 100 ms 轮询而不是"每秒一次"：QTimer 的默认 CoarseTimer 有 ±5% 抖动，
+    // 而且每轮不会补偿累积误差。按 1000 ms 定时、再用「剩余 10 s / 9 s …」去
+    // 推算，回调会越走越偏 —— 实测 5 s 的采集会报成「4 4 3 1」：同一秒重复、
+    // 2 直接丢掉，最后一秒来不及显示就收尾了。
+    // 改成高频轮询后由 onSecondTick 按剩余毫秒算秒数，只在秒数变化时上报，
+    // 抖动只影响亚秒级时刻，不会再吞掉整秒。代价是每秒 10 次空回调，可忽略。
+    ticker_.setInterval(100);
+    ticker_.setTimerType(Qt::PreciseTimer);
     connect(&ticker_, &QTimer::timeout, this, &RecordingManager::onSecondTick);
 }
 
@@ -587,6 +597,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     emit statusChanged(QStringLiteral("[采集][时序] 录制窗口起点 t=%1")
                            .arg(startedAt_.toMSecsSinceEpoch()));
     // 开始瞬间先发一次，UI 立即显示总时长、语音立即报「开始采集」
+    // （同时记下来，免得 100 ms 后的第一次轮询又把这同一个秒数报一遍）
+    lastTickSec_ = durationSec_;
     emit countdownTick(durationSec, durationSec_);
     return true;
 }
@@ -723,9 +735,15 @@ void RecordingManager::onSecondTick()
         return;
     }
     const qint64 remainMs = QDateTime::currentDateTime().msecsTo(expireAt_);
-    const double rawMB = rawBytes_.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
-    // 向上取整：定时器回调有毫秒级抖动，截断会在 1.999s 时报「1」直接跳号
+    // 向上取整：剩 1.001 s 时「第 2 秒」还没走完，仍显示 2；截断会提前跳成 1。
+    // 轮询周期 100 ms，取整不会被定时器抖动放大成跳号。
     const int remainSec = int(qMax<qint64>(0, (remainMs + 999) / 1000));
+    if (remainSec == lastTickSec_) {
+        return; // 同一秒内不重复刷日志、不重复发信号
+    }
+    lastTickSec_ = remainSec;
+
+    const double rawMB = rawBytes_.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
     emit statusChanged(QStringLiteral("[采集] 剩余 %1 s | 已存 %2 帧 | 原始 %3 MB")
                            .arg(remainSec)
                            .arg(bundlesSent_)
