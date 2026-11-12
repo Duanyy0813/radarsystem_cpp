@@ -236,10 +236,13 @@ def check(dirpath):
             mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
             b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
             res = [y - (my + b * (x - mx)) for x, y in zip(xs, ys)]
+            worst = max(abs(r) for r in res)
             print(f"  时间戳 ↔ 字节偏移线性拟合：{1/b/1000:.2f} MB/s，"
-                  f"残差 中位 {statistics.median(res):+.1f} ms / 最大 {max(res, key=abs):+.1f} ms")
-            report(OK if max(abs(r) for r in res) < 5 else WARN,
-                   "残差 <5 ms，行与字节流对得上" if max(abs(r) for r in res) < 5
+                  f"残差 中位 {statistics.median(res):+.1f} ms / 最大 {worst:+.1f} ms")
+            # 真机（帧时间戳取串口批次到达时刻）通常 < 2 ms；回放的时刻是投递时刻，
+            # 解析线程排队会让它抖到十几毫秒，所以阈值放到 20 ms 只抓真正的错位。
+            report(OK if worst < 20 else WARN,
+                   "行与字节流对得上" if worst < 20
                    else "残差偏大，csv 行与 raw 字节流可能错位")
     else:
         print()
