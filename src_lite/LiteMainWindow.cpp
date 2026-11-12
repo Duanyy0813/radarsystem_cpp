@@ -169,22 +169,31 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(&rateTimer_, &QTimer::timeout, this, &LiteMainWindow::updateStatus);
     rateTimer_.start(1000);
 
-    // 雷达停流时摄像头回退为实时显示，否则画面会冻在最后一帧
-    cameraLiveTimer_.setInterval(150);
+    // 视频预览走独立实时时钟，不再由雷达帧驱动。
+    //
+    // 以前这里是「雷达帧按时到达就跳过，只在雷达停流 500 ms 后才实时显示」，
+    // 于是雷达一推流，画面就改成在 deliverAlignedFrame 里跟雷达帧一起画。
+    // 那条路径上屏幕更新时刻 = 雷达帧处理完的时刻，而雷达帧从串口收到整帧、
+    // 解析、FFT 出 RD 谱要几百毫秒 —— 这段延迟被原样搬到了画面上，用户看到
+    // 的就是"动作慢半拍"。采集落盘的对齐语义与预览无关（仍然按雷达帧时间戳
+    // 取最近邻），所以预览完全可以只用最新帧。
+    //
+    // 33 ms 对应 30 fps。转换线程的预览图有 40 ms 的缩放节流，这里取到的可能
+    // 是同一张，靠 lastPaintedCamTsMs_ 判重避免白做一次缩放。
+    cameraLiveTimer_.setInterval(33);
+    cameraLiveTimer_.setTimerType(Qt::PreciseTimer);
     connect(&cameraLiveTimer_, &QTimer::timeout, this, [this]() {
         if (!cameraSync_ || !cameraSync_->isRunning()) {
             return;
         }
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - lastSyncDisplayTsMs_ < 500) {
-            return; // 雷达帧还在按时到达，同步显示优先
-        }
         qint64 ts = 0;
         const QImage live = cameraSync_->latestFrame(&ts);
-        if (!live.isNull()) {
-            lastCamImage_ = live;
-            paintVideo();
+        if (live.isNull() || ts == lastPaintedCamTsMs_) {
+            return; // 没有新画面：不重绘，也不刷新延迟数字
         }
+        lastPaintedCamTsMs_ = ts;
+        lastCamImage_ = live;
+        paintVideo();
     });
     cameraLiveTimer_.start();
 
@@ -977,6 +986,9 @@ void LiteMainWindow::onCameraStartClicked()
         cameraButton_->setText(QStringLiteral("打开摄像头"));
         cameraStatusLabel_->setText(QStringLiteral("Cam: 未开启"));
         lastCamImage_ = QImage();
+        lastPaintedCamTsMs_ = 0;
+        lastCamFrames_ = 0;
+        hasCamOffset_ = false;
         videoLabel_->setPixmap(QPixmap());
         videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
         logMessage(QStringLiteral("[Camera] 已关闭"));
@@ -987,6 +999,12 @@ void LiteMainWindow::onCameraStartClicked()
         cameraStatusLabel_->setText(QStringLiteral("Cam: 打开失败"));
         return;
     }
+    // 换了设备/重启了流：上一轮的时间戳与帧计数作废，否则第一屏的
+    // "预览延迟"会算成一个天文数字
+    lastCamImage_ = QImage();
+    lastPaintedCamTsMs_ = 0;
+    lastCamFrames_ = 0;
+    hasCamOffset_ = false;
     cameraButton_->setText(QStringLiteral("关闭摄像头"));
     cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(cameraSync_->activeFormatText()));
     logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(cameraSync_->activeFormatText()));
@@ -1209,7 +1227,7 @@ void LiteMainWindow::deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
         hasCam = !camImage.isNull();
     }
 
-    // 界面按最小间隔重绘：RD 谱放大与 1080p 预览缩放是这个窗口里唯一占主线程的活，
+    // 界面按最小间隔重绘：RD 谱放大是这个窗口里唯一占主线程的活，
     // 而它只影响观感，不影响采集内容
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (now - lastUiPaintMs_ >= kUiPaintIntervalMs) {
@@ -1218,16 +1236,13 @@ void LiteMainWindow::deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
             lastRdImage_ = rdImage;
             paintRd();
         }
-        if (hasCam) {
-            lastCamImage_ = camImage;
-            paintVideo();
-            cameraStatusLabel_->setText(
-                QStringLiteral("Cam: Δ%1 ms (缓冲 %2 帧)")
-                    .arg(camOffsetMs >= 0 ? QStringLiteral("+") + QString::number(camOffsetMs)
-                                          : QString::number(camOffsetMs))
-                    .arg(cameraSync_->bufferedCount()));
-            lastSyncDisplayTsMs_ = now;
-        }
+    }
+    // 视频预览这里不画 —— 它由 cameraLiveTimer_ 以 30 Hz 独立驱动。
+    // 只记住本次对齐偏移，状态栏每秒刷新时显示（那是"落盘视频与雷达帧的偏差"，
+    // 与预览延迟是两回事）。
+    if (hasCam) {
+        lastCamOffsetMs_ = camOffsetMs;
+        hasCamOffset_ = true;
     }
     lastRadarFrameTsMs_ = tsMs;
 
@@ -1279,10 +1294,39 @@ void LiteMainWindow::updateStatus()
     framesThisSecond_ = 0;
 
     if (cameraSync_ && cameraSync_->isRunning()) {
-        cameraStatusLabel_->setText(QStringLiteral("Cam: %1 (缓冲 %2)")
-                                        .arg(cameraSync_->activeFormatText())
-                                        .arg(cameraSync_->bufferedCount()));
+        updateCameraStatus();
     }
+}
+
+// 摄像头状态一行字：采集格式 + 缓冲帧数 + 预览延迟 + 落盘对齐偏差。
+// 预览延迟 = 现在 - 最近一次上屏那帧的采集时刻，是「画面从被相机采到、到
+// 出现在屏幕上」的端到端延迟（含相机驱动内部缓冲 + 转换 + 重绘），也是判断
+// "是不是还慢半拍"最直接的数字。真机上稳定在 1~3 帧就是正常的。
+void LiteMainWindow::updateCameraStatus()
+{
+    if (!cameraStatusLabel_ || !cameraSync_ || !cameraSync_->isRunning()) {
+        return;
+    }
+    // 相机实际帧率 = 这一秒新增的入库帧数。驱动降帧（低光自动降速、
+    // USB 带宽不够、格式协商到了低帧率档）时它会直接掉下来，比"看着卡"可靠。
+    const int stored = cameraSync_->framesStored();
+    const int camFps = (stored >= lastCamFrames_) ? (stored - lastCamFrames_) : 0;
+    lastCamFrames_ = stored;
+
+    QString text = QStringLiteral("Cam: %1 | %2 fps | 缓冲 %3 帧")
+                       .arg(cameraSync_->activeFormatText())
+                       .arg(camFps)
+                       .arg(cameraSync_->bufferedCount());
+    if (lastPaintedCamTsMs_ > 0) {
+        const qint64 latency = QDateTime::currentMSecsSinceEpoch() - lastPaintedCamTsMs_;
+        text += QStringLiteral(" | 预览延迟 %1 ms").arg(latency);
+    }
+    if (hasCamOffset_) {
+        text += QStringLiteral(" | 落盘对齐 %1%2 ms")
+                    .arg(lastCamOffsetMs_ >= 0 ? QStringLiteral("+") : QString())
+                    .arg(lastCamOffsetMs_);
+    }
+    cameraStatusLabel_->setText(text);
 }
 
 void LiteMainWindow::logMessage(const QString &message)

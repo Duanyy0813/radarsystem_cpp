@@ -71,11 +71,13 @@ QStringList CameraSyncController::cameraNames()
 
 namespace {
 
-// 从设备支持的格式里挑采集格式。目标：1920x1080 @ 30fps，且避开 MJPG
-// （toImage 对 MJPG 要先软解码，转换线程也会被拖慢）。
-// 打分制：分辨率接近 1080p、帧率接近 30 得高分；MJPG 罚分；
-// 分辨率超过 1080p 也罚分（720p 的清晰度在 640 宽显示下没有差别，
-// 转换开销却更大）。
+// 从设备支持的格式里挑采集格式。目标：1920x1080 @ 30fps。
+//
+// 帧率权重远高于分辨率：这块预览面板只有几百像素，720p 和 1080p 看不出差别，
+// 但 5fps 和 30fps 的差别肉眼立刻能感到"卡、慢半拍"。很多 USB 摄像头在
+// 未压缩格式（YUY2/NV12）下只能给到 1080p@5fps，1080p@30 必须走 MJPG ——
+// 所以 MJPG 只做轻微罚分（同分辨率同帧率时才让位给原生格式），不能像以前那样
+// 一票否决：那会把 30fps 的 MJPG 换成 5fps 的 YUY2，画面反而垮掉。
 struct FormatScore
 {
     QCameraFormat format;
@@ -98,7 +100,7 @@ FormatScore pickBestFormat(const QCameraDevice &device)
         score -= dh * 1.0;            // 每差 1px 高 -1
         score -= dfps * 50.0;         // 帧率权重高于分辨率
         if (f.pixelFormat() == QVideoFrameFormat::Format_Jpeg) {
-            score -= 5000.0;         // MJPG：软解码慢，尽量避开
+            score -= 200.0;           // MJPG：toImage 时要软解，同分时让位给原生格式
         }
         if (score > best.score) {
             best.format = f;

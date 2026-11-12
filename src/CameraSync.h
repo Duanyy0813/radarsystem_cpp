@@ -43,12 +43,14 @@ signals:
 private:
     std::atomic<bool> recordMode_{false};
 
-    // 预览缩放节流。1080p→640 的平滑缩放每帧要几毫秒，而界面最多按
-    // 10 Hz 消费预览图；30 fps 全做等于白烧大半个核。间隔内的帧直接复用
-    // 上一张预览（不能留空：空图会让上层判定"本帧无视频"，录像漏写帧）。
+    // 预览缩放节流。1080p→640 的平滑缩放每帧要几毫秒，而界面按 30 Hz 取最新帧；
+    // 40 ms（25 fps）足够这块预览面板用，同时把「预览图比当前时刻旧多少」压到
+    // 40 ms 以内 —— 原来 80 ms 一档，叠在相机驱动的内部缓冲上就成了能被看出来的
+    // 滞后。间隔内的帧复用上一张预览（不能留空：空图会让上层判定"本帧无视频"，
+    // 录像漏写帧）。
     QImage lastPreview_;
     qint64 lastPreviewMs_ = 0;
-    static constexpr qint64 kPreviewIntervalMs = 80; // ~12.5 fps
+    static constexpr qint64 kPreviewIntervalMs = 40; // 25 fps
 };
 
 // 摄像头采集 + 时间戳环形缓冲。
@@ -114,6 +116,10 @@ public:
 
     // 当前缓冲帧数（诊断用）
     int bufferedCount() const;
+
+    // 启动以来累计入库帧数。UI 每秒取一次差值得"相机实际帧率" ——
+    // 驱动降帧（低光自动降速、USB 带宽不足）时这个数字会直接掉下来。
+    int framesStored() const { return framesStored_; }
 
     // 启动后实际生效的采集格式描述（诊断/日志用）
     QString activeFormatText() const;

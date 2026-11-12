@@ -120,7 +120,14 @@ private:
     CameraSyncController *cameraSync_ = nullptr;
     QTimer cameraLiveTimer_;
     qint64 lastRadarFrameTsMs_ = 0;
-    qint64 lastSyncDisplayTsMs_ = 0;
+    // 实时预览：最近一次上屏的相机帧时间戳（0=还没有画面）。
+    // 与雷达帧无关 —— 预览走独立时钟，见构造函数里的说明。
+    qint64 lastPaintedCamTsMs_ = 0;
+    // 最近一次雷达帧对齐用的相机帧偏移与是否有画面（状态栏显示用）
+    qint64 lastCamOffsetMs_ = 0;
+    bool hasCamOffset_ = false;
+    int lastCamFrames_ = 0;   // 上一秒的累计入库帧数（算相机实际 fps 用）
+    void updateCameraStatus();
 
     // ---- 采集 ----
     RecordingManager *recorder_ = nullptr;
@@ -201,7 +208,8 @@ private:
     qint64 lastUiPaintMs_ = 0;
     QImage lastRdImage_;   // 缓存的最后一帧 RD 谱（resize 时重画用）
     QImage lastCamImage_;  // 缓存的最后一帧视频预览
-    // 界面重绘最小间隔。RD 图 128x128 放大到面板 + 视频预览缩放是这个窗口里
-    // 唯一会占主线程的活；数据链路（解析/处理/落盘）都在别的线程，与它无关。
-    static constexpr qint64 kUiPaintIntervalMs = 80;
+    // 界面重绘最小间隔。RD 图 128x128 放大到面板是这个窗口里唯一会占主线程的活；
+    // 数据链路（解析/处理/落盘）都在别的线程，与它无关。视频预览另有 30 Hz 的
+    // 实时时钟（cameraLiveTimer_），不受这里限制。
+    static constexpr qint64 kUiPaintIntervalMs = 40;
 };
