@@ -293,9 +293,9 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 | 实时视频 + RD 谱显示 | ✔ | ✔ |
 | CFAR / DOA / 点云 / 3D 视图 | ✔ | ✘ |
 | TCP 点云发布 | ✔ | ✘ |
-| 语音播报 | ✔ | ✘（点按钮立刻开录，不再等 1 秒） |
+| 采集开始/结束语音播报 | ✔（念完才开录） | ✔（与采集同时进行，不等待） |
 | 采集：视频 / 雷达原始数据独立开关 | 视频恒开 | 两个复选框分别控制 |
-| Qt 模块依赖 | Widgets + SerialPort + Network + Multimedia + DataVis3D + TextToSpeech | Widgets + SerialPort + Multimedia |
+| Qt 模块依赖 | Widgets + SerialPort + Network + Multimedia + DataVis3D + TextToSpeech | Widgets + SerialPort + Multimedia + TextToSpeech |
 
 精简版复用完整版已验证的实现：`SerialManager`（串口线程 + 批聚合）、
 `CommandSequencer`（ACK 锁步 + `#delay` 时序）、`RadarParser`/`ParseWorker`、
@@ -341,8 +341,40 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 自测校验四件事：落盘帧数 == `frames.csv` 行数、`raw_serial.dat` 字节数与喂入量
 逐字节相等、没勾选的内容确实没有生成文件、RD 谱是 128×128。
 
+### 摄像头对齐：为什么精简版一开始偏了半帧
+
+同一个 `CameraSync`，精简版的 `frames.csv` 里 `camOffsetMs` 却系统性偏负。
+拿现场采集（16 fps 雷达 + 30 fps 相机）实测：
+
+```
+完整版    : min -18  p5 -16  median  0  p95 +16  max +25
+精简版    : min -50  p5 -38  median -22  p95  -8  max  -6
+```
+
+原因是**配对时机**，不是时间戳：摄像头帧到达打戳后还要走
+`toImage + JPEG 编码`（录视频时 10~35 ms）才入缓冲，而精简版的 RD 链路
+（解析 1.4 ms + RD 17.7 ms）比完整版（含 CFAR 约 40 ms）短一截。
+拿到 RD 结果就立刻做最近邻时，缓冲里只有雷达帧**之前**的画面，
+最近邻只能往前取，等于每帧视频都被提前了小半帧，且偏差随转换耗时抖动。
+
+修法是把 RD 结果压进一个小队列，等「时间戳 ≥ 雷达帧」的摄像头画面上库
+再配对（`LiteMainWindow::flushAligned`，由 `frameCaptured` 信号推进，
+上限 120 ms 防卡死）。这样候选帧两侧都有，偏差回到理论上限 ±半个相机周期：
+
+```
+转换延迟 25 ms：旧 median -20（-37..-5）  新 median 0（-16..+16）
+转换延迟 35 ms：旧 median -31（-47..-15） 新 median 0（-16..+16）
+```
+
+代价是 RD 显示与落盘配对晚 30~40 ms（相机 30 fps，一帧 33 ms），
+写盘在独立线程，不影响采集窗口。
+
 ### 采集时的流畅性保证
 
+- 开始/结束播报复用完整版 `CountdownAnnouncer`（Qt TextToSpeech，中文音色）；
+  与完整版不同，**播报与采集同时进行**——精简版只录 MJPEG 视频、没有音轨，
+  提示语不会混进录像，而"开始采集"要念一秒多，等它等于每次采集都白白
+  多出一段点下去没反应的时间。语音开关不勾时完全不发声。
 - 采集期间 RD 队列**不丢帧**（`setKeepAllFrames(true)`），平时只追最新一帧 —— 
   数据完整性优先，而 RD 单帧 17.7 ms 远低于 63 ms 帧间隔，不存在积压。
 - 落盘全部在写线程，主线程只做打包；串口原始字节由写线程持盘（每 1 MB flush）。

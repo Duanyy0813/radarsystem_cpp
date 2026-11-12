@@ -343,6 +343,12 @@ QImage CameraSyncController::latestFrame(qint64 *tsMsOut)
     return entry.image;
 }
 
+qint64 CameraSyncController::newestTs() const
+{
+    QMutexLocker lock(&mutex_);
+    return buffer_.isEmpty() ? 0 : buffer_.constLast().tsMs;
+}
+
 int CameraSyncController::bufferedCount() const
 {
     QMutexLocker lock(&mutex_);

@@ -1,6 +1,7 @@
 #include "LiteMainWindow.h"
 
 #include "CameraSync.h"
+#include "CountdownAnnouncer.h"
 #include "LogManager.h"
 #include "ParseWorker.h"
 #include "RdWorker.h"
@@ -199,6 +200,9 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
 LiteMainWindow::~LiteMainWindow()
 {
     commandSequencer_.abort();
+    if (announcer_) {
+        announcer_->stopSpeaking();
+    }
     if (recorder_ && recorder_->isRecording()) {
         recorder_->stop(); // 收尾落盘，不丢已采集内容
     }
@@ -308,6 +312,10 @@ void LiteMainWindow::buildUi()
     saveVideoCheck_->setChecked(true);
     saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据 (raw_serial.dat)"), capBox);
     saveRadarCheck_->setChecked(true);
+    speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
+    speechCheck_->setChecked(true);
+    speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
+                                            "开启时点下按钮后要等这句念完才真正开录（约 1 秒）"));
     captureSecondsSpin_ = new QSpinBox(capBox);
     captureSecondsSpin_->setRange(1, 3600);
     captureSecondsSpin_->setValue(10);
@@ -322,6 +330,7 @@ void LiteMainWindow::buildUi()
 
     capRow->addWidget(saveVideoCheck_);
     capRow->addWidget(saveRadarCheck_);
+    capRow->addWidget(speechCheck_);
     capRow->addSpacing(10);
     capRow->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
     capRow->addWidget(captureSecondsSpin_);
@@ -452,8 +461,26 @@ void LiteMainWindow::buildDataPipeline()
                                .arg(framesSaved)
                                .arg(rawBytes / (1024.0 * 1024.0), 0, 'f', 2)
                                .arg(QDir::toNativeSeparators(dirPath)));
+                // 到时自动收尾播「采集完成」，提前手动停止播「采集已停止」
+                if (announcer_) {
+                    announcer_->announceStop(!captureStopManual_);
+                }
+                captureStopManual_ = false;
                 setCaptureMode(false);
             });
+
+    // ---- 语音播报（开始 / 结束各一句，不念倒计时）----
+    announcer_ = new CountdownAnnouncer(this);
+    announcer_->setEnabled(speechCheck_->isChecked());
+    connect(announcer_, &CountdownAnnouncer::info, this, &LiteMainWindow::logMessage);
+    connect(speechCheck_, &QCheckBox::toggled, this, [this](bool on) {
+        if (announcer_) {
+            announcer_->setEnabled(on);
+        }
+        logMessage(QStringLiteral("[播报] 语音播报 %1").arg(on ? QStringLiteral("开启")
+                                                              : QStringLiteral("关闭")));
+    });
+    logMessage(QStringLiteral("[播报] %1").arg(announcer_->statusText()));
 
     // ---- 摄像头 ----
     cameraSync_ = new CameraSyncController(this);
@@ -465,6 +492,13 @@ void LiteMainWindow::buildDataPipeline()
         }
     });
     connect(cameraSync_, &CameraSyncController::cameraInfo, this, &LiteMainWindow::logMessage);
+    // 摄像头帧入库后立刻回看待配对的雷达帧：对齐等待队列靠这个信号推进，
+    // 不必用固定时间去"猜"摄像头什么时候到
+    connect(cameraSync_, &CameraSyncController::frameCaptured,
+            this, &LiteMainWindow::flushAligned);
+
+    alignTimer_.setInterval(kAlignTickMs);
+    connect(&alignTimer_, &QTimer::timeout, this, &LiteMainWindow::flushAligned);
 }
 
 // ---------------------------------------------------------------------------
@@ -946,6 +980,7 @@ void LiteMainWindow::setCaptureMode(bool on)
 void LiteMainWindow::onRecordClicked()
 {
     if (recorder_->isRecording()) {
+        captureStopManual_ = true;
         recorder_->stop(); // 提前停止也会完整落盘
         return;
     }
@@ -983,15 +1018,29 @@ void LiteMainWindow::onRecordClicked()
     notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
                                 "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
 
-    // 精简版不播「开始采集」语音：点下去立刻开录，不做任何等待
+    // 开录前先把还压在等待队列里的帧放掉：它们的雷达时间戳早于本次采集起点，
+    // 留在队列里会以"采集已开始"的身份被写进新目录
+    flushAligned();
+
+    // 先切采集模式再开写：摄像头那边要"下一帧"才开始出原始 JPEG，
+    // 反过来的话第一个雷达帧很可能拿不到视频（现场采集里见过首行为空）
+    setCaptureMode(true);
     if (!recorder_->start(captureSecondsSpin_->value(), notes, opt)) {
+        setCaptureMode(false);
+        recordButton_->setText(QStringLiteral("开始采集"));
         recStatusLabel_->setText(QStringLiteral("REC: 启动失败"));
         return;
     }
 
+    // 播报与采集同时进行，不等它念完：精简版只录 MJPEG 视频、没有音轨，
+    // 提示语不会混进录像；而"开始采集"要念一秒多，等它等于每次采集都白白
+    // 多出一段"点下去没反应"的时间。
+    if (announcer_) {
+        announcer_->announceStart();
+    }
+
     recordButton_->setText(QStringLiteral("停止采集"));
     recStatusLabel_->setText(QStringLiteral("REC: running"));
-    setCaptureMode(true);
     logMessage(QStringLiteral("[采集] 开始：时长 %1 s，保存 %2")
                    .arg(captureSecondsSpin_->value())
                    .arg(QStringList{opt.saveVideo ? QStringLiteral("视频") : QString(),
@@ -1031,6 +1080,50 @@ void LiteMainWindow::onFrameProcessed(const QImage &rdImage, qint64 frameTimesta
     ++framesThisSecond_;
     ++processedFrames_;
 
+    // 不在这里立刻配对：此刻摄像头缓冲里只有「雷达帧之前」的画面，
+    // 最近邻会一律往前取（实测中位数 -23 ms），比完整版差了半帧。
+    // 压进队列，等该帧时间点之后的摄像头画面上库再配对。
+    PendingAlign item;
+    item.rdImage = rdImage;
+    item.tsMs = frameTimestampMs;
+    item.chirpCount = chirpCount;
+    item.sampleCount = sampleCount;
+    pendingAlign_.enqueue(item);
+    flushAligned();
+}
+
+// 尝试放出等待队列里的帧。FIFO 顺序不变，所以落盘顺序与雷达帧顺序一致。
+//
+// 何时算"可以配对"：
+//   1) 摄像头缓冲里已经有时间戳 ≥ 雷达帧时间戳的画面（两侧都有候选，
+//      最近邻才真的最近）；或
+//   2) 已经等够 kAlignWaitMaxMs（摄像头掉线/卡住时不能把链路堵死）；或
+//   3) 摄像头没开（没有什么可对齐的，立即处理）。
+void LiteMainWindow::flushAligned()
+{
+    while (!pendingAlign_.isEmpty()) {
+        const qint64 tsMs = pendingAlign_.head().tsMs;
+        const bool camRunning = cameraSync_ && cameraSync_->isRunning();
+        const bool ready = !camRunning
+                           || cameraSync_->newestTs() >= tsMs
+                           || (QDateTime::currentMSecsSinceEpoch() - tsMs) >= kAlignWaitMaxMs;
+        if (!ready) {
+            break;
+        }
+        const PendingAlign item = pendingAlign_.dequeue();
+        deliverAlignedFrame(item.tsMs, item.rdImage, item.chirpCount, item.sampleCount);
+    }
+
+    if (pendingAlign_.isEmpty()) {
+        alignTimer_.stop();
+    } else if (!alignTimer_.isActive()) {
+        alignTimer_.start();
+    }
+}
+
+void LiteMainWindow::deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
+                                        int chirpCount, int sampleCount)
+{
     // 摄像头对齐：用雷达帧的采集时刻去缓冲里取最近邻（管线延迟被天然抵消）
     QImage camImage;
     QByteArray camJpeg;
@@ -1038,8 +1131,7 @@ void LiteMainWindow::onFrameProcessed(const QImage &rdImage, qint64 frameTimesta
     bool hasCam = false;
     qint64 camOffsetMs = 0;
     if (cameraSync_ && cameraSync_->isRunning()) {
-        camImage = cameraSync_->frameNearest(frameTimestampMs, &camOffsetMs,
-                                             &camJpeg, &camJpegSize);
+        camImage = cameraSync_->frameNearest(tsMs, &camOffsetMs, &camJpeg, &camJpegSize);
         hasCam = !camImage.isNull();
     }
 
@@ -1063,11 +1155,11 @@ void LiteMainWindow::onFrameProcessed(const QImage &rdImage, qint64 frameTimesta
             lastSyncDisplayTsMs_ = now;
         }
     }
-    lastRadarFrameTsMs_ = frameTimestampMs;
+    lastRadarFrameTsMs_ = tsMs;
 
     // 采集：把该帧（时间戳 + 对齐的视频 JPEG）交给写线程
     if (recorder_ && recorder_->isRecording()) {
-        recorder_->onRadarFrame(chirpCount, sampleCount, frameTimestampMs,
+        recorder_->onRadarFrame(chirpCount, sampleCount, tsMs,
                                 camJpeg, camJpegSize.width(), camJpegSize.height(),
                                 hasCam, camOffsetMs);
     }

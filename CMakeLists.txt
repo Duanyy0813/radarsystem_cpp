@@ -67,10 +67,10 @@ target_link_libraries(RadarSystem
 # ---------------------------------------------------------------------------
 # 精简版：只做「参数配置 / 数据解析 / 视频与 RD 谱采集」
 #
-# 去掉的能力：CFAR、DOA 与点云、3D 视图、TCP 点云发布、语音播报、低配开关。
-# 因此也不再需要 Network / DataVisualization / TextToSpeech 三个模块。
-# 数据处理换成 src_lite/RdWorker（只算 RD 谱），采集与摄像头直接复用 src 下
-# 已经验证过的实现，保证两个版本落盘格式一致。
+# 去掉的能力：CFAR、DOA 与点云、3D 视图、TCP 点云发布、低配开关。
+# 因此也不再需要 Network / DataVisualization 两个模块。
+# 数据处理换成 src_lite/RdWorker（只算 RD 谱），采集与摄像头、语音播报直接复用
+# src 下已经验证过的实现，保证两个版本落盘格式与采集起停播报一致。
 # ---------------------------------------------------------------------------
 add_executable(RadarSystemLite
     src_lite/main_lite.cpp
@@ -92,6 +92,8 @@ add_executable(RadarSystemLite
     src/CameraSync.cpp
     src/RecordingManager.h
     src/RecordingManager.cpp
+    src/CountdownAnnouncer.h
+    src/CountdownAnnouncer.cpp
     src/PointCloudTypes.h
 )
 
@@ -102,5 +104,6 @@ target_link_libraries(RadarSystemLite
         Qt6::Widgets
         Qt6::SerialPort
         Qt6::Multimedia
+        Qt6::TextToSpeech
         PkgConfig::FFTW3
 )

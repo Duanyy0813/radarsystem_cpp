@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QQueue>
 #include <QThread>
 #include <QTimer>
 #include <QVector>
@@ -12,6 +13,7 @@
 #include "SerialManager.h"
 
 class CameraSyncController;
+class CountdownAnnouncer;
 class ParseWorker;
 class RdWorker;
 class RecordingManager;
@@ -25,9 +27,11 @@ class QImage;
 
 // 精简版主窗口：只做「配置雷达 → 收数据 → 出 RD 谱 → 采视频和原始数据」。
 //
-// 相对完整版删掉的东西：CFAR、DOA/点云、3D 视图、TCP 点云发布、语音播报、
-// 低配模式开关（不再需要，处理链本身只有 RD 谱），以及一套多 worker 池
+// 相对完整版删掉的东西：CFAR、DOA/点云、3D 视图、TCP 点云发布、低配模式
+// 开关（不再需要，处理链本身只有 RD 谱），以及一套多 worker 池
 // （RD 谱单帧约 8 ms，一个线程就能轻松跟上 16 fps）。
+// 语音播报照旧保留：现场采集时人未必盯着屏幕，「开始采集 / 采集完成」
+// 这两句是判断采集有没有真正起停的主要依据。
 //
 // 线程布局：
 //   串口线程   SerialManager      读字节 + 批聚合（HighPriority）
@@ -89,6 +93,11 @@ private:
     // 采集开始/结束时要切换的两件事：摄像头是否编原始 JPEG、处理队列是否允许丢帧
     void setCaptureMode(bool on);
     QString sourceDescription() const;
+    // 摄像头对齐等待队列：把 RD 结果压一小会儿，等雷达帧之后的那一帧
+    // 摄像头画面上库后再配对（详见 .cpp 里的说明）
+    void flushAligned();
+    void deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
+                             int chirpCount, int sampleCount);
     // 窗口尺寸变化时用缓存的最后一帧重画（否则缩放后画面会停在旧尺寸上）
     void resizeEvent(QResizeEvent *event) override;
     void paintVideo();
@@ -115,6 +124,27 @@ private:
 
     // ---- 采集 ----
     RecordingManager *recorder_ = nullptr;
+    // 语音播报（只念「开始采集 / 采集完成」两处，不念倒计时）
+    CountdownAnnouncer *announcer_ = nullptr;
+    bool captureStopManual_ = false;    // 提前点停止（播「采集已停止」而非「采集完成」）
+
+    // ---- 摄像头对齐等待队列 ----
+    // 雷达帧在 T 时刻收齐，而 T 之后的摄像头帧要到 T+30~40 ms 才入库
+    // （等到帧 -> 转图 -> 入缓冲）。拿到 RD 结果就立刻做最近邻，只能取到 T
+    // 之前的画面，等于把每一帧视频都往前挪了半帧。这里按 FIFO 压一小会儿，
+    // 等 T 之后的第一帧摄像头画面上库再配对，偏差就回到 ±半帧内。
+    struct PendingAlign
+    {
+        QImage rdImage;
+        qint64 tsMs = 0;
+        int chirpCount = 0;
+        int sampleCount = 0;
+    };
+    QQueue<PendingAlign> pendingAlign_;
+    QTimer alignTimer_;
+    // 等待上限：超过就不再等（摄像头掉线/卡住时不能把整条链路堵死）
+    static constexpr qint64 kAlignWaitMaxMs = 120;
+    static constexpr int kAlignTickMs = 10;
 
     // ---- 回放 ----
     QTimer dataFeedTimer_;
@@ -145,6 +175,7 @@ private:
 
     QCheckBox *saveVideoCheck_ = nullptr;
     QCheckBox *saveRadarCheck_ = nullptr;
+    QCheckBox *speechCheck_ = nullptr;
     QSpinBox *captureSecondsSpin_ = nullptr;
     QPushButton *recordButton_ = nullptr;
     QLabel *recStatusLabel_ = nullptr;

@@ -102,6 +102,11 @@ public:
     // 取最新一帧（雷达停流时的实时回退显示）
     QImage latestFrame(qint64 *tsMsOut = nullptr);
 
+    // 缓冲里最新一帧的时间戳（无帧返回 0）。
+    // 对齐逻辑需要它回答一个问题：「雷达帧之后是否已经有摄像头帧入库」——
+    // 没有的话此刻做最近邻匹配只能往前找，会系统性地把视频提前半帧。
+    qint64 newestTs() const;
+
     // 当前缓冲帧数（诊断用）
     int bufferedCount() const;
 
