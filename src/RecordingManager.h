@@ -151,6 +151,7 @@ private:
     // raw_serial.dat 的整帧切片：只让完整帧落盘（窗口首尾的残帧丢弃）
     RawFrameSlicer rawSlicer_;
     int rawFlushMb_ = 0;   // 已落盘 MB 数，跨过 1 MB 边界时 flush 一次
+    int skippedBundles_ = 0; // 没有对应 raw 完整帧、因此没写 csv 的帧数
     bool firstFrameAnnounced_ = false;
 };
 

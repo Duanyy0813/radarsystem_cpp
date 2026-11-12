@@ -53,6 +53,7 @@ public:
         droppedFrames_ = 0;
         badPackets_ = 0;
         failedWrites_ = 0;
+        frameEnds_.clear();
     }
 
     // 串口原始字节（可任意切分，切在包头中间也没关系）
@@ -83,6 +84,27 @@ public:
         // 以「收到 - 写进文件」收口：帧首游离字节、残帧、收尾未成帧的尾巴、
         // 以及落盘失败的字节都算剔除，保证 written + dropped == received。
         droppedBytes_ = received_ - written_;
+    }
+
+    // 采集收尾时的对齐：只保留前 n 个已写出的帧，返回文件应保留的字节数。
+    // 停止采集那一刻，串口字节已经到齐但解析结果还在管线里排队，raw 于是可能
+    // 比 frames.csv 多一两帧。这种帧虽然完整，却没有对应的 csv 行，留着同样会让
+    // 下游错位，所以由调用方把文件截到这个字节数。
+    std::int64_t keepFrames(std::int64_t n)
+    {
+        if (n < 0) {
+            n = 0;
+        }
+        if (n >= writtenFrames_) {
+            return written_;
+        }
+        const std::int64_t bytes = (n == 0) ? 0 : frameEnds_[std::size_t(n - 1)];
+        droppedFrames_ += writtenFrames_ - n;
+        written_ = bytes;
+        writtenFrames_ = n;
+        frameEnds_.resize(std::size_t(n));
+        droppedBytes_ = received_ - written_;
+        return bytes;
     }
 
     // ---- 统计（metadata 与日志用）----
@@ -161,6 +183,7 @@ private:
         if (complete && sink_) {
             if (sink_(buf_.data() + frameStart_, bytes)) {
                 written_ += std::int64_t(bytes);
+                frameEnds_.push_back(written_);
                 ++writtenFrames_;
             } else {
                 ++failedWrites_;
@@ -244,6 +267,7 @@ private:
 
     Sink sink_;
     std::vector<char> buf_;
+    std::vector<std::int64_t> frameEnds_; // 每写完一帧后的累计字节数（收尾对齐用）
     std::size_t scan_ = 0;        // buf_ 内的扫描游标
     std::size_t frameStart_ = 0;  // 当前帧首字节在 buf_ 内的位置
     int curFrameNum_ = -1;

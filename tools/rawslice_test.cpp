@@ -255,6 +255,36 @@ int main(int argc, char **argv)
         }
     }
 
+    // 收尾对齐：keepFrames(n) 只保留前 n 帧，且统计仍然对得上账
+    {
+        RawFrameSlicer slicer;
+        std::vector<char> out;
+        slicer.begin([&out](const char *data, std::size_t size) {
+            out.insert(out.end(), data, data + size);
+            return true;
+        });
+        for (std::size_t off = 0; off < input.size(); off += 65536) {
+            slicer.append(input.data() + off, std::min<std::size_t>(65536, input.size() - off));
+        }
+        slicer.end();
+        const std::int64_t before = slicer.writtenFrames();
+        const std::int64_t keep = 10;
+        const std::int64_t bytes = slicer.keepFrames(keep);
+        const bool ok = before > keep
+                     && bytes == keep * std::int64_t(kFrameBytes)
+                     && slicer.written() == bytes
+                     && slicer.writtenFrames() == keep
+                     && slicer.written() + slicer.droppedBytes() == slicer.received()
+                     && slicer.droppedFrames() >= before - keep;
+        std::printf("\n收尾对齐 keepFrames(%lld):\n", static_cast<long long>(keep));
+        std::printf("  [%s] 只留 %lld 帧 / %lld 字节，剔除计账自洽\n", ok ? " ok " : "FAIL",
+                    static_cast<long long>(slicer.writtenFrames()),
+                    static_cast<long long>(bytes));
+        if (!ok) {
+            ++failures;
+        }
+    }
+
     std::printf("\n结果：%s\n", failures == 0 ? "全部正常" : "有失败项");
     return failures == 0 ? 0 : 1;
 }

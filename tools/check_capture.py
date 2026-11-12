@@ -133,8 +133,12 @@ def check(dirpath):
     print("=" * 78)
     warn = 0
 
-    def report(flag, text):
+    def report(flag, text, soft=False):
+        """soft=True 只打印不计数（回放自测的已知特性）。"""
         nonlocal warn
+        if soft:
+            print(f"[info] {text}")
+            return
         print(f"[{flag}] {text}")
         if flag == WARN:
             warn += 1
@@ -149,6 +153,11 @@ def check(dirpath):
 
     meta = json.load(open(meta_path, encoding="utf-8")) if os.path.isfile(meta_path) else {}
     rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
+    # --selftest 的回放产物：没有摄像头、时间戳取投递时刻、文件会循环拼接。
+    # 这三类告警是回放特性，不当成数据问题，但仍把数值打出来。
+    replay = any("selftest" in str(n) for n in meta.get("notes", []))
+    if replay:
+        print("\n** 回放自测产物：视频/帧号/时间残差三项仅作参考 **")
 
     def gv(row, key):
         v = row.get(key, "")
@@ -158,7 +167,8 @@ def check(dirpath):
     print("\n-- metadata --")
     print(f"  时长 {meta.get('actualDurationSec')} s | 帧数 {meta.get('framesSaved')} | "
           f"耗时 点击→开录 {meta.get('clickToStartMs')} ms / 开录→首帧 {meta.get('startToFirstFrameMs')} ms")
-    for k in ("droppedBeforeWindow", "droppedStraddleFrame"):
+    for k in ("droppedBeforeWindow", "droppedStraddleFrame",
+              "droppedBundlesWithoutRawFrame"):
         if k in meta:
             print(f"  裁剪 {k} = {meta[k]}")
     if "rawSerialFrames" in meta:
@@ -193,7 +203,7 @@ def check(dirpath):
     print("\n-- 视频对齐 --")
     valid = [o for o in off if o is not None]
     if not valid:
-        report(WARN, "没有任何行配到视频帧")
+        report(WARN, "没有任何行配到视频帧（回放自测未开摄像头）", replay)
     else:
         over = [o for o in valid if abs(o) > 17]
         print(f"  有视频 {len(valid)}/{len(rows)} 行 | 偏差 平均 {sum(valid)/len(valid):+.1f} ms "
@@ -242,7 +252,10 @@ def check(dirpath):
            else "首尾有游离字节（不是整帧边界）")
     # frameNum 应逐帧 +1（4bit 回绕）
     seq_ok = all((b[0] - a[0]) % 16 == 1 for a, b in zip(raw["complete"], raw["complete"][1:]))
-    report(OK if seq_ok else WARN, "frameNum 逐帧 +1（无跳帧/重同步）")
+    report(OK if seq_ok else WARN,
+           "frameNum 逐帧 +1（无跳帧/重同步）" if seq_ok
+           else "frameNum 不连续（回放循环拼接时会跳回文件开头）",
+           replay and not seq_ok)
     if not seq_ok:
         jumps = [(i + 1, a[0], b[0]) for i, (a, b) in
                  enumerate(zip(raw["complete"], raw["complete"][1:])) if (b[0] - a[0]) % 16 != 1]
@@ -278,7 +291,9 @@ def check(dirpath):
             # 解析线程排队会让它抖到十几毫秒，所以阈值放到 20 ms 只抓真正的错位。
             report(OK if worst < 20 else WARN,
                    "行与字节流对得上" if worst < 20
-                   else "残差偏大，csv 行与 raw 字节流可能错位")
+                   else ("回放投递抖动使残差偏大（不作错位判据）" if replay
+                         else "残差偏大，csv 行与 raw 字节流可能错位"),
+                   replay and worst >= 20)
             if worst >= 20:
                 print("  （回放循环拼接 / 投递时刻抖动会让时间戳↔字节偏移偏离直线，"
                       "真机采集正常应 < 2 ms）")

@@ -36,7 +36,9 @@ raw_serial.dat 里找到第 N 个完整帧。录制起点和终点几乎必然�
 中途，那一帧的串口字节只有一部分在采集窗口内（chirp 数凑不满 3072），既不能
 用来回放，也会让后面所有帧按行号取数时整体错开一格。程序在落盘前按 frameNum
 切帧，只把完整帧写进 raw_serial.dat（src/RawFrameSlice.h），首尾残帧连同游离
-字节一并剔除；csv 里也不会留下这几帧。剔除量记在 metadata.json 的
+字节一并剔除；csv 里也不会留下这几帧。写线程按帧配对：没有对应 raw 完整帧的
+结果不会写进 csv，收尾时还把「字节已到、解析结果还在管线里」而没有 csv 行的
+整帧截掉，因此两边帧数严格相等。剔除量记在 metadata.json 的
 rawTrimmedBytes / rawTrimmedFrames，写进去的完整帧数记在 rawSerialFrames，
 正常应等于 frames.csv 的行数。
 

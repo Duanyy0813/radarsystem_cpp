@@ -329,6 +329,9 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
   （`droppedStraddleFrame`，正常每次 1 个）；两者都只在「看到下一帧首包」时收尾，
   所以写进 raw 的帧集合与 csv 的行严格一致。收尾时最后一组即使凑满 3072 chirp
   也不写（csv 里不会有这一行），宁可少存一帧也不制造错位。
+  写线程还会做两道兜底：`saveBundle` 发现 raw 里还没有对应整帧就不写 csv
+  （`droppedBundlesWithoutRawFrame`），`finish` 把「串口字节已到、解析结果还在
+  管线里」而多出的整帧从文件尾部截掉，文件仍停在帧边界上。
   `tools/check_capture.py` 可以把一次采集的四份产物全部对账，包括首尾是否停在帧边界。
 - **视频帧源（`RecordSaveOptions::videoFromCameraFrames`）**：
   - `false`（完整版沿用）：每个雷达帧取一张相机帧，视频帧率 = 雷达帧率
