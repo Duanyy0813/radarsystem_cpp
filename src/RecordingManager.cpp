@@ -208,10 +208,11 @@ bool MjpegAviWriter::close()
 
 // ---------- RecordingWriter ----------
 
-bool RecordingWriter::start(const QString &dirPath, bool savePoints)
+bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar)
 {
     dirPath_ = dirPath;
     savePoints_ = savePoints;
+    saveVideo_ = saveVideo;
     framesSaved_ = 0;
     rawBytes_ = 0;
     video_.close(); // 上一次采集残留（正常为已关闭状态）
@@ -225,10 +226,14 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints)
 
     // 串口原始字节：整个采集窗口内原样追加，收尾时 flush。
     // 由本线程持盘，主线程只负责转发，不碰磁盘。
-    rawFile_.setFileName(dir.filePath(QStringLiteral("raw_serial.dat")));
-    if (!rawFile_.open(QIODevice::WriteOnly)) {
-        emit ioError(QStringLiteral("无法创建 raw_serial.dat: %1").arg(rawFile_.errorString()));
-        return false;
+    if (saveRadar) {
+        rawFile_.setFileName(dir.filePath(QStringLiteral("raw_serial.dat")));
+        if (!rawFile_.open(QIODevice::WriteOnly)) {
+            emit ioError(QStringLiteral("无法创建 raw_serial.dat: %1").arg(rawFile_.errorString()));
+            return false;
+        }
+    } else {
+        rawFile_.setFileName(QString());
     }
 
     framesCsv_.setFileName(dir.filePath(QStringLiteral("frames.csv")));
@@ -277,7 +282,7 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
 
     // 视频帧 -> camera.avi（首帧打开文件并定分辨率）
     QString camFrameIdx;
-    if (b.hasCam && !b.camJpeg.isEmpty()) {
+    if (saveVideo_ && b.hasCam && !b.camJpeg.isEmpty()) {
         if (!video_.isOpen()
             && !video_.open(dir.filePath(QStringLiteral("camera.avi")),
                             b.camWidth, b.camHeight)) {
@@ -348,6 +353,14 @@ void RecordingWriter::finish(const QJsonObject &meta)
     QJsonObject root = meta;
     root[QStringLiteral("framesSaved")] = framesSaved_;
 
+    // 本次采集实际保存了哪些内容（关闭项明确标注，避免下游把"没这个文件"
+    // 误判成"采集中途丢了"）
+    QJsonObject saved;
+    saved[QStringLiteral("video")] = saveVideo_;
+    saved[QStringLiteral("radarRawBytes")] = rawFile_.fileName().isEmpty() ? false : true;
+    saved[QStringLiteral("pointCloud")] = savePoints_;
+    root[QStringLiteral("saved")] = saved;
+
     // 点云格式说明（只有本次真的写了 points.jsonl 才写这段）
     if (savePoints_) {
         QJsonObject cloudInfo;
@@ -410,11 +423,27 @@ bool RecordingManager::isRecording() const
 
 bool RecordingManager::start(int durationSec, const QStringList &metaNotes, bool savePoints)
 {
+    // 点云版的旧入口：视频与原始雷达数据都保存，只有点云跟着 CFAR 开关走
+    RecordSaveOptions opt;
+    opt.savePoints = savePoints;
+    opt.saveVideo = true;
+    opt.saveRadar = true;
+    return start(durationSec, metaNotes, opt);
+}
+
+bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
+                             const RecordSaveOptions &options)
+{
     if (recording_) {
         return false;
     }
     if (durationSec <= 0) {
         emit statusChanged(QStringLiteral("采集时长必须大于 0 秒"));
+        return false;
+    }
+    if (!options.saveVideo && !options.saveRadar) {
+        // 两个都不存就只剩一个空的 frames.csv，没有意义，直接拒绝
+        emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频或保存雷达数据"));
         return false;
     }
 
@@ -423,7 +452,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes, bool
     const QDir base(QCoreApplication::applicationDirPath() + QStringLiteral("/captures"));
     dirPath_ = base.filePath(QStringLiteral("capture_%1").arg(stamp));
     metaNotes_ = metaNotes;
-    savePoints_ = savePoints;
+    options_ = options;
+    savePoints_ = options.savePoints;
 
     // 写线程
     writer_ = new RecordingWriter();
@@ -448,7 +478,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes, bool
     bool writerOk = false;
     QMetaObject::invokeMethod(writer_, "start", Qt::BlockingQueuedConnection,
                               Q_RETURN_ARG(bool, writerOk),
-                              Q_ARG(QString, dirPath_), Q_ARG(bool, savePoints));
+                              Q_ARG(QString, dirPath_), Q_ARG(bool, options_.savePoints),
+                              Q_ARG(bool, options_.saveVideo), Q_ARG(bool, options_.saveRadar));
     if (!writerOk) {
         // start 在主线程直接调（写线程还没喂过事件，无竞争）；
         // 失败则不进入采集状态
@@ -560,6 +591,35 @@ void RecordingManager::onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
     }
 }
 
+void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
+                                    const QByteArray &camJpeg, int camWidth, int camHeight,
+                                    bool hasCam, qint64 camOffsetMs)
+{
+    if (!recording_) {
+        return;
+    }
+
+    RecordBundle bundle;
+    bundle.index = bundlesSent_;
+    bundle.sequence = bundlesSent_; // 无点云时序号按到达顺序本地生成
+    bundle.radarTsMs = frameTsMs;
+    bundle.camJpeg = camJpeg;
+    bundle.camWidth = camWidth;
+    bundle.camHeight = camHeight;
+    bundle.hasCam = hasCam;
+    bundle.camOffsetMs = camOffsetMs;
+    bundle.pointCount = 0;
+    bundle.chirpCount = chirpCount;
+    bundle.sampleCount = sampleCount;
+
+    ++bundlesSent_;
+    emit bundleReady(bundle);
+
+    if (QDateTime::currentDateTime() >= expireAt_) {
+        finalize();
+    }
+}
+
 void RecordingManager::onSecondTick()
 {
     if (!recording_) {
@@ -600,8 +660,15 @@ void RecordingManager::finalize()
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
                                     "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));
     } else {
-        notes.append(QStringLiteral("本次采集未开启 CFAR/点云：无 points.jsonl，"
-                                    "只保留 camera.avi 与 raw_serial.dat"));
+        QStringList kept;
+        if (options_.saveVideo) {
+            kept.append(QStringLiteral("camera.avi"));
+        }
+        if (options_.saveRadar) {
+            kept.append(QStringLiteral("raw_serial.dat"));
+        }
+        notes.append(QStringLiteral("本次未开启点云：无 points.jsonl，只保留 %1")
+                         .arg(kept.join(QStringLiteral(" 与 "))));
     }
     meta[QStringLiteral("notes")] = QJsonArray::fromStringList(notes);
 

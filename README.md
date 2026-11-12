@@ -282,6 +282,72 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
   二者的时间偏差，空表示采集时相机未开启。
 - 注意：`raw_serial.dat` 只覆盖串口实时流；`Load Data` 回放过程不会被录制。
 
+## 精简版 RadarSystemLite（只做配置 / 解析 / 视频与 RD 谱采集）
+
+同一份仓库里编出第二个可执行文件，面向"只要视频 + RD 谱 + 原始数据"的现场：
+
+| | RadarSystem（完整版） | RadarSystemLite（精简版） |
+| --- | --- | --- |
+| 雷达参数配置 / 继续 / 暂停 | ✔ | ✔ |
+| 数据解析、串口线程、批聚合 | ✔ | ✔（同一份代码） |
+| 实时视频 + RD 谱显示 | ✔ | ✔ |
+| CFAR / DOA / 点云 / 3D 视图 | ✔ | ✘ |
+| TCP 点云发布 | ✔ | ✘ |
+| 语音播报 | ✔ | ✘（点按钮立刻开录，不再等 1 秒） |
+| 采集：视频 / 雷达原始数据独立开关 | 视频恒开 | 两个复选框分别控制 |
+| Qt 模块依赖 | Widgets + SerialPort + Network + Multimedia + DataVis3D + TextToSpeech | Widgets + SerialPort + Multimedia |
+
+精简版复用完整版已验证的实现：`SerialManager`（串口线程 + 批聚合）、
+`CommandSequencer`（ACK 锁步 + `#delay` 时序）、`RadarParser`/`ParseWorker`、
+`CameraSync`（时间对齐 + MJPEG）、`RecordingManager`（落盘、写线程）。
+两个版本的 `captures/` 产物格式完全一致，用同一套脚本可读。
+
+### RD 通道的三处优化
+
+`src_lite/RdWorker.*` 只保留 RD 谱计算，并顺带砍掉原本只为点云服务的开销：
+
+1. **去掉发射阵元相位补偿**：多普勒 FFT 后按阵元乘的补偿因子模为 1，
+   乘不乘都不改变 |X|²，而 RD 谱只累加功率。原实现每帧要做
+   16 × 128 × 128 = 262144 次 sin/cos，全是为 DOA 准备的复相位。
+2. **不分配多普勒立方体**：24×128×128 的 `Complex`（6.3 MB/帧）原本要传给测角，
+   精简版没有下游，连分配都省了。
+3. **距离 FFT 直接写 FFTW 缓冲**：加窗与补零都在 `fftw_malloc` 的输入缓冲里完成，
+   省掉"填 vector → 拷进缓冲 → 结果拷回 vector"两次往返（3072 chirp × 384 点）；
+   归一化与 Jet 着色也合成一遍直写 `scanLine`，不再产出 16384 个 double 的中间数组。
+
+缓冲布局用 `[vr][r][d]`（多普勒维连续）：最热的多普勒 FFT 每次取连续 2 KB，
+而不是按 49 KB 跨步取 128 个数。
+
+### 验证
+
+`dump_lite`（离线工具，未入库）用真机 `raw_serial.dat` 的 40 帧做等价性比对：
+
+```
+等价性: 40 帧，RD 图哈希差异 0 帧 -> 完全一致
+性能（单线程顺序处理，不含解析/落盘/排队）:
+  完整版 CFAR 关:  956.0 ms 共 40 帧，单帧 23.90 ms
+  精简版 RdWorker:  707.0 ms 共 40 帧，单帧 17.68 ms  (26.0% 更快)
+```
+
+程序内置自测入口（不需要雷达和摄像头，用录制文件走完整链路并校验产物）：
+
+```bash
+./build/RadarSystemLite.exe --selftest path/to/raw_serial.dat 3
+# SELFTEST: 帧数=37  frames.csv=37 行  raw=30720000 B（喂入 30720000 B）
+# SELFTEST: 产物 raw=1 csv=1 avi=0 points=0  RD谱=128x128
+# SELFTEST: PASS
+```
+
+自测校验四件事：落盘帧数 == `frames.csv` 行数、`raw_serial.dat` 字节数与喂入量
+逐字节相等、没勾选的内容确实没有生成文件、RD 谱是 128×128。
+
+### 采集时的流畅性保证
+
+- 采集期间 RD 队列**不丢帧**（`setKeepAllFrames(true)`），平时只追最新一帧 —— 
+  数据完整性优先，而 RD 单帧 17.7 ms 远低于 63 ms 帧间隔，不存在积压。
+- 落盘全部在写线程，主线程只做打包；串口原始字节由写线程持盘（每 1 MB flush）。
+- 界面刷新按 80 ms 节流，RD 图与视频预览的重绘只影响观感，不影响采集内容。
+
 ## Build (MSYS2 UCRT64)
 
 Run these commands inside **MSYS2 UCRT64 shell**:
@@ -289,8 +355,10 @@ Run these commands inside **MSYS2 UCRT64 shell**:
 ```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-serialport mingw-w64-ucrt-x86_64-qt6-multimedia mingw-w64-ucrt-x86_64-qt6-multimedia-wmf mingw-w64-ucrt-x86_64-qt6-datavis3d mingw-w64-ucrt-x86_64-qt6-speech
 cmake -S . -B build -G Ninja
-cmake --build build
+cmake --build build                  # 两个目标一起编
+cmake --build build --target RadarSystemLite   # 只编精简版
 ./build/RadarSystem.exe
+./build/RadarSystemLite.exe
 ```
 
 倒计时语音播报依赖 `Qt6::TextToSpeech`（Windows 下走系统 SAPI 音色，
@@ -468,3 +536,6 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `src/SerialManager.*`: serial open/close/read/write
 - `src/DataBuffer.h`: byte buffer helper
 - `src/RadarParser.*`: parser interface and demo implementation
+- `src_lite/LiteMainWindow.*`: 精简版主界面（配置 / 摄像头 / 采集 / 视频 + RD 谱）
+- `src_lite/RdWorker.*`: 精简版处理线程，只算 RD 谱
+- `src/RecordingManager.*`: 采集落盘（两个版本共用；`RecordSaveOptions` 控制存什么）

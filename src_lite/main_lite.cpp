@@ -1,0 +1,83 @@
+#include <QApplication>
+#include <QDateTime>
+
+#include <cstdio>
+
+#include "LiteMainWindow.h"
+#include "LogManager.h"
+
+namespace
+{
+// 把 Qt 自己的 qDebug/qInfo/qWarning 也收进同一个日志文件，
+// 否则解析器那类 "invalid frame" 警告只出现在控制台，现场抓不到
+void logMessageHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
+{
+    const char *category = "QT";
+    switch (type) {
+    case QtDebugMsg:
+        category = "DEBUG";
+        break;
+    case QtInfoMsg:
+        category = "INFO";
+        break;
+    case QtWarningMsg:
+        category = "WARN";
+        break;
+    case QtCriticalMsg:
+        category = "CRIT";
+        break;
+    case QtFatalMsg:
+        category = "FATAL";
+        break;
+    }
+
+    // toUi=false：Qt 内部消息不往界面刷，界面上只显示业务流程日志
+    LogManager::instance().write(QString::fromLatin1(category), msg, false);
+    std::fprintf(stderr, "%s\n", msg.toLocal8Bit().constData());
+
+    if (type == QtFatalMsg) {
+        std::fflush(stderr);
+        LogManager::instance().close();
+        std::abort();
+    }
+}
+} // namespace
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+    QCoreApplication::setApplicationName(QStringLiteral("RadarSystemLite"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
+
+    const QStringList args = QCoreApplication::arguments();
+    LogManager &logger = LogManager::instance();
+    // 串口原始字节默认不记（推流 10+ MB/s，一小时就是几十 GB），
+    // 需要对着抓包排查命令/帧格式时用 --log-serial 打开
+    logger.setRawSerialEnabled(args.contains(QStringLiteral("--log-serial")));
+    const bool logOpened = logger.open();
+
+    qInstallMessageHandler(logMessageHandler);
+
+    if (logOpened) {
+        logger.write(QStringLiteral("APP"),
+                     QStringLiteral("日志文件: %1").arg(logger.filePath()));
+    }
+
+    LiteMainWindow window;
+    window.show();
+
+    // 无人值守自测：--selftest <raw.dat> [采集秒数]
+    // 不需要雷达和摄像头，用录制文件走完整链路并校验落盘结果
+    const int selfTestIdx = args.indexOf(QStringLiteral("--selftest"));
+    if (selfTestIdx >= 0 && selfTestIdx + 1 < args.size()) {
+        const int seconds = (selfTestIdx + 2 < args.size()) ? args.at(selfTestIdx + 2).toInt() : 3;
+        window.startSelfTest(args.at(selfTestIdx + 1), seconds > 0 ? seconds : 3);
+    }
+
+    const int rc = app.exec();
+
+    logger.write(QStringLiteral("APP"), QStringLiteral("程序退出，返回码 %1").arg(rc));
+    qInstallMessageHandler(nullptr);
+    logger.close();
+    return rc;
+}

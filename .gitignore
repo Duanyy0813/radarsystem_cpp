@@ -83,3 +83,6 @@ scratch_*/
 
 # 发布包（windeployqt + 依赖闭包生成的免安装目录，体积大，不入库）
 package/
+
+# 发布用的 Release 构建目录
+build_rel/

@@ -83,6 +83,16 @@ private:
     static constexpr qint64 kMoviFourccPos = 220; // idx 偏移的参考原点
 };
 
+// 一次采集要保存哪些内容。精简版（只做视频 + RD 谱）用它关掉视频或原始雷达数据。
+// 三个开关互相独立；frames.csv 是索引（每帧时间戳/对齐偏差，几 KB），
+// 只要采集就写，不算"数据"。
+struct RecordSaveOptions
+{
+    bool savePoints = true; // points.jsonl（点云版专用，精简版恒为 false）
+    bool saveVideo = true;  // camera.avi
+    bool saveRadar = true;  // raw_serial.dat（可回放的原始串口字节）
+};
+
 // 写线程工作对象：JPEG 追加与 JSONL 写入都串行在这里，
 // 主线程只做配对打包，不产生编码开销。
 class RecordingWriter : public QObject
@@ -90,11 +100,10 @@ class RecordingWriter : public QObject
     Q_OBJECT
 
 public slots:
-    // 创建目录、打开 raw_serial.dat / frames.csv / points.jsonl；失败返回 false。
+    // 创建目录并按需打开 raw_serial.dat / frames.csv / points.jsonl；失败返回 false。
     // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）。
-    // savePoints=false（CFAR 关闭）时不建 points.jsonl：本次采集只有
-    // raw_serial.dat + camera.avi + frames.csv + metadata.json。
-    bool start(const QString &dirPath, bool savePoints);
+    // saveRadar=false 时不建 raw_serial.dat，savePoints=false 时不建 points.jsonl。
+    bool start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar);
 
     void saveBundle(const RecordBundle &bundle);
     // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
@@ -115,6 +124,7 @@ private:
     QFile pointsJsonl_;
     MjpegAviWriter video_;
     bool savePoints_ = true;
+    bool saveVideo_ = true;
     int framesSaved_ = 0;
     qint64 rawBytes_ = 0;
 };
@@ -146,6 +156,8 @@ public slots:
     // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘。
     // savePoints=false 时不产出 points.jsonl（CFAR/点云关闭的轻量采集）。
     bool start(int durationSec, const QStringList &metaNotes, bool savePoints = true);
+    // 精简版入口：按选项决定保存哪些内容（视频 / 原始雷达数据）
+    bool start(int durationSec, const QStringList &metaNotes, const RecordSaveOptions &options);
     void stop();
 
     // 串口原始字节（MainWindow::onSerialDataReceived 顺路喂入）
@@ -156,6 +168,11 @@ public slots:
     void onRadarFrameProcessed(int pointCount, qint64 frameTsMs,
                                const QByteArray &camJpeg, int camWidth, int camHeight,
                                bool hasCam, qint64 camOffsetMs);
+    // 无点云的采集入口（精简版）：帧元信息直接给，不经过点云配对。
+    // 与 onRadarFrameProcessed 的差别只是 points.jsonl 不会写、pointCount 恒为 0。
+    void onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
+                      const QByteArray &camJpeg, int camWidth, int camHeight,
+                      bool hasCam, qint64 camOffsetMs);
 
 signals:
     void recordingFinished(const QString &dirPath, int framesSaved, qint64 rawBytes);
@@ -183,6 +200,7 @@ private:
     QString dirPath_;
     QStringList metaNotes_;
     bool savePoints_ = true;        // false 时本次采集不产出 points.jsonl
+    RecordSaveOptions options_;     // 本次采集的保存内容（视频 / 原始雷达数据）
 
     // 已转发的原始字节数（只在这里累加，真正写盘在写线程）。UI 与 metadata 只读。
     std::atomic<qint64> rawBytes_{0};
