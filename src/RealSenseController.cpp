@@ -271,6 +271,13 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
 
     int timeouts = 0;
     int incomplete = 0;
+    // 首帧看门狗：profile 能协商成功、但数据一帧都上不来，是「线或口不行」的
+    // 典型表现（USB-C 充电线没有 SS 差分对、机箱前面板蓝口内部只接了 USB2
+    // 排针），此时 wait_for_frames 会一直超时，界面上什么都没有。3 秒还没
+    // 首帧就把这句话写进日志，比等 10 秒的「连续无帧」告警更有指向性。
+    const qint64 startMs = QDateTime::currentMSecsSinceEpoch();
+    bool firstFrameSeen = false;
+    bool firstFrameWarned = false;
     // 带宽看门狗：每 3 秒统计一次实际出帧率。连续 3 个窗口都低于标称的 60%
     // 就说明这条 USB 链路喂不动当前档位（还有别的设备在抢，或者线材/口是
     // USB2），这时把原因直接写进日志，而不是让用户对着"卡住的画面"猜。
@@ -310,6 +317,18 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
             if (frameset) {
                 api.release_frame(frameset);
             }
+            // 首帧一直不来：先怀疑线材/端口，而不是软件
+            if (!firstFrameSeen && !firstFrameWarned
+                && QDateTime::currentMSecsSinceEpoch() - startMs > 3000) {
+                firstFrameWarned = true;
+                emit info(QStringLiteral(
+                    "[RealSense] 双流档位协商成功，但 3 秒内一帧都没拿到：数据没上来，"
+                    "基本可以判定是 USB 线或端口的问题。检查两点——①数据线必须是"
+                    "USB3 线（普通充电线只有 USB2 的 4 根线，没有 SS 差分对）；②端口"
+                    "要真的是 USB3（机箱前面板的蓝色口常常内部只接了 USB2 排针，"
+                    "设备管理器里相机挂在 ACPI(HS0x) 就是这种情况，真 USB3 是 SSxx）。"
+                    "换线或换口后重新打开摄像头即可，无需重启程序"));
+            }
             // 1 s 超时是停止判据的一部分，正常预览也会偶尔撞上；连续 10 次
             // （约 10 s）没有帧才说明设备真的断了。
             if (++timeouts == 10) {
@@ -318,6 +337,7 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
             continue;
         }
         timeouts = 0;
+        firstFrameSeen = true;
 
         err = nullptr;
         const int count = api.embedded_frames_count(frameset, &err);

@@ -364,6 +364,41 @@ requests）。要 30fps 只能让相机换到真正的 USB3 口：本机根端�
 05E3:0626 就是空闲的 USB3 集线器，把相机插到它的蓝色口（或主板蓝色口）、
 并用 USB3 数据线即可，程序会自动改用 30fps 档。
 
+  2026-11-13 21:00 把相机插到「USB3.0 口」之后（仍未协商到 USB3）：
+
+    RealSense D435i ── 根端口 1（ACPI 名 HS01，即 USB2 口）
+    雷达串口 COM10 ── USB2 集线器 05E3:0610（根端口 9）
+    空闲 USB3 集线器（05E3:0626，ACPI 名 SS09，根端口 25）
+
+结果：SDK 仍然报「USB 2.1」，而且这次连帧都不出了（5 秒自测 camera.avi=-1、
+深度 -1 帧）。说明这个口不是真 USB3，链路质量还不如原来那个集线器口。
+
+怎么判断一个口是不是真 USB3（不用装任何工具）：在系统自带的终端里跑下面这条
+（Get-PnpDevice 是 Windows 自带命令），看输出里的 ACPI 名字：
+
+    (Get-PnpDevice -PresentOnly -Class USB | Where-Object {
+        $_.InstanceId -like 'USB\VID_8086&PID_0B3A\*' } | ForEach-Object {
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId `
+            -KeyName DEVPKEY_Device_LocationPaths).Data }
+
+  ACPI(SS0x) 才是 SuperSpeed 口；ACPI(HS0x) 就是 USB2 口——不管面板是不是
+  蓝色的。本机根端口 25 那个集线器是 ACPI(SS09)，确实在 SS 总线上。
+
+两种原因，用排除法：
+
+  · 数据线：D435i 的 Type-C 口要 USB3 线才有 SS 差分对。手机充电线、多数
+    「USB-C 转 USB-A」廉价线只有 USB2 的 4 根线，插多好的口也只能跑 USB2。
+    先用原装线试，这是最常见的原因。
+  · 端口：机箱前面板标着 USB3 的蓝口，很多机箱内部只接到主板 USB2 排针；
+    扩展坞的 USB-C 上行口也可能只有 USB2。这类口插上去就是 HS0x。
+
+症状对照（程序日志里会直接写出来，不用猜）：
+
+  · 「USB 2.1」+ 能正常出帧       = 只是被降到 15fps 档，能用。
+  · 「USB 2.1」+ 3 秒一帧都没有   = 线或口连数据都上不来，必须换线/换口；
+    程序会在启动 3 秒后写一条「双流档位协商成功，但 3 秒内一帧都没拿到」。
+  · 「USB 3.2」+ 30/30 fps       = 目标状态。
+
 另外，雷达链路本身有约 0.3% 的包丢失（每帧 1536 个包丢 4~6 个），解析器按
 「完整帧固定 3072 chirp」判定，于是约一半的帧组因为只有 3060/3064 chirp 被
 整帧丢弃，界面上的雷达帧率会明显低于链路实际帧率。这是既有现象，与相机、
