@@ -56,6 +56,16 @@ public:
     // 无人值守真机自测（--rs-selftest）：打开 RealSense、录一段 RGB+深度，
     // 核对 camera.avi 帧数、depth_u16.raw 字节数、depth_frames.csv 索引后退出。
     void startRealSenseSelfTest(int captureSeconds);
+    // 负载自测（--rs-load-selftest <dat> <秒>）：RealSense 双流 + 雷达数据
+    // 回放（约 10 MB/s）同时跑，每秒打印双方吞吐。用于在没有雷达硬件时
+    // 复现「RGB + 深度 + 雷达同时工作」，判断瓶颈在相机还是在主机侧。
+    void startLoadSelfTest(const QString &datPath, int seconds);
+    // 真机共存自测（--rs-serial-selftest <COMx> <秒>）：开串口 -> 下发官方
+    // 配置（雷达进数据模式）-> 开 RealSense 双流 -> 采样帧率。这是现场
+    // 「相机 + 雷达同时开就卡」的完整复现，也是 USB 带宽修复的验收手段。
+    void startSerialLoadSelfTest(const QString &port, int seconds);
+    // 共存自测的采样阶段（配置完成、雷达已在推流后才进入）
+    void runSerialLoadSampling(int seconds);
 
 private slots:
     void refreshPorts();

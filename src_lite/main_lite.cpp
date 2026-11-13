@@ -80,6 +80,20 @@ int main(int argc, char *argv[])
             const int seconds = (rsIdx + 1 < args.size()) ? args.at(rsIdx + 1).toInt() : 3;
             window.startRealSenseSelfTest(seconds > 0 ? seconds : 3);
         }
+        // 负载自测：--rs-load-selftest <raw.dat> [秒数]
+        // 相机双流 + 雷达数据回放同时跑，验证两者共存时的帧率
+        const int loadIdx = args.indexOf(QStringLiteral("--rs-load-selftest"));
+        if (loadIdx >= 0 && loadIdx + 1 < args.size()) {
+            const int seconds = (loadIdx + 2 < args.size()) ? args.at(loadIdx + 2).toInt() : 10;
+            window.startLoadSelfTest(args.at(loadIdx + 1), seconds > 0 ? seconds : 10);
+        }
+        // 真机共存自测：--rs-serial-selftest <COMx> [秒数]
+        // 真实雷达推流 + 相机双流，这条是"卡顿"问题的验收用例
+        const int serIdx = args.indexOf(QStringLiteral("--rs-serial-selftest"));
+        if (serIdx >= 0 && serIdx + 1 < args.size()) {
+            const int seconds = (serIdx + 2 < args.size()) ? args.at(serIdx + 2).toInt() : 15;
+            window.startSerialLoadSelfTest(args.at(serIdx + 1), seconds > 0 ? seconds : 15);
+        }
     }
 
     const int rc = app.exec();

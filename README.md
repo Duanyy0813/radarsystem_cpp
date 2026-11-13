@@ -351,9 +351,10 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 ## RealSense RGB + 深度（仅精简版）
 
 `Camera` 下拉框的最后一项是 **RealSense（RGB + 深度）**。选中后由 Intel
-RealSense SDK 2.0 同时打开 `RGB8 640×480@30` 与 `Z16 640×480@30` 两路流，
+RealSense SDK 2.0 同时打开 `RGB8 640×480` 与 `Z16 640×480` 两路流，
 界面在「视频 / RD 谱」之外多出一块伪彩深度面板（近蓝远红，量程 3 m，
 无效值深灰）。普通 UVC 摄像头与 RealSense 是并列的两个源，随时可切。
+帧率按 USB 链路自适应：USB3 用 30fps，USB2 自动降到 15fps（见下面「USB 带宽」）。
 
 **为什么动态加载而不是链 `realsense2.lib`**：本机 SDK 2.59.1 是 MSVC 构建，
 工程用的是 MSYS2 UCRT64 GCC。实测链接 MSVC 导入库可以编译通过，但进程一启动
@@ -385,13 +386,68 @@ FIFO 保证 `depth_frames.csv` 的 `frameIdx` 严格等于 `camera.avi` 帧号�
 
 ```bash
 ./build_lite/RadarSystemLiteCore.exe --rs-selftest 3
-# RS-SELFTEST: camera.avi=90 帧  depth=90 帧 640x480  raw=55296000 B（应 55296000）
-# RS-SELFTEST: 帧号连续=1 字节偏移连续=1 帧长一致=1 ... RGB/深度最大时差=1 ms
+# RS-SELFTEST: camera.avi=45 帧  depth=45 帧 640x480  raw=27648000 B（应 27648000）
+# RS-SELFTEST: 帧号连续=1 字节偏移连续=1 帧长一致=1 ... RGB/深度最大时差=4 ms
 # RS-SELFTEST: PASS
+# （USB3 上是 30fps，帧数约为这里的两倍）
 ```
+
+相机与雷达**同时**工作时的帧率核查（不需要雷达硬件，用录制文件按真机速率回放）：
+
+```bash
+./build_lite/RadarSystemLiteCore.exe --rs-load-selftest captures/xxx/raw_serial.dat 15
+# LOAD: t= 5s  相机 交付 15/s  处理 15/s  入库 15/s  （积压 0，预览延迟 55 ms）  雷达 12 帧/s  深度滞后 0 帧
+```
+
+正常判据：相机稳定在标称帧率、积压 0、预览延迟几十毫秒；若交付数远低于标称，
+说明 USB 带宽不够（见上一节）。
 
 另有无 Qt 依赖的 SDK 自检 `tools/realsense_test.cpp`：校验 DLL 加载、设备枚举、
 双流持续推进、深度非全零、时间戳就是墙钟。
+
+### USB 带宽：为什么"相机 + 雷达一起开"画面会卡死
+
+现场症状：单独开 RealSense 正常 30fps；一旦雷达开始推流，相机掉到 2~3 fps，
+深度时间戳停滞几十秒（`RGB/深度时差` 一路涨到 -33000 ms），看起来完全卡住。
+20 个逻辑核的 i5-13600K 上同样发生，所以不是 CPU。
+
+带宽账（`rs-enumerate-devices` 显示本机相机协商到 **USB 2.1**）：
+
+| 流 | 640×480 | 30fps | 15fps |
+|---|---|---|---|
+| Z16 深度 | 614 400 B/帧 | 18.4 MB/s | 9.2 MB/s |
+| RGB8 彩色 | 921 600 B/帧 | 27.6 MB/s | 13.8 MB/s |
+| 合计 | | **46 MB/s** | **23 MB/s** |
+
+实测（`tools/realsense_bw_test.cpp` 探针，只取帧不处理）：USB2 上双流 30fps 单跑能稳在
+30/30，也就是整条总线被吃到 46 MB/s。雷达串口还要十几 MB/s，两者相加必然超，
+于是相机先掉帧、深度流先停。用 `--rs-load-selftest` 做对照（相机 + 雷达数据
+回放 10 MB/s，走同一套解析/RD 路径）：主机侧完全跟得上，相机稳在 15/15、
+积压 0、预览延迟 50 ms —— 瓶颈确认在 USB，不在代码。
+
+处理方式（`RealSenseController`）：
+
+- 启动时读 `RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR`，是 USB2 就把双流降到 15fps
+  并在日志里写明原因，给串口留出 23 MB/s 余量；
+- 运行中每 3 s 统计实际出帧率，连续 3 个窗口低于标称 60% 写一条带宽告警；
+- 深度帧若比 RGB 旧超过 500 ms（带宽被抢光时深度流先停），该帧只发 RGB、
+  不写深度，避免 `depth_frames.csv` 出现错位行；
+- 状态栏 `SDK 交付 / 处理`，以及两者之差（积压）：交付本身小=相机没出帧
+  （带宽），交付大而处理小=主机跟不上（软件）。
+
+要恢复 30fps 就把相机换到 USB3 口 + USB3 数据线（D435i 原装线是 USB3，
+普通 Type-C 充电线只有 USB2），或把雷达串口挪到另一个 USB 控制器。
+
+修复前后的真机对照（同一台机器、同一个 USB2 口、雷达在 COM10 推流）：
+
+| | 修复前 | 修复后（15fps 档） |
+|---|---|---|
+| 相机帧率 | 2~3 fps | 15 fps 稳定 |
+| 预览延迟 | 277~3519 ms | 55~80 ms |
+| RGB/深度时差 | 一路涨到 -33 000 ms | 0（深度滞后 0 帧） |
+| 雷达帧率 | 15 帧/s | 15~16 帧/s |
+
+复跑命令：`RadarSystemLite.exe --rs-serial-selftest COM10 12` → PASS。
 
 ## 精简版 RadarSystemLite（只做配置 / 解析 / 视频与 RD 谱采集）
 
@@ -457,6 +513,11 @@ RD 谱是 128×128。
 另一个入口 `--rs-selftest [秒数]` 走真机 RealSense（见上面的 RealSense 章节），
 核对 `camera.avi` 帧数 == `depth_frames.csv` 行数 == `depth_u16.raw` 帧数，
 以及帧号/字节偏移连续、深度值非全零、RGB 与深度时间戳同源。
+`--rs-load-selftest <raw.dat> [秒数]` 则在相机双流之上叠加雷达数据回放，
+每秒打印相机交付/处理/入库/积压与雷达帧率，用来验证两者共存。
+`--rs-serial-selftest <COMx> [秒数]` 是同一场景的真机版：开串口 → 下发官方
+配置（雷达进数据模式）→ 开相机 → 采样，结束时把雷达切回命令模式。
+这是「相机 + 雷达同时开就卡」这个问题的验收用例。
 
 ### 摄像头对齐：为什么精简版一开始偏了半帧
 
@@ -797,7 +858,10 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
   无 Qt 依赖；`tools/frameclock_test.cpp` 可离线跑）
 - `src/RealSenseApi.h`: librealsense2 C API 的 `LoadLibrary`/`GetProcAddress`
   动态加载层（绕开 MSVC 导入库与 MinGW CRT 冲突；纯 C++、无 Qt 依赖）
-- `src/RealSenseController.*`: RealSense 双流采集线程、Z16 伪彩、帧时间戳解析
+- `src/RealSenseController.*`: RealSense 双流采集线程、Z16 伪彩（65536 项查表）、
+  帧时间戳解析、按 USB 链路自动选帧率、深度滞后与带宽告警
+- `tools/realsense_bw_test.cpp`: USB 带宽探针（只 wait_for_frames + 数帧号，
+  不做任何图像处理），用来测这条链路到底能给到多少 fps
   （精简版专用）；`tools/realsense_test.cpp` 可脱离 Qt 离线跑 SDK 自检
 - `src/RawFrameSlice.h`: 串口字节的整帧切片（按 frameNum 分组，只让完整帧进
   `raw_serial.dat`；纯头文件，无 Qt 依赖；`tools/rawslice_test.cpp` 可拿真机 raw 离线跑）

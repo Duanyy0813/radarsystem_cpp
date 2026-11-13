@@ -29,6 +29,15 @@ struct RealSenseFrame
 };
 Q_DECLARE_METATYPE(RealSenseFrame)
 
+// 采集线程写、UI 读的诊断计数器。区分"相机没出帧"和"我们没跟上"全靠它：
+// emitted 是 SDK 真正交付的 frameset 数，Controller 侧的 framesReceived 是
+// 主线程处理完的帧数，两者之差就是排队长度。
+struct RealSenseStats
+{
+    std::atomic<qint64> emitted{0};   // SDK 交付的 frameset 数
+    std::atomic<int> staleDepth{0};   // 深度时间戳明显落后于 RGB 的帧数
+};
+
 // 采集工作对象：整段 SDK 生命周期都在独立线程里，包括 LoadLibrary、
 // pipeline_start/wait_for_frames 与每一帧的像素拷贝。主线程只收结果。
 // 这样 wait_for_frames 的阻塞和 30fps 的伪彩计算都不会卡 UI。
@@ -37,8 +46,9 @@ class RealSenseWorker : public QObject
     Q_OBJECT
 
 public:
-    explicit RealSenseWorker(std::atomic<bool> *stopFlag, QObject *parent = nullptr)
-        : QObject(parent), stop_(stopFlag)
+    explicit RealSenseWorker(std::atomic<bool> *stopFlag, RealSenseStats *stats,
+                             QObject *parent = nullptr)
+        : QObject(parent), stop_(stopFlag), stats_(stats)
     {
     }
 
@@ -51,9 +61,12 @@ signals:
     void info(const QString &text);
     void errorOccurred(const QString &text);
     void stopped();
+    // 实际生效的采集档位（与请求不同说明触发了自动降速）
+    void profileChanged(const QString &text);
 
 private:
     std::atomic<bool> *stop_;
+    RealSenseStats *stats_;
 };
 
 // 供 UI 用的门面。start() 之前先调 sdkAvailable() 判断能不能列进下拉框。
@@ -76,18 +89,33 @@ public:
 
     QString deviceText() const { return deviceText_; }
     QString formatText() const { return formatText_; }
+    // 主线程已处理（上屏/入库）的帧数
     int framesReceived() const { return framesReceived_.load(std::memory_order_relaxed); }
+    // 采集线程真正从 SDK 取到的帧数。远大于 framesReceived 说明主线程积压；
+    // 两者都小说明相机自己没出帧（USB 带宽/降速）。
+    qint64 framesEmitted() const { return stats_.emitted.load(std::memory_order_relaxed); }
+    // 深度时间戳明显落后于 RGB 的帧数（同一次 frameset 里深度是旧的）
+    int staleDepthFrames() const { return stats_.staleDepth.load(std::memory_order_relaxed); }
+    // 相机协商到的 USB 代际（"2.1" / "3.2" …，空=未知）
+    QString usbType() const { return usbType_; }
+    // 是否因为 USB2 带宽不足自动降了帧率
+    bool lowBandwidthMode() const { return lowBandwidth_; }
 
 signals:
     void frameReady(const RealSenseFrame &frame);
     void errorOccurred(const QString &text);
     void info(const QString &text);
+    // 实际生效的采集档位（自动降速后会与请求不同）
+    void formatChanged(const QString &text);
 
 private:
     QThread thread_;
     RealSenseWorker *worker_ = nullptr;
     std::atomic<bool> stopRequested_{false};
     std::atomic<int> framesReceived_{0};
+    RealSenseStats stats_;
     QString deviceText_;
     QString formatText_;
+    QString usbType_;
+    bool lowBandwidth_ = false;
 };

@@ -93,6 +93,9 @@ public:
     // submitExternalFrame 把 RGB 帧送进来。转换线程、缓冲、最近邻匹配、
     // recordFrameReady 全部与摄像头模式共用，采集落盘格式完全一致。
     bool startExternal(const QString &formatText);
+    // 外部源实际生效的档位可能晚于 startExternal 才知道（RealSense 会按 USB
+    // 链路自动降速），确认后回填，状态栏与日志才是真的。
+    void setExternalFormat(const QString &formatText) { activeFormatText_ = formatText; }
     // 外部源每帧调用一次（主线程）。tsMs 必须是墙钟毫秒，且已与雷达帧同源。
     void submitExternalFrame(qint64 tsMs, const QImage &image);
     bool externalMode() const { return externalMode_; }

@@ -56,9 +56,13 @@ enum Extension : int
 
 enum CameraInfo : int
 {
-    InfoName     = 0,
-    InfoSerial   = 1,
-    InfoFirmware = 2,
+    InfoName      = 0,
+    InfoSerial    = 1,
+    InfoFirmware  = 2,
+    InfoPhysicalPort = 4,
+    // "2.1" / "3.2" 之类：相机实际协商到的 USB 代际。这个值决定可用带宽，
+    // 也是"双流 30fps 能不能和雷达串口共存"的唯一判据（见 RealSenseController）。
+    InfoUsbType   = 9,
 };
 
 inline constexpr int kApiVersion = 25901; // 2.59.1

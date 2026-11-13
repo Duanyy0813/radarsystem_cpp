@@ -34,7 +34,9 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
 #include <cstdio>
+#include <memory>
 
 namespace
 {
@@ -608,6 +610,15 @@ void LiteMainWindow::buildDataPipeline()
                     stopVideoSource();
                     cameraStatusLabel_->setText(QStringLiteral("Cam: RealSense 错误"));
                 }
+            });
+    // 实际生效的档位（可能是自动降速后的）：状态栏和日志都要用真的那个
+    connect(realSense_, &RealSenseController::formatChanged, this,
+            [this](const QString &text) {
+                if (cameraSync_) {
+                    cameraSync_->setExternalFormat(text);
+                }
+                cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(text));
+                logMessage(QStringLiteral("[Camera] 实际采集档位 %1").arg(text));
             });
 
     alignTimer_.setInterval(kAlignTickMs);
@@ -1191,6 +1202,242 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
 }
 
 // ---------------------------------------------------------------------------
+// 负载自测：RealSense 双流 + 雷达数据回放同时跑
+//
+// 现场症状是「RGB + 深度 + 雷达一起开，画面掉到几帧」。要分清是相机没给帧
+// （USB 带宽）还是主机处理不过来，只能把两侧的计数摊开看：
+//   · SDK 交付（采集线程）vs 处理（主线程）之差 = 主机侧积压
+//   · 两个都比标称帧率低很多 = 相机侧没出帧
+// 回放按真机速率喂（200 KB / 20 ms ≈ 10 MB/s），走的是与串口完全相同的
+// 解析 + RD 路径，所以 CPU 侧的负载与现场一致；差别只在没有 USB 串口流量。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startLoadSelfTest(const QString &datPath, int seconds)
+{
+    QFile file(datPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        std::printf("LOAD: 无法打开 %s\n", datPath.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    loadedData_ = file.readAll();
+    file.close();
+
+    const int rsIndex = cameraCombo_->findData(QStringLiteral("realsense"));
+    if (rsIndex < 0) {
+        std::printf("LOAD: 未检测到 RealSense SDK：%s\n",
+                    RealSenseController::sdkStatusText().toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    cameraCombo_->setCurrentIndex(rsIndex);
+    if (!startRealSense()) {
+        std::printf("LOAD: RealSense 启动失败\n");
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    std::printf("LOAD: 数据 %.1f MB，回放约 10 MB/s，观察 %d 秒\n",
+                loadedData_.size() / (1024.0 * 1024.0), seconds);
+    std::fflush(stdout);
+
+    QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+    loadPos_ = 0;
+    dataFeedTimer_.start(20);
+
+    auto *tick = new QTimer(this);
+    tick->setInterval(1000);
+    connect(tick, &QTimer::timeout, this, [this, seconds, tick]() {
+        static int t = 0;
+        static qint64 prevEmitted = 0, prevProcessed = 0;
+        static int prevStored = 0, prevRadar = 0;
+        ++t;
+        const qint64 emitted = realSense_ ? realSense_->framesEmitted() : 0;
+        const qint64 processed = realSense_ ? realSense_->framesReceived() : 0;
+        const int stored = cameraSync_ ? cameraSync_->framesStored() : 0;
+        const int radar = processedFrames_;
+        const qint64 latency = lastPaintedCamTsMs_ > 0
+                                   ? QDateTime::currentMSecsSinceEpoch() - lastPaintedCamTsMs_
+                                   : -1;
+        std::printf("LOAD: t=%2ds  相机 交付 %3lld/s  处理 %4lld/s  入库 %5d/s"
+                    "  （积压 %6lld，预览延迟 %7lld ms）  雷达 %8d 帧/s  深度滞后 %9d 帧\n",
+                    t,
+                    (long long)(emitted - prevEmitted),
+                    (long long)(processed - prevProcessed),
+                    stored - prevStored,
+                    (long long)(emitted - processed),
+                    (long long)latency,
+                    radar - prevRadar,
+                    realSense_ ? realSense_->staleDepthFrames() : 0);
+        std::fflush(stdout);
+        prevEmitted = emitted;
+        prevProcessed = processed;
+        prevStored = stored;
+        prevRadar = radar;
+        if (t >= seconds) {
+            tick->stop();
+            dataFeedTimer_.stop();
+            stopVideoSource();
+            QCoreApplication::exit(0);
+        }
+    });
+    tick->start();
+}
+
+// ---------------------------------------------------------------------------
+// 真机共存自测：串口（真实雷达推流）+ RealSense 双流同时工作
+//
+// 这是现场问题的完整复现：相机在 USB2 上和雷达串口抢带宽时，画面会掉到
+// 2~3 fps、深度停滞几十秒。跑这个模式（默认 15fps 档）应当看到相机稳定在
+// 标称帧率、雷达十几帧/秒、深度无滞后，才算修复成立。
+//
+// 结束时会把雷达切回命令模式（停止推流），不把设备留在推流状态。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startSerialLoadSelfTest(const QString &port, int seconds)
+{
+    refreshPorts();
+    if (portCombo_->findText(port) < 0) {
+        std::printf("SERIAL-LOAD: 没有名为 %s 的串口\n", port.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    portCombo_->setCurrentIndex(portCombo_->findText(port));
+    QString err;
+    if (!serialManager_->open(port, baudCombo_->currentText().toInt(), &err)) {
+        std::printf("SERIAL-LOAD: 打开 %s 失败：%s\n",
+                    port.toLocal8Bit().constData(), err.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+
+    // 配置文件候选路径与 startOfficialConfig 一致；这里先判存在，
+    // 避免无人值守时弹出阻塞的 QMessageBox
+    const QString root = AppPaths::rootDir();
+    const QStringList candidates = {
+        QDir(root).filePath(QStringLiteral("commond_official.txt")),
+        QDir(root).filePath(QStringLiteral("commond/commond_official.txt")),
+        QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("commond_official.txt"))};
+    bool found = false;
+    for (const QString &c : candidates) {
+        found = found || QFile::exists(c);
+    }
+    if (!found) {
+        std::printf("SERIAL-LOAD: 未找到 commond_official.txt\n");
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    std::printf("SERIAL-LOAD: %s 已打开，下发官方配置（约 2 s）…\n",
+                port.toLocal8Bit().constData());
+    std::fflush(stdout);
+    QTimer::singleShot(300, this, [this]() { startOfficialConfig(); });
+
+    // 配置序列含 125 ms 校准等待与若干重试，实测 1~2 s 完成，这里留到 4 s。
+    // 这台雷达偶发「配置后每帧只推 3064 个 chirp」的状态（解析器按 3072 判帧，
+    // 于是整段数据全部作废，日志里是一串"帧被丢弃: 收到 3064 chirps"）。
+    // 现场的做法就是再点一次一键配置，这里照做一次，避免把设备状态误当成
+    // 相机的问题。
+    QTimer::singleShot(4000, this, [this, seconds]() {
+        if (processedFrames_ == 0) {
+            std::printf("SERIAL-LOAD: 配置后没有完整雷达帧"
+                        "（常见于每帧只推 3064 chirp），重发一次配置\n");
+            std::fflush(stdout);
+            startOfficialConfig();
+            QTimer::singleShot(4000, this, [this, seconds]() {
+                runSerialLoadSampling(seconds);
+            });
+            return;
+        }
+        runSerialLoadSampling(seconds);
+    });
+}
+
+void LiteMainWindow::runSerialLoadSampling(int seconds)
+{
+    {
+        if (!startRealSense()) {
+            std::printf("SERIAL-LOAD: RealSense 启动失败\n");
+            std::fflush(stdout);
+            QCoreApplication::exit(2);
+            return;
+        }
+        std::printf("SERIAL-LOAD: 相机已启动，采样 %d 秒\n", seconds);
+        std::fflush(stdout);
+
+        auto samples = std::make_shared<QVector<int>>();
+        auto *tick = new QTimer(this);
+        tick->setInterval(1000);
+        connect(tick, &QTimer::timeout, this, [this, seconds, tick, samples]() {
+            static int t = 0;
+            static qint64 prevEmitted = 0, prevProcessed = 0;
+            static int prevStored = 0, prevRadar = 0;
+            static int totalRadarFrames = 0;
+            ++t;
+            const qint64 emitted = realSense_->framesEmitted();
+            const qint64 processed = realSense_->framesReceived();
+            const int stored = cameraSync_ ? cameraSync_->framesStored() : 0;
+            const int radar = processedFrames_;
+            const qint64 latency = lastPaintedCamTsMs_ > 0
+                                       ? QDateTime::currentMSecsSinceEpoch() - lastPaintedCamTsMs_
+                                       : -1;
+            samples->append(stored - prevStored);
+            totalRadarFrames += radar - prevRadar;
+            std::printf("SERIAL-LOAD: t=%2ds  相机 交付 %3lld/s 处理 %4lld/s 入库 %5d/s"
+                        "（积压 %6lld，预览延迟 %7lld ms）  雷达 %8d 帧/s  深度滞后 %9d 帧\n",
+                        t,
+                        (long long)(emitted - prevEmitted),
+                        (long long)(processed - prevProcessed),
+                        stored - prevStored,
+                        (long long)(emitted - processed),
+                        (long long)latency,
+                        radar - prevRadar,
+                        realSense_->staleDepthFrames());
+            std::fflush(stdout);
+            prevEmitted = emitted;
+            prevProcessed = processed;
+            prevStored = stored;
+            prevRadar = radar;
+
+            if (t < seconds) {
+                return;
+            }
+            tick->stop();
+            // 稳态判据：丢掉前 2 秒（SDK 首帧同步 + 配置收尾），取中位数
+            QVector<int> v = *samples;
+            if (v.size() > 2) {
+                v.remove(0, 2);
+            }
+            std::sort(v.begin(), v.end());
+            const int steady = v.isEmpty() ? 0 : v.at(v.size() / 2);
+            // 标称帧率要在这个时候读：profileChanged 是采集线程异步发的，
+            // startRealSense() 刚返回时 formatText() 还是请求值（30）
+            const int nominal = realSense_->formatText().contains(QStringLiteral("@15")) ? 15 : 30;
+            // 雷达一帧都没有时，这次运行并没有验证到"共存"，不能算通过
+            const bool radarOk = totalRadarFrames > 0;
+            const bool ok = steady >= int(nominal * 0.85)
+                            && realSense_->staleDepthFrames() == 0 && radarOk;
+            std::printf("SERIAL-LOAD: 相机稳态 %d fps（标称 %d），深度滞后 %d 帧，"
+                        "雷达 %s\n",
+                        steady, nominal, realSense_->staleDepthFrames(),
+                        radarOk ? "正常出帧" : "没有出帧（共存未验证）");
+            std::printf("SERIAL-LOAD: %s\n", ok ? "PASS" : "FAIL");
+            std::fflush(stdout);
+
+            stopVideoSource();
+            // 别把雷达留在推流状态：切回命令模式后再退出
+            stopRadar();
+            QTimer::singleShot(1500, this, [ok]() { QCoreApplication::exit(ok ? 0 : 1); });
+        });
+        tick->start();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 摄像头
 // ---------------------------------------------------------------------------
 void LiteMainWindow::refreshCameras()
@@ -1699,10 +1946,20 @@ void LiteMainWindow::updateCameraStatus()
         // 两路 sensor 曝光独立：这个差值用来判断「同一次 frameset 里的深度
         // 是不是真的与 RGB 同刻」，正常在零附近抖动；持续几十毫秒说明驱动
         // 在复用上一帧深度，深度数据要按各自时间戳使用。
-        text += QStringLiteral(" | 深度中心 %1 m | RGB/深度时差 %2 ms | SDK帧 %3")
+        text += QStringLiteral(" | 深度中心 %1 m | RGB/深度时差 %2 ms | SDK 交付 %3 / 处理 %4")
                     .arg(lastRsCenterM_, 0, 'f', 2)
                     .arg(lastDepthOffsetMs_)
+                    .arg(realSense_->framesEmitted())
                     .arg(realSense_->framesReceived());
+        // 交付 >> 处理 = 主线程积压（我们的问题）；两者都很小 = 相机没出帧
+        // （USB 带宽的问题）。这一句就是现场判断该往哪边查的依据。
+        const qint64 backlog = realSense_->framesEmitted() - realSense_->framesReceived();
+        if (backlog > 5) {
+            text += QStringLiteral("（积压 %1）").arg(backlog);
+        }
+        if (realSense_->staleDepthFrames() > 0) {
+            text += QStringLiteral(" | 深度滞后 %1 帧").arg(realSense_->staleDepthFrames());
+        }
     }
     cameraStatusLabel_->setText(text);
 

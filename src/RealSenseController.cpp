@@ -15,6 +15,10 @@ namespace {
 // 固定量程 3 m 而不是逐帧自适应：自适应会让静止场景的颜色随噪声跳动。
 constexpr double kColorMaxDistanceM = 3.0;
 
+// 同一 frameset 里深度与 RGB 的时间戳差超过这个值，就认为深度是上一轮的旧帧。
+// 正常同刻出帧只有 ±1 ms；深度流被带宽挤停时差值会一路涨到几十秒。
+constexpr double kMaxDepthSkewMs = 500.0;
+
 struct DepthLut
 {
     QRgb c[256];
@@ -44,6 +48,29 @@ const DepthLut &depthLut()
     return lut;
 }
 
+// 16 位深度值 -> 颜色 的查表。逐像素做 double 除法 + clamp 是 640x480 上
+// 最贵的一步（每帧 30 万次），而深度值只有 65536 种，全部预先算好即可：
+// 每像素退化成一次查表 + 一次写。scale 恒定（0.001），只在换设备时重建。
+const std::vector<QRgb> &depthColorTable(double scale)
+{
+    static std::vector<QRgb> table;
+    static double cachedScale = -1.0;
+    if (cachedScale == scale && !table.empty()) {
+        return table;
+    }
+    const DepthLut &lut = depthLut();
+    table.resize(65536);
+    table[0] = qRgb(20, 20, 24); // 0 = 无回波/无效
+    for (int v = 1; v < 65536; ++v) {
+        const double meters = double(v) * scale;
+        int idx = int(meters / kColorMaxDistanceM * 255.0);
+        idx = std::clamp(idx, 0, 255);
+        table[std::size_t(v)] = lut.c[idx];
+    }
+    cachedScale = scale;
+    return table;
+}
+
 QImage colorizeDepth(const std::uint16_t *z, int w, int h, double scale,
                      double *centerDistanceOut)
 {
@@ -51,35 +78,33 @@ QImage colorizeDepth(const std::uint16_t *z, int w, int h, double scale,
     if (img.isNull()) {
         return img;
     }
-    const DepthLut &lut = depthLut();
-    const QRgb invalid = qRgb(20, 20, 24);
-
-    double centerSum = 0.0;
-    int centerCount = 0;
-    const int cy0 = h / 2 - 8, cy1 = h / 2 + 8;
-    const int cx0 = w / 2 - 8, cx1 = w / 2 + 8;
-
+    const std::vector<QRgb> &table = depthColorTable(scale);
     for (int y = 0; y < h; ++y) {
         QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(y));
         const std::uint16_t *src = z + std::int64_t(y) * w;
         for (int x = 0; x < w; ++x) {
-            const std::uint16_t v = src[x];
-            if (v == 0) {
-                line[x] = invalid;
-                continue;
-            }
-            const double meters = double(v) * scale;
-            int idx = int(meters / kColorMaxDistanceM * 255.0);
-            idx = std::clamp(idx, 0, 255);
-            line[x] = lut.c[idx];
-            if (y >= cy0 && y < cy1 && x >= cx0 && x < cx1) {
-                centerSum += meters;
-                ++centerCount;
-            }
+            line[x] = table[src[x]];
         }
     }
+
+    // 中心 16x16 的平均距离：只遍历这一小块，不再给每个像素加范围判断
     if (centerDistanceOut) {
-        *centerDistanceOut = centerCount > 0 ? centerSum / centerCount : 0.0;
+        const int cy0 = std::max(0, h / 2 - 8);
+        const int cy1 = std::min(h, h / 2 + 8);
+        const int cx0 = std::max(0, w / 2 - 8);
+        const int cx1 = std::min(w, w / 2 + 8);
+        double sum = 0.0;
+        int count = 0;
+        for (int y = cy0; y < cy1; ++y) {
+            const std::uint16_t *src = z + std::int64_t(y) * w;
+            for (int x = cx0; x < cx1; ++x) {
+                if (src[x] != 0) {
+                    sum += double(src[x]) * scale;
+                    ++count;
+                }
+            }
+        }
+        *centerDistanceOut = count > 0 ? sum / count : 0.0;
     }
     return img;
 }
@@ -134,6 +159,8 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     }
     void *dev0 = api.create_device(list, 0, &err);
     clearErr();
+    bool usb2 = false;
+    QString usbTypeText;
     if (dev0) {
         const char *name = api.get_device_info(dev0, RealSense::InfoName, &err);
         clearErr();
@@ -141,21 +168,50 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         clearErr();
         const char *fw = api.get_device_info(dev0, RealSense::InfoFirmware, &err);
         clearErr();
-        emit info(QStringLiteral("[RealSense] 设备 %1  序列号 %2  固件 %3")
+        const char *usb = api.get_device_info(dev0, RealSense::InfoUsbType, &err);
+        clearErr();
+        usbTypeText = QString::fromLatin1(usb ? usb : "");
+        usb2 = usbTypeText.startsWith(QLatin1Char('2'));
+        emit info(QStringLiteral("[RealSense] 设备 %1  序列号 %2  固件 %3  USB %4")
                       .arg(QString::fromUtf8(name ? name : "?"),
                            QString::fromUtf8(sn ? sn : "?"),
-                           QString::fromUtf8(fw ? fw : "?")));
+                           QString::fromUtf8(fw ? fw : "?"),
+                           usbTypeText.isEmpty() ? QStringLiteral("?") : usbTypeText));
         api.delete_device(dev0);
     }
     api.delete_device_list(list);
 
+    // USB2 链路上的带宽预算：
+    //   640x480 Z16 @30   = 18.4 MB/s
+    //   640x480 RGB8 @30  = 27.6 MB/s      合计 46 MB/s
+    // 单跑相机时这条链路刚好撑得住（实测 30/30 fps），但雷达串口还要占十几
+    // MB/s，两者相加拿到的就是"画面掉到 2 fps、深度时间戳停滞几十秒"——
+    // 总线过载，跟 CPU 无关（20 核也是这个现象）。
+    // 所以 USB2 上自动把双流降到 15fps（合计 ≈23 MB/s），给串口留出余量。
+    int runFps = fps;
+    if (usb2 && fps > 15) {
+        runFps = 15;
+        emit info(QStringLiteral(
+            "[RealSense] 相机协商在 USB %1（不是 USB3）：双流 %2fps 已超出这条链路的"
+            "可用带宽，和雷达串口同时工作会互相抢带宽。本次自动降到 %3fps"
+            "（如需 %2fps，请把相机换到 USB3 口并用 USB3 数据线）")
+                      .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
+                      .arg(fps)
+                      .arg(runFps));
+    }
+    emit profileChanged(QStringLiteral("RealSense RGB8 %1x%2@%3 + Z16 深度%4")
+                            .arg(width).arg(height).arg(runFps)
+                            .arg(runFps < fps ? QStringLiteral("（USB%1 自动降速）")
+                                                    .arg(usbTypeText)
+                                              : QString()));
+
     void *cfg = api.create_config(&err);
     clearErr();
     api.config_enable_stream(cfg, RealSense::StreamDepth, -1, width, height,
-                             RealSense::FormatZ16, fps, &err);
+                             RealSense::FormatZ16, runFps, &err);
     clearErr();
     api.config_enable_stream(cfg, RealSense::StreamColor, -1, width, height,
-                             RealSense::FormatRGB8, fps, &err);
+                             RealSense::FormatRGB8, runFps, &err);
     clearErr();
     void *pipe = api.create_pipeline(ctx, &err);
     clearErr();
@@ -209,12 +265,42 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     }
     emit info(QStringLiteral("[RealSense] 双流 %1x%2@%3  RGB8 + Z16，"
                              "深度标定 %4 m/LSB，帧时间戳=墙钟")
-                  .arg(width).arg(height).arg(fps)
+                  .arg(width).arg(height).arg(runFps)
                   .arg(depthScale, 0, 'g', 6));
 
     int timeouts = 0;
     int incomplete = 0;
+    // 带宽看门狗：每 3 秒统计一次实际出帧率。连续 3 个窗口都低于标称的 60%
+    // 就说明这条 USB 链路喂不动当前档位（还有别的设备在抢，或者线材/口是
+    // USB2），这时把原因直接写进日志，而不是让用户对着"卡住的画面"猜。
+    qint64 fpsWindowStart = QDateTime::currentMSecsSinceEpoch();
+    int framesInWindow = 0;
+    int lowWindows = 0;
+    bool stallWarned = false;
     while (!stop_->load(std::memory_order_relaxed)) {
+        {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const qint64 span = nowMs - fpsWindowStart;
+            if (span >= 3000) {
+                const double fpsNow = framesInWindow * 1000.0 / double(span);
+                framesInWindow = 0;
+                fpsWindowStart = nowMs;
+                if (fpsNow < runFps * 0.6) {
+                    if (++lowWindows >= 3 && !stallWarned) {
+                        stallWarned = true;
+                        emit info(QStringLiteral(
+                            "[RealSense] 相机实际只出 %1 fps（标称 %2）：这条 USB 链路"
+                            "喂不动当前档位。相机若插在 USB2 口，请换到 USB3 口并用"
+                            "USB3 线；若是 USB3，检查是否还有其它大流量设备（雷达"
+                            "串口、U 盘、扩展坞）与它共用同一个 USB 控制器")
+                                      .arg(fpsNow, 0, 'f', 1)
+                                      .arg(runFps));
+                    }
+                } else {
+                    lowWindows = 0;
+                }
+            }
+        }
         err = nullptr;
         void *frameset = api.pipeline_wait_for_frames(pipe, 1000, &err);
         if (!frameset || err) {
@@ -302,6 +388,12 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         // 两路都必须到齐才发：RGB 帧号是 camera.avi 的帧号，深度序列按这个
         // 帧号对齐，缺一路会让后面所有行错开一格。
         if (colorData && depthData) {
+            // 深度帧可能是旧的：USB 带宽被抢光时深度流会先停，SDK 仍把上一次
+            // 的深度帧塞进 frameset。这种"深度比 RGB 晚几十秒"的配对写进
+            // depth_frames.csv 只会得到一条错位记录，所以只发 RGB、丢掉深度。
+            const double skewMs = depthTs - colorTs;
+            const bool staleDepth = std::fabs(skewMs) > kMaxDepthSkewMs;
+
             RealSenseFrame out;
             out.depthWidth = depthW;
             out.depthHeight = depthH;
@@ -316,23 +408,42 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
 
             QImage rgb(colorW, colorH, QImage::Format_RGB888);
             if (!rgb.isNull()) {
-                for (int y = 0; y < colorH; ++y) {
-                    std::memcpy(rgb.scanLine(y),
-                                static_cast<const unsigned char *>(colorData)
-                                    + std::int64_t(y) * colorW * 3,
-                                std::size_t(colorW) * 3);
+                if (rgb.bytesPerLine() == colorW * 3) {
+                    // 行宽正好等于 640*3，整幅连续，一次 memcpy 就够
+                    std::memcpy(rgb.bits(), colorData,
+                                std::size_t(colorW) * std::size_t(colorH) * 3);
+                } else {
+                    for (int y = 0; y < colorH; ++y) {
+                        std::memcpy(rgb.scanLine(y),
+                                    static_cast<const unsigned char *>(colorData)
+                                        + std::int64_t(y) * colorW * 3,
+                                    std::size_t(colorW) * 3);
+                    }
                 }
                 out.rgb = rgb;
             }
-            out.depthZ16 = QByteArray(
-                static_cast<const char *>(depthData),
-                qsizetype(std::int64_t(depthW) * depthH * 2));
-            out.depthPreview = colorizeDepth(
-                reinterpret_cast<const std::uint16_t *>(out.depthZ16.constData()),
-                depthW, depthH, depthScale, &out.centerDistanceM);
-            out.depthValid = !out.depthZ16.isEmpty() && !out.depthPreview.isNull();
-            if (!out.rgb.isNull() && out.depthValid) {
+            if (!staleDepth) {
+                out.depthZ16 = QByteArray(
+                    static_cast<const char *>(depthData),
+                    qsizetype(std::int64_t(depthW) * depthH * 2));
+                out.depthPreview = colorizeDepth(
+                    reinterpret_cast<const std::uint16_t *>(out.depthZ16.constData()),
+                    depthW, depthH, depthScale, &out.centerDistanceM);
+                out.depthValid = !out.depthZ16.isEmpty() && !out.depthPreview.isNull();
+            } else {
+                const int seen = stats_->staleDepth.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (seen == 1 || (seen % 60) == 0) {
+                    emit info(QStringLiteral("[RealSense] 深度帧比 RGB 旧 %1 ms"
+                                             "（累计 %2 帧）：深度流已被带宽挤停，"
+                                             "这些帧只发 RGB、不写深度")
+                                  .arg(qint64(-skewMs))
+                                  .arg(seen));
+                }
+            }
+            if (!out.rgb.isNull()) {
                 emit frameReady(out);
+                stats_->emitted.fetch_add(1, std::memory_order_relaxed);
+                ++framesInWindow;
             }
         } else if (++incomplete <= 3) {
             emit info(QStringLiteral("[RealSense] 第 %1 组帧缺一路（RGB=%2 深度=%3），已跳过")
@@ -438,7 +549,10 @@ bool RealSenseController::start(int width, int height, int fps)
 
     stopRequested_.store(false, std::memory_order_relaxed);
     framesReceived_.store(0, std::memory_order_relaxed);
-    worker_ = new RealSenseWorker(&stopRequested_);
+    stats_.emitted.store(0, std::memory_order_relaxed);
+    stats_.staleDepth.store(0, std::memory_order_relaxed);
+    lowBandwidth_ = false;
+    worker_ = new RealSenseWorker(&stopRequested_, &stats_);
     worker_->moveToThread(&thread_);
 
     RealSenseWorker *w = worker_;
@@ -458,11 +572,22 @@ bool RealSenseController::start(int width, int height, int fps)
             [this](const QString &text) {
                 if (text.startsWith(QStringLiteral("[RealSense] 设备"))) {
                     deviceText_ = text.mid(QStringLiteral("[RealSense] 设备 ").size());
+                    const int i = text.lastIndexOf(QStringLiteral("USB "));
+                    if (i >= 0) {
+                        usbType_ = text.mid(i + 4).trimmed();
+                    }
                 }
                 emit info(text);
             });
     connect(w, &RealSenseWorker::errorOccurred, this,
             &RealSenseController::errorOccurred);
+    // 自动降速后真实档位与请求不同：这里更新对外文本，并转发给 UI
+    connect(w, &RealSenseWorker::profileChanged, this,
+            [this](const QString &text) {
+                formatText_ = text;
+                lowBandwidth_ = text.contains(QStringLiteral("自动降速"));
+                emit formatChanged(text);
+            });
     // SDK 加载失败 / 设备掉线时 run() 会提前返回；不 quit 的话线程会一直挂着
     // 空事件循环，isRunning() 也永远是 true。
     connect(w, &RealSenseWorker::stopped, &thread_, &QThread::quit);
