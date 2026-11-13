@@ -10,6 +10,7 @@
 
 #include "CommandSequencer.h"
 #include "RadarParser.h"
+#include "RealSenseController.h"
 #include "SerialManager.h"
 
 class CameraSyncController;
@@ -52,6 +53,9 @@ public:
     // 返回码 0=通过。用于在没有雷达/摄像头的情况下验证「解析 -> RD 谱 -> 落盘」
     // 整条链路没有被精简改坏。
     void startSelfTest(const QString &datPath, int captureSeconds);
+    // 无人值守真机自测（--rs-selftest）：打开 RealSense、录一段 RGB+深度，
+    // 核对 camera.avi 帧数、depth_u16.raw 字节数、depth_frames.csv 索引后退出。
+    void startRealSenseSelfTest(int captureSeconds);
 
 private slots:
     void refreshPorts();
@@ -72,6 +76,8 @@ private slots:
     // 摄像头
     void refreshCameras();
     void onCameraStartClicked();
+    void onRealSenseFrame(const RealSenseFrame &frame);
+    void stopVideoSource();
 
     // 采集
     void onRecordClicked();
@@ -102,6 +108,9 @@ private:
     void resizeEvent(QResizeEvent *event) override;
     void paintVideo();
     void paintRd();
+    void paintDepth();
+    // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
+    bool startRealSense();
 
     // ---- 串口与命令 ----
     SerialManager *serialManager_ = nullptr;
@@ -116,9 +125,31 @@ private:
     RdWorker *rdWorker_ = nullptr;
     QThread rdThread_;
 
-    // ---- 摄像头 ----
+    // ---- 摄像头 / RealSense ----
     CameraSyncController *cameraSync_ = nullptr;
+    RealSenseController *realSense_ = nullptr;
+    bool realSenseMode_ = false;   // 当前视频源是不是 RealSense
     QTimer cameraLiveTimer_;
+    QImage lastDepthImage_;         // 最近一帧伪彩深度图
+    qint64 lastDepthTsMs_ = 0;      // 该帧的 RGB 时间戳
+    qint64 lastPaintedDepthTsMs_ = 0;
+    double lastRsCenterM_ = 0.0;    // 画面中心距离（状态栏）
+    qint64 lastDepthOffsetMs_ = 0;  // 最近一帧 RGB 与深度的时间戳差
+
+    // 录制期暂存深度原始数据，等 recordFrameReady（RGB 的 JPEG 编码完成）
+    // 到达时按时间戳取出，与 onCameraFrame 成对投递给写线程。转换线程是
+    // 异步的，不能在主线程收到 SDK 帧时就直接写，否则 AVI 帧号与深度行号
+    // 可能错开。队列只保留最近 12 帧（正常情况下不超过 3 帧）。
+    struct DepthPayload
+    {
+        qint64 rgbTsMs = 0;
+        qint64 depthTsMs = 0;
+        int width = 0;
+        int height = 0;
+        double depthScale = 0.0;
+        QByteArray z16;
+    };
+    QQueue<DepthPayload> depthQueue_;
     qint64 lastRadarFrameTsMs_ = 0;
     // 实时预览：最近一次上屏的相机帧时间戳（0=还没有画面）。
     // 与雷达帧无关 —— 预览走独立时钟，见构造函数里的说明。
@@ -165,6 +196,7 @@ private:
     // 自测模式下把回放字节同时喂给采集器，等价于真实串口来数据
     bool selfTest_ = false;
     qint64 selfTestRawBytes_ = 0;
+    bool rsSelfTest_ = false; // --rs-selftest：收尾后自动校验并退出
 
     // ---- 界面 ----
     QComboBox *portCombo_ = nullptr;
@@ -187,6 +219,7 @@ private:
 
     QCheckBox *saveVideoCheck_ = nullptr;
     QCheckBox *saveRadarCheck_ = nullptr;
+    QCheckBox *saveDepthCheck_ = nullptr;
     QCheckBox *speechCheck_ = nullptr;
     QSpinBox *captureSecondsSpin_ = nullptr;
     QPushButton *recordButton_ = nullptr;
@@ -195,6 +228,7 @@ private:
 
     QLabel *videoLabel_ = nullptr;
     QLabel *rdMapLabel_ = nullptr;
+    QLabel *depthLabel_ = nullptr;
     QLabel *rxRateLabel_ = nullptr;
     QLabel *frameRateLabel_ = nullptr;
     QLabel *parserLabel_ = nullptr;

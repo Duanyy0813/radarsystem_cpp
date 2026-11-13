@@ -300,7 +300,11 @@ points.jsonl           点云（JSON Lines，一行 = 一帧的点云，含每�
 camera.avi             全部视频帧合成的 MJPEG AVI 视频（相机未开启则无此文件），
                        分辨率与摄像头采集格式一致（如 1920x1080）；
                        frames.csv 的 camFrameIdx 列 = 该雷达帧在视频中的帧序号
-metadata.json          采集元信息（时长、帧数、原始字节数、视频格式说明）
+depth_u16.raw          RealSense 原始深度序列（uint16 小端、行主序、逐帧连续追加；
+                       仅选 RealSense 视频源且勾「保存深度」时产出）
+depth_frames.csv       深度帧索引：frameIdx（= camera.avi 帧号）、RGB/深度各自的
+                       墙钟时间戳与差值、宽高、depthScale、byteOffset、帧字节数
+metadata.json          采集元信息（时长、帧数、原始字节数、视频与深度格式说明）
 ```
 
 设计要点（`src/RecordingManager.*`）：
@@ -343,6 +347,51 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
     代价是文件变大（1080p q90 @30fps ≈ 4 MB/s）。
 
 - 注意：`raw_serial.dat` 只覆盖串口实时流；`Load Data` 回放过程不会被录制。
+
+## RealSense RGB + 深度（仅精简版）
+
+`Camera` 下拉框的最后一项是 **RealSense（RGB + 深度）**。选中后由 Intel
+RealSense SDK 2.0 同时打开 `RGB8 640×480@30` 与 `Z16 640×480@30` 两路流，
+界面在「视频 / RD 谱」之外多出一块伪彩深度面板（近蓝远红，量程 3 m，
+无效值深灰）。普通 UVC 摄像头与 RealSense 是并列的两个源，随时可切。
+
+**为什么动态加载而不是链 `realsense2.lib`**：本机 SDK 2.59.1 是 MSVC 构建，
+工程用的是 MSYS2 UCRT64 GCC。实测链接 MSVC 导入库可以编译通过，但进程一启动
+就堆损坏退出（`0xC0000374`）——两套 CRT 的导入 thunk 不兼容。
+`src/RealSenseApi.h` 因此用 `LoadLibraryW` + `GetProcAddress` 只调纯 C 导出的
+`rs2_*`，编译期不依赖 SDK 头文件，运行时按「exe 目录 → `RADAR_REALSENSE_DLL`
+→ `%USERPROFILE%\Documents\RealSense SDK 2.0\bin\x64` → Program Files → PATH」
+找 DLL。没装 SDK 的机器照样能跑，只是下拉项变成「未检测到 SDK」。
+
+**数据链路**：`RealSenseController` 在独立线程里 `wait_for_frames`，把同一
+frameset 拆成 RGB `QImage`、Z16 原始字节与伪彩图；RGB 经
+`CameraSyncController::submitExternalFrame()` 注入**原有**转换线程，
+于是 `camera.avi`（MJPEG）、`frameNearest()` 最近邻对齐、`frames.csv` 的
+`camOffsetMs` / `camFrameIdx` 全部沿用，语义与普通摄像头完全一致。
+SDK 在 Windows 上给的帧时间戳就是 OS 墙钟（实测 `SYSTEM_TIME`，数值 =
+`QDateTime::currentMSecsSinceEpoch()`，最大偏差 33 ms 是传输延迟），
+所以不需要 `FrameClock` 拟合设备时钟。
+
+**深度落盘**：录制期每帧的 RGB JPEG 编码完成（`recordFrameReady`）后，
+主线程成对投递 `onCameraFrame` 与 `onDepthFrame`，两者都进同一个写线程，
+FIFO 保证 `depth_frames.csv` 的 `frameIdx` 严格等于 `camera.avi` 帧号。
+`depth_u16.raw` 是逐帧连续追加的 uint16 小端行主序数据，
+米 = 像素值 × `depthScale`（从设备 depth sensor 读，D435i 实测 0.001）。
+伪彩只在界面显示，不落盘，不损失量化精度。640×480@30 约 18 MB/s。
+`tools/check_capture.py` 第 8 项会把帧号、字节偏移、raw 大小、AVI 帧数、
+非零深度抽样全部对账。
+
+**验证**（需要插着 RealSense，不需要雷达/串口）：
+
+```bash
+./build_lite/RadarSystemLiteCore.exe --rs-selftest 3
+# RS-SELFTEST: camera.avi=90 帧  depth=90 帧 640x480  raw=55296000 B（应 55296000）
+# RS-SELFTEST: 帧号连续=1 字节偏移连续=1 帧长一致=1 ... RGB/深度最大时差=1 ms
+# RS-SELFTEST: PASS
+```
+
+另有无 Qt 依赖的 SDK 自检 `tools/realsense_test.cpp`：校验 DLL 加载、设备枚举、
+双流持续推进、深度非全零、时间戳就是墙钟。
 
 ## 精简版 RadarSystemLite（只做配置 / 解析 / 视频与 RD 谱采集）
 
@@ -404,6 +453,10 @@ metadata.json          采集元信息（时长、帧数、原始字节数、视
 从 `ICLH` 帧首开始、`rawSerialFileBytes` 等于文件实际大小、`rawTrimmedBytes`
 等于「喂入字节 − 文件字节」（首尾残帧已剔除）、没勾选的内容没有生成文件、
 RD 谱是 128×128。
+
+另一个入口 `--rs-selftest [秒数]` 走真机 RealSense（见上面的 RealSense 章节），
+核对 `camera.avi` 帧数 == `depth_frames.csv` 行数 == `depth_u16.raw` 帧数，
+以及帧号/字节偏移连续、深度值非全零、RGB 与深度时间戳同源。
 
 ### 摄像头对齐：为什么精简版一开始偏了半帧
 
@@ -742,6 +795,10 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `src/CameraSync.*`: 摄像头采集 + 时间戳环形缓冲 + 与雷达帧的最近邻对齐
 - `src/FrameClock.h`: 设备时间戳 → 墙钟的换算（滑窗拟合偏移与速率差，纯头文件，
   无 Qt 依赖；`tools/frameclock_test.cpp` 可离线跑）
+- `src/RealSenseApi.h`: librealsense2 C API 的 `LoadLibrary`/`GetProcAddress`
+  动态加载层（绕开 MSVC 导入库与 MinGW CRT 冲突；纯 C++、无 Qt 依赖）
+- `src/RealSenseController.*`: RealSense 双流采集线程、Z16 伪彩、帧时间戳解析
+  （精简版专用）；`tools/realsense_test.cpp` 可脱离 Qt 离线跑 SDK 自检
 - `src/RawFrameSlice.h`: 串口字节的整帧切片（按 frameNum 分组，只让完整帧进
   `raw_serial.dat`；纯头文件，无 Qt 依赖；`tools/rawslice_test.cpp` 可拿真机 raw 离线跑）
 - `src/RecordingManager.*`: 采集落盘（两个版本共用；`RecordSaveOptions` 控制存什么）
@@ -750,5 +807,6 @@ RD 图像素 FNV 哈希完全一致**；单线程 25 帧总耗时 1210 ms → 11
 - `tools/launcher/launcher.cpp`: 发布包启动器（注入 PATH、拉起 bin/ 下的主程序）
 - `tools/deploy_lite.py`: 生成最小发布包（导入表闭包 + 按用途分类 + 插件白名单，`--media-backend`）
 - `tools/check_capture.py`: 采集产物核查（逐包扫 `raw_serial.dat`，与 `frames.csv`、
-  `camera.avi`、`metadata.json` 对账；只读，不改文件）
+  `camera.avi`、`metadata.json` 对账；含 RealSense 深度序列的帧号/字节偏移/
+  帧数一致性检查；只读，不改文件）
 - `docs/使用说明-Lite.txt`: 现场使用说明的源文件（打包时复制为 `使用说明.txt`）

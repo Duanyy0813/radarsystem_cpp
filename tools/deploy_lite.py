@@ -193,6 +193,10 @@ def main():
                     help="额外的 DLL 搜索目录，可多次指定")
     ap.add_argument("--media-backend", choices=sorted(MEDIA_PLUGINS), default="wmf",
                     help="摄像头后端：wmf（默认，最省体积）/ ffmpeg（带整棵编解码器树）/ both")
+    ap.add_argument("--realsense-dll", default=None,
+                    help="realsense2.dll 路径；不传则自动探测 SDK 安装目录。"
+                         "它是运行时 LoadLibrary 加载的，不出现在导入表里，"
+                         "所以必须由本脚本显式复制；找不到就跳过（程序运行时仍会自行搜索）")
     args = ap.parse_args()
 
     exe = Path(args.exe)
@@ -230,6 +234,33 @@ def main():
     bin_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(exe, bin_dir / exe.name)
     (bin_dir / "qt.conf").write_text(QT_CONF, encoding="utf-8")
+
+    # ---- RealSense DLL ----
+    # 主程序用 LoadLibrary 动态加载它，导入表里看不到，闭包扫描不会带上。
+    # 放在 bin/（exe 同目录）时，RealSenseApi::findLibrary 第一个候选就命中。
+    rs_src = None
+    if args.realsense_dll:
+        rs_src = Path(args.realsense_dll)
+        if not rs_src.is_file():
+            sys.exit("找不到指定的 realsense2.dll: %s" % rs_src)
+    else:
+        import os
+        profile = os.environ.get("USERPROFILE", "")
+        candidates = []
+        if profile:
+            candidates.append(Path(profile) / "Documents" / "RealSense SDK 2.0"
+                              / "bin" / "x64" / "realsense2.dll")
+        candidates += [Path("C:/Program Files/Intel RealSense SDK 2.0/bin/x64/realsense2.dll"),
+                       Path("C:/Program Files (x86)/Intel RealSense SDK 2.0/bin/x64/realsense2.dll")]
+        for c in candidates:
+            if c.is_file():
+                rs_src = c
+                break
+    if rs_src:
+        shutil.copy2(rs_src, bin_dir / "realsense2.dll")
+        print("  RealSense DLL: %s (%.1f MB)" % (rs_src, rs_src.stat().st_size / 1048576.0))
+    else:
+        print("  RealSense DLL: 未找到，跳过（程序运行时仍会搜索 SDK 目录）")
 
     roots = [bin_dir / exe.name, out / root_exe_name]
 

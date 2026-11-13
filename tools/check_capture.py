@@ -14,11 +14,16 @@
   6. csv 行与 raw 里的完整帧是否一一对应（差一帧就是首帧被裁掉了）
   7. raw_serial.dat 是否只含完整帧：帧首之前无游离字节、帧尾无残余、无残帧组，
      且与 metadata 里的 rawSerialFrames / rawSerialFileBytes / rawTrimmedBytes 对账
+  8. RealSense 深度序列：depth_frames.csv 的 frameIdx 连续且等于 camera.avi 帧号、
+     byteOffset 连续、raw 文件大小 = 帧数×宽×高×2、与 metadata.depth 对账、
+     抽样确认深度值非全零
 
 注：老版本（2026-11-12 之前）的采集会把录制窗口首尾的残帧也写进 raw，
 第 7 项会告警，属预期。
 回放文件循环拼接出来的采集产物，帧号会跳回文件开头、时间戳↔字节偏移也会
 偏离直线，这两项告警同样是回放特性，不是真机数据问题。
+--rs-selftest 的产物没有雷达帧（frames.csv 只有表头），第 2/3 项的帧格式与
+对齐检查不适用，脚本会自动跳过而不是误报。
 
 退出码 0=全部正常，1=有告警。
 """
@@ -127,6 +132,81 @@ def scan_avi(path):
     return info
 
 
+def check_depth(report, dirpath, meta, avi_path):
+    """RealSense 深度序列对账（没有深度产物时静默跳过）。"""
+    info = meta.get("depth")
+    raw_path = os.path.join(dirpath, "depth_u16.raw")
+    csv_path = os.path.join(dirpath, "depth_frames.csv")
+    declared = bool(meta.get("saved", {}).get("depthRaw"))
+    if not info and not declared and not os.path.isfile(raw_path):
+        return
+    print("\n-- 深度序列（RealSense Z16）--")
+    if not os.path.isfile(raw_path) or not os.path.isfile(csv_path):
+        report(WARN, "metadata 标记保存了深度，但 depth_u16.raw / depth_frames.csv 缺失")
+        return
+    if not info:
+        report(WARN, "有深度文件但 metadata 缺少 depth 段")
+        return
+
+    rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
+    w = int(info.get("width", 0))
+    h = int(info.get("height", 0))
+    frame_bytes = w * h * 2
+    raw_size = os.path.getsize(raw_path)
+    offsets = [int(r["depthOffsetMs"]) for r in rows]
+    max_off = max((abs(o) for o in offsets), default=0)
+
+    def iv(row, key):
+        return int(row[key])
+
+    idx_ok = all(iv(r, "frameIdx") == i for i, r in enumerate(rows))
+    off_ok = all(iv(r, "byteOffset") == i * frame_bytes
+                 and iv(r, "z16Bytes") == frame_bytes for i, r in enumerate(rows))
+    dim_ok = all(iv(r, "width") == w and iv(r, "height") == h for r in rows)
+    scale_ok = all(abs(float(r["depthScale"]) - float(info.get("depthScale", 0))) < 1e-6
+                   for r in rows)
+    ts_ok = all(iv(b, "rgbTsMs") > iv(a, "rgbTsMs")
+                and iv(b, "depthTsMs") >= iv(a, "depthTsMs")
+                for a, b in zip(rows, rows[1:]))
+    size_ok = (frame_bytes > 0 and raw_size == len(rows) * frame_bytes
+               and raw_size == int(info.get("bytes", -1)))
+    count_ok = len(rows) == int(info.get("frames", -1))
+
+    avi_frames = None
+    avi_ok = True
+    if os.path.isfile(avi_path):
+        avi_frames = scan_avi(avi_path).get("chunks", 0)
+        avi_ok = avi_frames == len(rows)
+
+    # 抽中间一帧的中心一行，确认写进去的是真实深度而不是全零占位
+    nonzero = 0
+    if rows and frame_bytes > 0:
+        with open(raw_path, "rb") as f:
+            mid = (len(rows) // 2) * frame_bytes + (h // 2) * w * 2
+            f.seek(mid)
+            sample = f.read(min(w * 2, 4096))
+        vals = struct.unpack_from("<%dH" % (len(sample) // 2), sample)
+        nonzero = sum(1 for v in vals if v != 0)
+
+    print(f"  {w}x{h} | {len(rows)} 帧 | raw {raw_size} B（每帧 {frame_bytes} B）| "
+          f"scale={info.get('depthScale')} | AVI {avi_frames} 帧")
+    print(f"  RGB/深度时间戳差 中位 {statistics.median(offsets) if offsets else 0:+.1f} ms "
+          f"/ 最大 |{max_off}| ms | 抽样非零深度 {nonzero} 个")
+    report(OK if idx_ok else WARN, "frameIdx 连续 0..N-1（= camera.avi 帧号）")
+    report(OK if off_ok else WARN, "byteOffset / z16Bytes 逐帧连续一致")
+    report(OK if dim_ok and scale_ok else WARN, "宽高与深度标定逐帧一致（与 metadata 相符）")
+    report(OK if size_ok and count_ok else WARN,
+           "raw 大小、帧数与 metadata.depth 对得上")
+    report(OK if avi_ok else WARN,
+           "深度帧数 = camera.avi 帧数" if avi_frames is not None else "本次无 AVI，跳过帧号对比")
+    report(OK if ts_ok else WARN, "RGB/深度时间戳单调递增")
+    report(OK if max_off <= 100 else WARN,
+           "RGB 与深度时间差 ≤100 ms（同一次 frameset）")
+    report(OK if nonzero > 0 else WARN, "深度值非全零")
+    report(OK if abs(info.get("maxRgbDepthOffsetMs", -1) - max_off) <= 1 else WARN,
+           "metadata.maxRgbDepthOffsetMs 与 csv 实测一致")
+
+
 def check(dirpath):
     print("=" * 78)
     print(dirpath)
@@ -155,9 +235,16 @@ def check(dirpath):
     rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
     # --selftest 的回放产物：没有摄像头、时间戳取投递时刻、文件会循环拼接。
     # 这三类告警是回放特性，不当成数据问题，但仍把数值打出来。
-    replay = any("selftest" in str(n) for n in meta.get("notes", []))
+    # --rs-selftest：只有 RealSense 的 RGB + 深度，没有雷达帧，frames.csv 只有表头。
+    # 帧格式 / 对齐 / 视频映射这几项不适用，跳过而不是当异常报出来。
+    # 它是真机数据（不是回放），所以不能再套 replay 那套「时间戳是投递时刻」的豁免。
+    radarless = bool(meta.get("depth")) and not os.path.isfile(raw_path)
+    replay = (not radarless) and any("selftest" in str(n)
+                                     for n in meta.get("notes", []))
     if replay:
         print("\n** 回放自测产物：视频/帧号/时间残差三项仅作参考 **")
+    if radarless:
+        print("** RealSense 自测产物：无雷达帧，跳过 frames.csv 帧格式与对齐检查 **")
 
     def gv(row, key):
         v = row.get(key, "")
@@ -189,10 +276,13 @@ def check(dirpath):
     off = [gv(r, "camOffsetMs") for r in rows]
     chirps = {(gv(r, "chirpCount"), gv(r, "sampleCount")) for r in rows}
     report(OK if idx == list(range(len(rows))) else WARN,
-           f"index 连续 0..{len(rows)-1}" if idx == list(range(len(rows)))
-           else f"index 不连续：{idx[:8]}…")
+           (f"index 连续 0..{len(rows)-1}" if rows else "index 连续（空表）")
+           if idx == list(range(len(rows))) else f"index 不连续：{idx[:8]}…")
     report(OK if all(b > a for a, b in zip(rt, rt[1:])) else WARN, "雷达时间戳单调递增")
-    report(OK if chirps == {(CHIRP_PER_FRAME, 128)} else WARN, f"帧格式 {sorted(chirps)}")
+    if rows:
+        report(OK if chirps == {(CHIRP_PER_FRAME, 128)} else WARN, f"帧格式 {sorted(chirps)}")
+    else:
+        report(OK, "frames.csv 只有表头（本次没有雷达帧）")
 
     gaps = [b - a for a, b in zip(rt, rt[1:])]
     if gaps:
@@ -203,7 +293,10 @@ def check(dirpath):
     print("\n-- 视频对齐 --")
     valid = [o for o in off if o is not None]
     if not valid:
-        report(WARN, "没有任何行配到视频帧（回放自测未开摄像头）", replay)
+        report(WARN,
+               "没有任何行配到视频帧（回放自测未开摄像头）" if not radarless
+               else "无雷达帧，不做视频对齐（RealSense 自测）",
+               replay or radarless)
     else:
         over = [o for o in valid if abs(o) > 17]
         print(f"  有视频 {len(valid)}/{len(rows)} 行 | 偏差 平均 {sum(valid)/len(valid):+.1f} ms "
@@ -232,7 +325,8 @@ def check(dirpath):
 
     # ---- 5. raw_serial.dat ----
     if not os.path.isfile(raw_path):
-        print("\n-- raw_serial.dat -- 无")
+        print("\n-- raw_serial.dat -- 无（本次未保存雷达数据）")
+        check_depth(report, dirpath, meta, avi_path)
         return warn
     print("\n-- raw_serial.dat --")
     raw = scan_raw(raw_path)
@@ -305,6 +399,8 @@ def check(dirpath):
                          f"（录制起点落在帧传输中途，见 droppedStraddleFrame）")
         else:
             report(WARN, f"csv 比 raw 少 {-d} 行：raw 里有帧没有对应记录")
+
+    check_depth(report, dirpath, meta, avi_path)
     return warn
 
 

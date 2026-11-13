@@ -72,6 +72,14 @@ int main(int argc, char *argv[])
     if (selfTestIdx >= 0 && selfTestIdx + 1 < args.size()) {
         const int seconds = (selfTestIdx + 2 < args.size()) ? args.at(selfTestIdx + 2).toInt() : 3;
         window.startSelfTest(args.at(selfTestIdx + 1), seconds > 0 ? seconds : 3);
+    } else {
+        // 真机自测：--rs-selftest [秒数]，需要插着 RealSense，验证 RGB + 深度
+        // 两路出图、camera.avi 帧号与 depth_frames.csv 严格一一对应。
+        const int rsIdx = args.indexOf(QStringLiteral("--rs-selftest"));
+        if (rsIdx >= 0) {
+            const int seconds = (rsIdx + 1 < args.size()) ? args.at(rsIdx + 1).toInt() : 3;
+            window.startRealSenseSelfTest(seconds > 0 ? seconds : 3);
+        }
     }
 
     const int rc = app.exec();

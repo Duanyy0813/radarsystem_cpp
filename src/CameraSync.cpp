@@ -19,7 +19,16 @@
 
 void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
 {
-    QImage img = frame.toImage();
+    process(tsMs, frame.toImage());
+}
+
+void CameraFrameConverter::encode(qint64 tsMs, const QImage &image)
+{
+    process(tsMs, image);
+}
+
+void CameraFrameConverter::process(qint64 tsMs, const QImage &img)
+{
     if (img.isNull()) {
         return;
     }
@@ -154,18 +163,7 @@ bool CameraSyncController::start(int deviceIndex)
         activeFormatText_ = QStringLiteral("device default");
     }
 
-    // ---- 转换线程 ----
-    converter_ = new CameraFrameConverter();
-    converter_->moveToThread(&convertThread_);
-    connect(this, &CameraSyncController::convertRequested,
-            converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
-    connect(converter_, &CameraFrameConverter::converted,
-            this, &CameraSyncController::onConverted, Qt::QueuedConnection);
-    connect(&convertThread_, &QThread::finished,
-            converter_, &QObject::deleteLater);
-    // 图像转换是可丢可慢的辅助工作：优先级压到串口/解析线程之下，
-    // 低配机上宁可掉几帧预览，也不能挤占接收与解析的时间片。
-    convertThread_.start(QThread::LowPriority);
+    startConverter();
 
     connect(sink_, &QVideoSink::videoFrameChanged,
             this, &CameraSyncController::onVideoFrame);
@@ -185,6 +183,55 @@ bool CameraSyncController::start(int deviceIndex)
 
     camera_->start();
     return true;
+}
+
+void CameraSyncController::startConverter()
+{
+    converter_ = new CameraFrameConverter();
+    converter_->moveToThread(&convertThread_);
+    connect(this, &CameraSyncController::convertRequested,
+            converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
+    connect(this, &CameraSyncController::encodeRequested,
+            converter_, &CameraFrameConverter::encode, Qt::QueuedConnection);
+    connect(converter_, &CameraFrameConverter::converted,
+            this, &CameraSyncController::onConverted, Qt::QueuedConnection);
+    connect(&convertThread_, &QThread::finished,
+            converter_, &QObject::deleteLater);
+    // 图像转换是可丢可慢的辅助工作：优先级压到串口/解析线程之下，
+    // 低配机上宁可掉几帧预览，也不能挤占接收与解析的时间片。
+    convertThread_.start(QThread::LowPriority);
+}
+
+bool CameraSyncController::startExternal(const QString &formatText)
+{
+    stop();
+    externalMode_ = true;
+    activeFormatText_ = formatText;
+    startConverter();
+    {
+        QMutexLocker lock(&mutex_);
+        buffer_.clear();
+        framesStored_ = 0;
+    }
+    pending_ = 0;
+    droppedByBacklog_ = 0;
+    frameClock_.reset();
+    return true;
+}
+
+void CameraSyncController::submitExternalFrame(qint64 tsMs, const QImage &image)
+{
+    if (!externalMode_ || image.isNull() || !converter_) {
+        return;
+    }
+    // 与 onVideoFrame 相同的积压判据：宁可少一帧，也不能让视频时间戳语义
+    // 掺进排队延迟。丢帧时上层会按 tsMs 找不到对应深度帧，自动跳过那条记录。
+    if (pending_.load(std::memory_order_relaxed) >= kMaxPending) {
+        ++droppedByBacklog_;
+        return;
+    }
+    pending_.fetch_add(1, std::memory_order_relaxed);
+    emit encodeRequested(tsMs, image);
 }
 
 void CameraSyncController::stop()
@@ -209,11 +256,13 @@ void CameraSyncController::stop()
     camera_ = nullptr;
     converter_ = nullptr; // 由 QThread::finished 的 deleteLater 回收
     activeFormatText_.clear();
+    externalMode_ = false;
 }
 
 bool CameraSyncController::isRunning() const
 {
-    return camera_ != nullptr && camera_->isActive();
+    // 外部源没有 QCamera 可问；startExternal 成功即视为运行中（stop 会清标志）
+    return externalMode_ || (camera_ != nullptr && camera_->isActive());
 }
 
 void CameraSyncController::setRecordMode(bool on)
@@ -401,6 +450,12 @@ qint64 CameraSyncController::frameIntervalMs() const
 
 QString CameraSyncController::clockText() const
 {
+    if (externalMode_) {
+        // RealSense 的帧时间戳由 SDK 直接给成 OS 墙钟（SYSTEM_TIME / GLOBAL_TIME），
+        // 与雷达帧的 QDateTime 同源，不需要 FrameClock 拟合设备时钟。
+        return QStringLiteral("RealSense 帧时间戳（墙钟，实测帧周期 %1 ms）")
+            .arg(frameIntervalMs());
+    }
     if (frameClock_.usingDeviceClock()) {
         return QStringLiteral("设备时间戳（%1 帧，速率差 %2 ppm）")
             .arg(frameClock_.deviceFrames())

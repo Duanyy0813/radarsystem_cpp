@@ -242,6 +242,14 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
     videoIdxByCamTs_.clear();
     video_.close(); // 上一次采集残留（正常为已关闭状态）
     rawFile_.close();
+    depthFile_.close();
+    depthCsv_.close();
+    depthFrames_ = 0;
+    depthBytes_ = 0;
+    depthWidth_ = 0;
+    depthHeight_ = 0;
+    depthScale_ = 0.0;
+    maxDepthOffsetMs_ = 0;
 
     QDir dir(dirPath_);
     if (!dir.mkpath(QStringLiteral("."))) {
@@ -336,6 +344,75 @@ void RecordingWriter::saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const
                 }
             }
         }
+    }
+}
+
+void RecordingWriter::saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
+                                     int width, int height, double depthScale,
+                                     const QByteArray &z16)
+{
+    const qint64 expect = qint64(width) * height * 2;
+    if (width <= 0 || height <= 0 || expect <= 0 || z16.size() != expect) {
+        return;
+    }
+
+    // frameIdx = camera.avi 的帧序号。saveCameraFrame 与本函数由主线程成对
+    // 发出、投递到同一个写线程，FIFO 保证此刻 AVI 已经写完这一帧。
+    // 万一 JPEG 写失败（AVI 没加帧），深度也不写，宁可少一行也不能让
+    // 「按视频帧号取深度」整体错位。
+    int frameIdx = depthFrames_;
+    if (saveVideo_ && videoFromCameraFrames_) {
+        const int aviIdx = video_.frameCount() - 1;
+        if (aviIdx < 0 || aviIdx < frameIdx) {
+            return;
+        }
+        frameIdx = aviIdx;
+    }
+
+    if (!depthFile_.isOpen()) {
+        const QDir dir(dirPath_);
+        depthFile_.setFileName(dir.filePath(QStringLiteral("depth_u16.raw")));
+        depthCsv_.setFileName(dir.filePath(QStringLiteral("depth_frames.csv")));
+        if (!depthFile_.open(QIODevice::WriteOnly)
+            || !depthCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            emit ioError(QStringLiteral("无法创建深度序列文件: %1 / %2")
+                             .arg(depthFile_.errorString(), depthCsv_.errorString()));
+            depthFile_.close();
+            depthCsv_.close();
+            return;
+        }
+        depthCsv_.write("frameIdx,rgbTsMs,depthTsMs,depthOffsetMs,width,height,"
+                        "depthScale,byteOffset,z16Bytes\n");
+    }
+
+    const qint64 byteOffset = depthBytes_;
+    if (depthFile_.write(z16) != z16.size()) {
+        emit ioError(QStringLiteral("depth_u16.raw 写入失败"));
+        return;
+    }
+    const qint64 offsetMs = depthTsMs - rgbTsMs;
+    maxDepthOffsetMs_ = qMax(maxDepthOffsetMs_, qAbs(offsetMs));
+    depthBytes_ += z16.size();
+    ++depthFrames_;
+    depthWidth_ = width;
+    depthHeight_ = height;
+    depthScale_ = depthScale;
+
+    const QByteArray line = QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9\n")
+                                .arg(frameIdx)
+                                .arg(rgbTsMs)
+                                .arg(depthTsMs)
+                                .arg(offsetMs)
+                                .arg(width)
+                                .arg(height)
+                                .arg(depthScale, 0, 'g', 6)
+                                .arg(byteOffset)
+                                .arg(z16.size())
+                                .toUtf8();
+    depthCsv_.write(line);
+    // 深度 640x480@30 ≈ 18 MB/s，每 4 MB flush 一次（约 7 帧）
+    if ((byteOffset >> 22) != (depthBytes_ >> 22)) {
+        depthFile_.flush();
     }
 }
 
@@ -466,6 +543,14 @@ void RecordingWriter::finish(const QJsonObject &meta)
     framesCsv_.close();
     pointsJsonl_.close();
     video_.close();
+    if (depthFile_.isOpen()) {
+        depthFile_.flush();
+        depthFile_.close();
+    }
+    if (depthCsv_.isOpen()) {
+        depthCsv_.flush();
+        depthCsv_.close();
+    }
 
     QJsonObject root = meta;
     root[QStringLiteral("framesSaved")] = framesSaved_;
@@ -492,7 +577,27 @@ void RecordingWriter::finish(const QJsonObject &meta)
     saved[QStringLiteral("video")] = saveVideo_;
     saved[QStringLiteral("radarRawBytes")] = rawFile_.fileName().isEmpty() ? false : true;
     saved[QStringLiteral("pointCloud")] = savePoints_;
+    saved[QStringLiteral("depthRaw")] = depthFrames_ > 0;
     root[QStringLiteral("saved")] = saved;
+
+    if (depthFrames_ > 0) {
+        QJsonObject d;
+        d[QStringLiteral("file")] = QStringLiteral("depth_u16.raw");
+        d[QStringLiteral("index")] = QStringLiteral("depth_frames.csv");
+        d[QStringLiteral("frames")] = depthFrames_;
+        d[QStringLiteral("bytes")] = depthBytes_;
+        d[QStringLiteral("width")] = depthWidth_;
+        d[QStringLiteral("height")] = depthHeight_;
+        d[QStringLiteral("depthScale")] = depthScale_;
+        d[QStringLiteral("maxRgbDepthOffsetMs")] = maxDepthOffsetMs_;
+        d[QStringLiteral("format")] = QStringLiteral(
+            "uint16 little-endian, row-major, frame N starts at byteOffset; "
+            "meters = value * depthScale");
+        d[QStringLiteral("frameMapping")] = QStringLiteral(
+            "depth_frames.csv 的 frameIdx = camera.avi 的帧序号；"
+            "RGB 与深度来自同一次 pipeline frameset，各自时间戳记在 csv");
+        root[QStringLiteral("depth")] = d;
+    }
 
     // 点云格式说明（只有本次真的写了 points.jsonl 才写这段）
     if (savePoints_) {
@@ -610,6 +715,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
             writer_, &RecordingWriter::appendRaw, Qt::QueuedConnection);
     connect(this, &RecordingManager::cameraFrameReady,
             writer_, &RecordingWriter::saveCameraFrame, Qt::QueuedConnection);
+    connect(this, &RecordingManager::depthFrameReady,
+            writer_, &RecordingWriter::saveDepthFrame, Qt::QueuedConnection);
     connect(this, &RecordingManager::writerFinishRequested,
             writer_, &RecordingWriter::finish, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::finished,
@@ -814,6 +921,18 @@ void RecordingManager::onCameraFrame(qint64 tsMs, const QByteArray &jpeg, const 
     emit cameraFrameReady(tsMs, jpeg, size);
 }
 
+void RecordingManager::onDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
+                                    int width, int height, double depthScale,
+                                    const QByteArray &z16)
+{
+    if (!recording_ || !options_.saveDepth || z16.isEmpty()) {
+        return;
+    }
+    // 由调用方保证：与 onCameraFrame 在同一个 RGB 帧回调里、且先于/后于
+    // 它的顺序固定。两个信号都投到同一个写线程，FIFO 即帧序。
+    emit depthFrameReady(rgbTsMs, depthTsMs, width, height, depthScale, z16);
+}
+
 void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
                                     const QByteArray &camJpeg, int camWidth, int camHeight,
                                     bool hasCam, qint64 camOffsetMs)
@@ -922,15 +1041,25 @@ void RecordingManager::finalize()
                                 "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
     notes.append(QStringLiteral("frames.csv: 对齐偏差上界=半个相机帧周期（30fps≈17ms），"
                                 "超出则判为无匹配（该行视频列为空）"));
-    notes.append(QStringLiteral("raw_serial.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
-                                "已在落盘前剔除，剔除量见 rawTrimmedBytes / rawTrimmedFrames；"
-                                "文件从帧边界开始、到帧边界结束"));
-    notes.append(QStringLiteral("写线程按帧配对：raw 里没有对应完整帧的结果不写 csv（丢弃数见"
-                                " droppedBundlesWithoutRawFrame），收尾时截掉没有 csv 行的整帧，"
-                                "保证 rawSerialFrames == frames.csv 行数"));
-    notes.append(QStringLiteral("frames.csv 与 raw_serial.dat 逐帧对应：录制起点所在的那一帧"
-                                "（串口字节不全在窗口内，凑不齐 3072 chirp）不计入，"
-                                "丢弃数见 droppedStraddleFrame；rawSerialFrames 应等于 csv 行数"));
+    if (options_.saveRadar) {
+        notes.append(QStringLiteral("raw_serial.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
+                                    "已在落盘前剔除，剔除量见 rawTrimmedBytes / rawTrimmedFrames；"
+                                    "文件从帧边界开始、到帧边界结束"));
+        notes.append(QStringLiteral("写线程按帧配对：raw 里没有对应完整帧的结果不写 csv（丢弃数见"
+                                    " droppedBundlesWithoutRawFrame），收尾时截掉没有 csv 行的整帧，"
+                                    "保证 rawSerialFrames == frames.csv 行数"));
+        notes.append(QStringLiteral("frames.csv 与 raw_serial.dat 逐帧对应：录制起点所在的那一帧"
+                                    "（串口字节不全在窗口内，凑不齐 3072 chirp）不计入，"
+                                    "丢弃数见 droppedStraddleFrame；rawSerialFrames 应等于 csv 行数"));
+    }
+    if (options_.saveDepth) {
+        notes.append(QStringLiteral("depth_u16.raw 为 RealSense 原始深度序列："
+                                    "uint16 小端、行主序、逐帧连续追加，米 = 像素值 × depthScale；"
+                                    "depth_frames.csv 的 frameIdx 等于 camera.avi 帧序号，"
+                                    "byteOffset 是该帧在 raw 中的起始字节"));
+        notes.append(QStringLiteral("RGB 与深度取自同一次 pipeline frameset，"
+                                    "但两路 sensor 曝光独立，depthOffsetMs 记的是两者时间戳差"));
+    }
     if (savePoints_) {
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
                                     "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));
@@ -941,6 +1070,9 @@ void RecordingManager::finalize()
         }
         if (options_.saveRadar) {
             kept.append(QStringLiteral("raw_serial.dat"));
+        }
+        if (options_.saveDepth) {
+            kept.append(QStringLiteral("depth_u16.raw + depth_frames.csv"));
         }
         notes.append(QStringLiteral("本次未开启点云：无 points.jsonl，只保留 %1")
                          .arg(kept.join(QStringLiteral(" 与 "))));

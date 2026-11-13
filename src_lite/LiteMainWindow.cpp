@@ -167,6 +167,17 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(cameraButton_, &QPushButton::clicked, this, &LiteMainWindow::onCameraStartClicked);
     connect(recordButton_, &QPushButton::clicked, this, &LiteMainWindow::onRecordClicked);
     connect(loadDataButton_, &QPushButton::clicked, this, &LiteMainWindow::loadDataFile);
+    // depth_frames.csv 的 frameIdx 就是 camera.avi 的帧号，两个开关必须同开同关
+    connect(saveDepthCheck_, &QCheckBox::toggled, this, [this](bool on) {
+        if (on && !saveVideoCheck_->isChecked()) {
+            saveVideoCheck_->setChecked(true);
+        }
+    });
+    connect(saveVideoCheck_, &QCheckBox::toggled, this, [this](bool on) {
+        if (!on && saveDepthCheck_->isChecked()) {
+            saveDepthCheck_->setChecked(false);
+        }
+    });
 
     connect(&rateTimer_, &QTimer::timeout, this, &LiteMainWindow::updateStatus);
     rateTimer_.start(1000);
@@ -187,6 +198,12 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(&cameraLiveTimer_, &QTimer::timeout, this, [this]() {
         if (!cameraSync_ || !cameraSync_->isRunning()) {
             return;
+        }
+        // 深度图与 RGB 同帧到达，但独立判重：RGB 可能因转换积压被丢，
+        // 深度预览仍应跟着 SDK 走，不能绑在 latestFrame() 的判重上。
+        if (realSenseMode_ && lastDepthTsMs_ != lastPaintedDepthTsMs_) {
+            lastPaintedDepthTsMs_ = lastDepthTsMs_;
+            paintDepth();
         }
         qint64 ts = 0;
         const QImage live = cameraSync_->latestFrame(&ts);
@@ -218,6 +235,10 @@ LiteMainWindow::~LiteMainWindow()
     }
     if (recorder_ && recorder_->isRecording()) {
         recorder_->stop(); // 收尾落盘，不丢已采集内容
+    }
+    // 先停 SDK 采集线程（它还在发帧），再停相机缓冲，避免收尾时收到野帧
+    if (realSense_) {
+        realSense_->stop();
     }
     if (cameraSync_) {
         cameraSync_->stop();
@@ -325,6 +346,13 @@ void LiteMainWindow::buildUi()
     saveVideoCheck_->setChecked(true);
     saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据 (raw_serial.dat)"), capBox);
     saveRadarCheck_->setChecked(true);
+    saveDepthCheck_ = new QCheckBox(QStringLiteral("保存深度 (depth_u16.raw)"), capBox);
+    saveDepthCheck_->setChecked(true);
+    // 只有 RealSense 源才有深度帧；普通 USB 摄像头下灰掉，避免勾了却没文件
+    saveDepthCheck_->setEnabled(false);
+    saveDepthCheck_->setToolTip(QStringLiteral(
+        "仅在选择 RealSense 视频源时可用。保存 uint16 原始深度序列 + "
+        "depth_frames.csv 索引，帧号与 camera.avi 一一对应；需同时保存视频。"));
     speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
     speechCheck_->setChecked(true);
     speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
@@ -343,6 +371,7 @@ void LiteMainWindow::buildUi()
 
     capRow->addWidget(saveVideoCheck_);
     capRow->addWidget(saveRadarCheck_);
+    capRow->addWidget(saveDepthCheck_);
     capRow->addWidget(speechCheck_);
     capRow->addSpacing(10);
     capRow->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
@@ -366,6 +395,12 @@ void LiteMainWindow::buildUi()
     rdMapLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
     rdMapLabel_->setText(QStringLiteral("RD 谱（等待雷达帧）"));
 
+    depthLabel_ = new QLabel(center);
+    depthLabel_->setMinimumSize(360, 270);
+    depthLabel_->setAlignment(Qt::AlignCenter);
+    depthLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
+    depthLabel_->setText(QStringLiteral("深度图（选择 RealSense 视频源）"));
+
     // 每块显示都带一行小标题，否则有画面之后就分不清哪边是什么
     auto makeTitled = [center](const QString &title, QLabel *content) {
         auto *box = new QVBoxLayout();
@@ -381,6 +416,8 @@ void LiteMainWindow::buildUi()
     displayRow->setSpacing(8);
     displayRow->addLayout(makeTitled(QStringLiteral("视频"), videoLabel_), 3);
     displayRow->addLayout(makeTitled(QStringLiteral("RD 谱（距离-多普勒功率图）"), rdMapLabel_), 2);
+    displayRow->addLayout(makeTitled(QStringLiteral("深度图（RealSense Z16 伪彩，近蓝远红）"),
+                                     depthLabel_), 3);
     root->addLayout(displayRow, 1);
 
     // ---- 状态与日志 ----
@@ -539,11 +576,37 @@ void LiteMainWindow::buildDataPipeline()
     // 不必用固定时间去"猜"摄像头什么时候到
     connect(cameraSync_, &CameraSyncController::frameCaptured,
             this, &LiteMainWindow::flushAligned);
-    // 录制期相机帧逐帧进 camera.avi（不经过雷达帧），视频帧率 = 相机帧率
+    // 录制期相机帧逐帧进 camera.avi（不经过雷达帧），视频帧率 = 相机帧率。
+    // RealSense 模式下同一帧还要写深度：两个调用都 emit 到同一个写线程，
+    // 先 AVI 后深度，帧号严格对齐。深度数据在 SDK 回调里按 tsMs 暂存，
+    // 因为 JPEG 编码在转换线程里是异步的，不能提前写。
     connect(cameraSync_, &CameraSyncController::recordFrameReady, this,
             [this](qint64 tsMs, const QByteArray &jpeg, const QSize &size) {
-                if (recorder_) {
-                    recorder_->onCameraFrame(tsMs, jpeg, size);
+                if (!recorder_) {
+                    return;
+                }
+                recorder_->onCameraFrame(tsMs, jpeg, size);
+                while (!depthQueue_.isEmpty() && depthQueue_.head().rgbTsMs < tsMs) {
+                    depthQueue_.dequeue(); // 该 RGB 帧被积压丢掉了，深度也不写
+                }
+                if (!depthQueue_.isEmpty() && depthQueue_.head().rgbTsMs == tsMs) {
+                    const DepthPayload d = depthQueue_.dequeue();
+                    recorder_->onDepthFrame(d.rgbTsMs, d.depthTsMs, d.width, d.height,
+                                            d.depthScale, d.z16);
+                }
+            });
+
+    // ---- RealSense（可选视频源）----
+    realSense_ = new RealSenseController(this);
+    connect(realSense_, &RealSenseController::frameReady,
+            this, &LiteMainWindow::onRealSenseFrame);
+    connect(realSense_, &RealSenseController::info, this, &LiteMainWindow::logMessage);
+    connect(realSense_, &RealSenseController::errorOccurred, this,
+            [this](const QString &text) {
+                logMessage(QStringLiteral("[Camera] %1").arg(text));
+                if (realSenseMode_ && realSense_ && !realSense_->isRunning()) {
+                    stopVideoSource();
+                    cameraStatusLabel_->setText(QStringLiteral("Cam: RealSense 错误"));
                 }
             });
 
@@ -986,40 +1049,294 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
 }
 
 // ---------------------------------------------------------------------------
+// 真机端到端自测：RGB 与深度都从 RealSense 取，核对 AVI 帧号 ↔ 深度索引
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
+{
+    rsSelfTest_ = true;
+    const int rsIndex = cameraCombo_->findData(QStringLiteral("realsense"));
+    if (rsIndex < 0) {
+        std::printf("RS-SELFTEST: 未检测到 RealSense SDK：%s\n",
+                    RealSenseController::sdkStatusText().toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    cameraCombo_->setCurrentIndex(rsIndex);
+    if (!startRealSense()) {
+        std::printf("RS-SELFTEST: RealSense 启动失败\n");
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    std::printf("RS-SELFTEST: 设备已启动，1.5 秒后录制 %d 秒（RGB + Z16 深度）\n",
+                captureSeconds);
+    std::fflush(stdout);
+
+    QTimer::singleShot(1500, this, [this, captureSeconds]() {
+        connect(recorder_, &RecordingManager::recordingFinished, this,
+                [this, captureSeconds](const QString &dirPath, int, qint64) {
+            const QDir d(dirPath);
+            QJsonObject meta;
+            QFile metaFile(d.filePath(QStringLiteral("metadata.json")));
+            if (metaFile.open(QIODevice::ReadOnly)) {
+                meta = QJsonDocument::fromJson(metaFile.readAll()).object();
+                metaFile.close();
+            }
+            const QJsonObject video = meta.value(QStringLiteral("video")).toObject();
+            const QJsonObject depth = meta.value(QStringLiteral("depth")).toObject();
+            const int aviFrames = video.value(QStringLiteral("frames")).toInt(-1);
+            const int depthFrames = depth.value(QStringLiteral("frames")).toInt(-1);
+            const int w = depth.value(QStringLiteral("width")).toInt(0);
+            const int h = depth.value(QStringLiteral("height")).toInt(0);
+            const double scale = depth.value(QStringLiteral("depthScale")).toDouble(0.001);
+            const qint64 frameBytes = qint64(w) * h * 2;
+            const qint64 expectBytes = frameBytes * depthFrames;
+            const QFileInfo aviInfo(d.filePath(QStringLiteral("camera.avi")));
+            const QFileInfo rawInfo(d.filePath(QStringLiteral("depth_u16.raw")));
+            const QFileInfo csvInfo(d.filePath(QStringLiteral("depth_frames.csv")));
+
+            int rows = 0;
+            bool idxOk = true, offOk = true, sizeOk = true;
+            qint64 maxOffMs = 0, firstRgbTs = 0;
+            QFile csv(csvInfo.filePath());
+            if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                const QByteArray all = csv.readAll();
+                csv.close();
+                const QList<QByteArray> lines = all.split('\n');
+                for (int i = 1; i < lines.size(); ++i) {
+                    const QByteArray line = lines.at(i).trimmed();
+                    if (line.isEmpty()) {
+                        continue;
+                    }
+                    const QList<QByteArray> p = line.split(',');
+                    if (p.size() < 9) {
+                        sizeOk = false;
+                        break;
+                    }
+                    if (p.at(0).toInt() != rows) {
+                        idxOk = false;
+                    }
+                    if (p.at(7).toLongLong() != qint64(rows) * frameBytes) {
+                        offOk = false;
+                    }
+                    if (p.at(8).toLongLong() != frameBytes) {
+                        sizeOk = false;
+                    }
+                    const qint64 off = p.at(3).toLongLong();
+                    maxOffMs = qMax(maxOffMs, qAbs(off));
+                    if (rows == 0) {
+                        firstRgbTs = p.at(1).toLongLong();
+                    }
+                    ++rows;
+                }
+            }
+
+            // 抽中间一帧中心一行，确认真的写进了非零深度（不是空帧占位）
+            int nonzero = 0;
+            QFile raw(rawInfo.filePath());
+            if (frameBytes > 0 && depthFrames > 0 && raw.open(QIODevice::ReadOnly)) {
+                const qint64 mid = (depthFrames / 2) * frameBytes + (h / 2) * w * 2;
+                if (raw.seek(mid)) {
+                    const QByteArray sample = raw.read(qMin<qint64>(w * 2, 4096));
+                    for (int i = 0; i + 1 < sample.size(); i += 2) {
+                        const unsigned v = unsigned(quint8(sample.at(i)))
+                                           | (unsigned(quint8(sample.at(i + 1))) << 8);
+                        if (v != 0) {
+                            ++nonzero;
+                        }
+                    }
+                }
+                raw.close();
+            }
+
+            const bool rgbOk = !lastCamImage_.isNull() && !lastDepthImage_.isNull();
+            const bool tsOk = firstRgbTs > 0
+                              && qAbs(QDateTime::currentMSecsSinceEpoch() - firstRgbTs)
+                                     < qint64(captureSeconds) * 1000 + 10000;
+            const bool ok = aviInfo.exists() && aviFrames > 0
+                            && rawInfo.exists() && csvInfo.exists()
+                            && depthFrames == aviFrames && rows == aviFrames
+                            && expectBytes > 0 && rawInfo.size() == expectBytes
+                            && idxOk && offOk && sizeOk && nonzero > 0
+                            && rgbOk && tsOk;
+
+            std::printf("RS-SELFTEST: camera.avi=%d 帧  depth=%d 帧 %dx%d  "
+                        "raw=%lld B（应 %lld）  csv=%d 行  scale=%.6f\n",
+                        aviFrames, depthFrames, w, h,
+                        (long long)rawInfo.size(), (long long)expectBytes, rows, scale);
+            std::printf("RS-SELFTEST: 帧号连续=%d 字节偏移连续=%d 帧长一致=%d  "
+                        "非零深度=%d  预览=%d  时间戳同源=%d  RGB/深度最大时差=%lld ms\n",
+                        idxOk ? 1 : 0, offOk ? 1 : 0, sizeOk ? 1 : 0,
+                        nonzero, rgbOk ? 1 : 0, tsOk ? 1 : 0, (long long)maxOffMs);
+            std::printf("RS-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+            std::fflush(stdout);
+            QCoreApplication::exit(ok ? 0 : 1);
+        });
+
+        RecordSaveOptions opt;
+        opt.savePoints = false;
+        opt.saveVideo = true;
+        opt.saveRadar = false; // 没有雷达，只验证视频 + 深度链路
+        opt.videoFromCameraFrames = true;
+        opt.saveDepth = true;
+        setCaptureMode(true);
+        if (!recorder_->start(captureSeconds,
+                              QStringList{QStringLiteral("rs-selftest")}, opt)) {
+            std::printf("RS-SELFTEST: 采集启动失败\n");
+            std::fflush(stdout);
+            QCoreApplication::exit(3);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // 摄像头
 // ---------------------------------------------------------------------------
 void LiteMainWindow::refreshCameras()
 {
     const QString previous = cameraCombo_->currentText();
     cameraCombo_->clear();
-    cameraCombo_->addItems(CameraSyncController::cameraNames());
+    // itemData 存真实设备索引；文本只是给人看的描述，重名摄像头也稳。
+    const QStringList names = CameraSyncController::cameraNames();
+    for (int i = 0; i < names.size(); ++i) {
+        cameraCombo_->addItem(names.at(i), i);
+    }
+    // SDK 是动态加载的，没装也要能把选项列出来并解释原因，而不是悄悄消失
+    if (RealSenseController::sdkAvailable()) {
+        cameraCombo_->addItem(QStringLiteral("RealSense（RGB + 深度）"),
+                              QStringLiteral("realsense"));
+    } else {
+        cameraCombo_->addItem(QStringLiteral("RealSense（未检测到 SDK）"),
+                              QStringLiteral("no-sdk"));
+    }
     const int idx = cameraCombo_->findText(previous);
     if (idx >= 0) {
         cameraCombo_->setCurrentIndex(idx);
     }
-    logMessage(QStringLiteral("[Camera] 刷新设备：%1 个").arg(cameraCombo_->count()));
+    logMessage(QStringLiteral("[Camera] 刷新设备：UVC 摄像头 %1 个，RealSense %2")
+                   .arg(names.size())
+                   .arg(RealSenseController::sdkAvailable()
+                            ? QStringLiteral("就绪")
+                            : QStringLiteral("未检测到 SDK")));
+}
+
+bool LiteMainWindow::startRealSense()
+{
+    if (!cameraSync_ || !realSense_) {
+        return false;
+    }
+    // 先把缓冲切成外部源模式，再启动 SDK 线程 —— 反过来的话，SDK 首帧会
+    // 在 startExternal 之前到达而被丢掉。
+    const QString fmt = QStringLiteral("RealSense RGB8 640x480@30 + Z16 深度");
+    cameraSync_->stop();
+    cameraSync_->startExternal(fmt);
+    realSenseMode_ = true;
+    saveDepthCheck_->setEnabled(true);
+    lastDepthImage_ = QImage();
+    lastDepthTsMs_ = 0;
+    lastPaintedDepthTsMs_ = 0;
+    depthQueue_.clear();
+    if (!realSense_->start(640, 480, 30)) {
+        cameraSync_->stop();
+        realSenseMode_ = false;
+        saveDepthCheck_->setEnabled(false);
+        return false;
+    }
+    return true;
+}
+
+void LiteMainWindow::stopVideoSource()
+{
+    if (realSense_) {
+        realSense_->stop();
+    }
+    if (cameraSync_) {
+        cameraSync_->stop();
+    }
+    realSenseMode_ = false;
+    depthQueue_.clear();
+    if (saveDepthCheck_) {
+        saveDepthCheck_->setEnabled(false);
+    }
+    cameraButton_->setText(QStringLiteral("打开摄像头"));
+    cameraStatusLabel_->setText(QStringLiteral("Cam: 未开启"));
+    lastCamImage_ = QImage();
+    lastPaintedCamTsMs_ = 0;
+    lastCamFrames_ = 0;
+    hasCamOffset_ = false;
+    lastDepthImage_ = QImage();
+    lastDepthTsMs_ = 0;
+    lastPaintedDepthTsMs_ = 0;
+    videoLabel_->setPixmap(QPixmap());
+    videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
+    if (depthLabel_) {
+        depthLabel_->setPixmap(QPixmap());
+        depthLabel_->setText(QStringLiteral("深度图（选择 RealSense 视频源）"));
+    }
+}
+
+void LiteMainWindow::onRealSenseFrame(const RealSenseFrame &frame)
+{
+    if (!realSenseMode_ || !cameraSync_) {
+        return;
+    }
+    lastDepthImage_ = frame.depthPreview;
+    lastDepthTsMs_ = frame.rgbTsMs;
+    lastRsCenterM_ = frame.centerDistanceM;
+    lastDepthOffsetMs_ = frame.depthTsMs - frame.rgbTsMs;
+
+    // RGB 走与普通摄像头完全相同的缓冲 / 最近邻 / AVI 管线
+    cameraSync_->submitExternalFrame(frame.rgbTsMs, frame.rgb);
+
+    // 深度原始数据先按时间戳压进小队列，等这一帧的 JPEG 编码完成
+    // （recordFrameReady）时再成对投递写线程，帧号才不会错开。
+    if (frame.depthValid && recorder_ && recorder_->isRecording()
+        && saveDepthCheck_ && saveDepthCheck_->isChecked()
+        && saveVideoCheck_ && saveVideoCheck_->isChecked()) {
+        DepthPayload d;
+        d.rgbTsMs = frame.rgbTsMs;
+        d.depthTsMs = frame.depthTsMs;
+        d.width = frame.depthWidth;
+        d.height = frame.depthHeight;
+        d.depthScale = frame.depthScale;
+        d.z16 = frame.depthZ16;
+        depthQueue_.enqueue(d);
+        while (depthQueue_.size() > 12) {
+            depthQueue_.dequeue();
+        }
+    }
 }
 
 void LiteMainWindow::onCameraStartClicked()
 {
-    if (!cameraSync_) {
+    if (!cameraSync_ || !realSense_) {
         return;
     }
     if (cameraSync_->isRunning()) {
-        cameraSync_->stop();
-        cameraButton_->setText(QStringLiteral("打开摄像头"));
-        cameraStatusLabel_->setText(QStringLiteral("Cam: 未开启"));
-        lastCamImage_ = QImage();
-        lastPaintedCamTsMs_ = 0;
-        lastCamFrames_ = 0;
-        hasCamOffset_ = false;
-        videoLabel_->setPixmap(QPixmap());
-        videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
+        stopVideoSource();
         logMessage(QStringLiteral("[Camera] 已关闭"));
         return;
     }
-    // 下拉框的文本就是（去重后的）设备描述，索引按当前顺序对应
-    if (!cameraSync_->start(cameraCombo_->currentIndex())) {
+    const QString source = cameraCombo_->currentData().toString();
+    if (source == QStringLiteral("no-sdk")) {
+        QMessageBox::information(this, QStringLiteral("未检测到 RealSense SDK"),
+                                 QStringLiteral("%1\n\n"
+                                     "请安装 Intel RealSense SDK 2.0，或把 realsense2.dll "
+                                     "放到程序目录 / 用 RADAR_REALSENSE_DLL 指定路径。")
+                                     .arg(RealSenseController::sdkStatusText()));
+        return;
+    }
+
+    bool ok = false;
+    if (source == QStringLiteral("realsense")) {
+        ok = startRealSense();
+    } else {
+        ok = cameraSync_->start(cameraCombo_->currentData().toInt());
+        realSenseMode_ = false;
+        saveDepthCheck_->setEnabled(false);
+    }
+    if (!ok) {
         cameraStatusLabel_->setText(QStringLiteral("Cam: 打开失败"));
         return;
     }
@@ -1029,9 +1346,12 @@ void LiteMainWindow::onCameraStartClicked()
     lastPaintedCamTsMs_ = 0;
     lastCamFrames_ = 0;
     hasCamOffset_ = false;
+    lastDepthTsMs_ = 0;
+    lastPaintedDepthTsMs_ = 0;
     cameraButton_->setText(QStringLiteral("关闭摄像头"));
-    cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(cameraSync_->activeFormatText()));
-    logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(cameraSync_->activeFormatText()));
+    const QString fmt = cameraSync_->activeFormatText();
+    cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(fmt));
+    logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(fmt));
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,6 +1419,14 @@ void LiteMainWindow::onRecordClicked()
     // 若按雷达帧抽帧（~15.8fps），播放器多半按 30fps 播，5 秒录像会被播成
     // 2.6 秒的快放——这就是"视频里动作时刻对不上"的直接原因。
     opt.videoFromCameraFrames = opt.saveVideo;
+    // 深度帧号 = camera.avi 帧号，所以深度必须与视频一起保存；
+    // 界面上勾「保存深度」时会自动勾上「保存视频」，这里再兜一次底。
+    opt.saveDepth = realSenseMode_ && realSense_ && realSense_->isRunning()
+                    && saveDepthCheck_->isChecked() && opt.saveVideo;
+    if (saveDepthCheck_->isChecked() && realSenseMode_ && !opt.saveDepth) {
+        logMessage(QStringLiteral("[采集] 注意：本次不满足「RealSense 已运行 + 保存视频」，"
+                                  "不写深度序列"));
+    }
 
     if (!opt.saveVideo && !opt.saveRadar) {
         QMessageBox::information(this, QStringLiteral("无可保存内容"),
@@ -1300,12 +1628,23 @@ void LiteMainWindow::paintVideo()
                                        Qt::FastTransformation));
 }
 
+void LiteMainWindow::paintDepth()
+{
+    if (lastDepthImage_.isNull() || !depthLabel_) {
+        return;
+    }
+    depthLabel_->setPixmap(QPixmap::fromImage(lastDepthImage_)
+                               .scaled(depthLabel_->size(), Qt::KeepAspectRatio,
+                                       Qt::FastTransformation));
+}
+
 void LiteMainWindow::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event);
     // 缩放后旧 pixmap 会被拉伸得模糊，用缓存的最后一帧按新尺寸重画
     paintRd();
     paintVideo();
+    paintDepth();
 }
 
 void LiteMainWindow::updateStatus()
@@ -1355,6 +1694,15 @@ void LiteMainWindow::updateCameraStatus()
         text += QStringLiteral(" | 落盘对齐 %1%2 ms")
                     .arg(lastCamOffsetMs_ >= 0 ? QStringLiteral("+") : QString())
                     .arg(lastCamOffsetMs_);
+    }
+    if (realSenseMode_ && realSense_) {
+        // 两路 sensor 曝光独立：这个差值用来判断「同一次 frameset 里的深度
+        // 是不是真的与 RGB 同刻」，正常在零附近抖动；持续几十毫秒说明驱动
+        // 在复用上一帧深度，深度数据要按各自时间戳使用。
+        text += QStringLiteral(" | 深度中心 %1 m | RGB/深度时差 %2 ms | SDK帧 %3")
+                    .arg(lastRsCenterM_, 0, 'f', 2)
+                    .arg(lastDepthOffsetMs_)
+                    .arg(realSense_->framesReceived());
     }
     cameraStatusLabel_->setText(text);
 

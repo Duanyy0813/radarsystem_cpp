@@ -92,6 +92,9 @@ add_executable(RadarSystemLite
     src/ParseWorker.cpp
     src/CameraSync.h
     src/CameraSync.cpp
+    src/RealSenseApi.h
+    src/RealSenseController.h
+    src/RealSenseController.cpp
     src/RecordingManager.h
     src/RecordingManager.cpp
     src/CountdownAnnouncer.h

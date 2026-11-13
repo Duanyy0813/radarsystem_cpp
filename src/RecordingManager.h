@@ -98,6 +98,10 @@ struct RecordSaveOptions
     // 后者才是"忠实录像"：帧率与真实时间一致，任何播放器按 30fps 播也不会变快；
     // frames.csv 的 camFrameIdx 仍指向该雷达帧对应的视频帧序号。
     bool videoFromCameraFrames = false;
+    // RealSense 深度原始序列（depth_u16.raw + depth_frames.csv）。
+    // 只有外部视频源真正有深度帧时才会写文件；普通 USB 摄像头勾了也不会产出。
+    // 必须与 saveVideo 一起开：深度帧号就是 camera.avi 的帧号。
+    bool saveDepth = false;
 };
 
 // 写线程工作对象：JPEG 追加与 JSONL 写入都串行在这里，
@@ -117,6 +121,11 @@ public slots:
     // 相机帧流式落盘（videoFromCameraFrames 模式）。按到达顺序追加进 camera.avi，
     // 视频帧率因此等于相机帧率，与真实时间 1:1。
     void saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
+    // 深度帧：与 saveCameraFrame 成对调用（同一个 RGB 帧）。懒创建文件，
+    // 没收到过深度帧就不会留下空文件。frameIdx 直接取 camera.avi 当前帧号，
+    // 保证「按视频帧号找深度」不需要再猜偏移量。
+    void saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs, int width, int height,
+                        double depthScale, const QByteArray &z16);
     // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
     // 主线程不做任何文件 IO —— 慢盘上原来每几 KB 一次 write 足以卡住界面。
     // 字节不直接落盘：先过整帧切片（见 RawFrameSlice.h），只有完整帧写进
@@ -140,6 +149,8 @@ private:
     QFile rawFile_;      // 串口原始字节（本质检流，字节序与到达顺序一致）
     QFile framesCsv_;
     QFile pointsJsonl_;
+    QFile depthFile_;    // depth_u16.raw：uint16 小端、行主序、逐帧连续追加
+    QFile depthCsv_;     // depth_frames.csv：帧号/时间戳/字节偏移索引
     MjpegAviWriter video_;
     bool savePoints_ = true;
     bool saveVideo_ = true;
@@ -153,6 +164,13 @@ private:
     int rawFlushMb_ = 0;   // 已落盘 MB 数，跨过 1 MB 边界时 flush 一次
     int skippedBundles_ = 0; // 没有对应 raw 完整帧、因此没写 csv 的帧数
     bool firstFrameAnnounced_ = false;
+    // 深度序列统计（收尾写进 metadata）
+    int depthFrames_ = 0;
+    qint64 depthBytes_ = 0;
+    int depthWidth_ = 0;
+    int depthHeight_ = 0;
+    double depthScale_ = 0.0;
+    qint64 maxDepthOffsetMs_ = 0; // RGB 帧与配对深度帧的最大时间差
 };
 
 // 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
@@ -163,7 +181,9 @@ private:
 //   frames.csv             每帧索引、时间戳、视频对齐偏差、点数（一行一帧）
 //   points.jsonl           点云（一行 = 一帧的点云，JSON Lines）
 //   camera.avi             全部视频帧合成的 MJPEG AVI（相机未开则无此文件）
-//   metadata.json          采集元信息（含视频格式说明）
+//   depth_u16.raw          RealSense 深度原始序列（uint16 小端，逐帧连续）
+//   depth_frames.csv       深度帧索引：视频帧号、RGB/深度时间戳、字节偏移
+//   metadata.json          采集元信息（含视频与深度格式说明）
 //
 // 帧关联：ProcessingWorker 对每帧先后发 pointCloudReady（点云）和
 // frameProcessed（结果 + 时间戳）。两者用相同时间戳，管理器按时间戳把点云
@@ -207,6 +227,10 @@ public slots:
     // 相机帧流（videoFromCameraFrames 模式）：每帧都写进 camera.avi。
     // 与雷达帧解耦——视频不再等雷达帧，帧率 = 相机帧率。
     void onCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
+    // RealSense 深度帧（与 onCameraFrame 成对、同一次 RGB 帧回调里先后调用）。
+    // 两个信号都在主线程发出、投递到同一个写线程，FIFO 保证帧号严格对齐。
+    void onDepthFrame(qint64 rgbTsMs, qint64 depthTsMs, int width, int height,
+                      double depthScale, const QByteArray &z16);
 
 signals:
     void recordingFinished(const QString &dirPath, int framesSaved, qint64 rawBytes);
@@ -218,6 +242,8 @@ signals:
     void firstFrameSaved(qint64 epochMs, qint64 radarTsMs, bool withVideo);
     void bundleReady(const RecordBundle &bundle); // 内部：主线程 -> 写线程
     void cameraFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
+    void depthFrameReady(qint64 rgbTsMs, qint64 depthTsMs, int width, int height,
+                         double depthScale, const QByteArray &z16);
     void rawBytesReady(const QByteArray &data);   // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 

@@ -31,6 +31,9 @@ class CameraFrameConverter : public QObject
 public slots:
     // frame 拷贝是浅拷贝（引用共享），跨线程传帧代价可忽略
     void convert(const QVideoFrame &frame, qint64 tsMs);
+    // 外部视频源（RealSense）直接送 QImage 进来，走同一套「预览缩放 + 录制
+    // JPEG 编码」管线，保证 camera.avi、frames.csv 的语义与普通摄像头一致。
+    void encode(qint64 tsMs, const QImage &image);
 
 public:
     // 是否处于录制状态。只有录制才需要原始分辨率 JPEG（合成 MJPEG AVI 用），
@@ -43,6 +46,7 @@ signals:
                    const QByteArray &jpeg, const QSize &imageSize);
 
 private:
+    void process(qint64 tsMs, const QImage &img);
     std::atomic<bool> recordMode_{false};
 
     // 预览缩放节流。1080p→640 的平滑缩放每帧要几毫秒，而界面按 30 Hz 取最新帧；
@@ -85,6 +89,13 @@ public:
 
     // 打开指定索引的摄像头（优先 1920x1080@30fps 格式）；失败返回 false 并发 cameraError
     bool start(int deviceIndex);
+    // 切换成「外部视频源」模式：不创建 QCamera，由 RealSenseController 通过
+    // submitExternalFrame 把 RGB 帧送进来。转换线程、缓冲、最近邻匹配、
+    // recordFrameReady 全部与摄像头模式共用，采集落盘格式完全一致。
+    bool startExternal(const QString &formatText);
+    // 外部源每帧调用一次（主线程）。tsMs 必须是墙钟毫秒，且已与雷达帧同源。
+    void submitExternalFrame(qint64 tsMs, const QImage &image);
+    bool externalMode() const { return externalMode_; }
     void stop();
     bool isRunning() const;
 
@@ -152,6 +163,7 @@ signals:
     void recordFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 内部：主线程 -> 转换线程
     void convertRequested(const QVideoFrame &frame, qint64 tsMs);
+    void encodeRequested(qint64 tsMs, const QImage &image);
 
 private slots:
     void onVideoFrame(const QVideoFrame &frame);
@@ -159,6 +171,7 @@ private slots:
                      const QByteArray &jpeg, const QSize &imageSize);
 
 private:
+    void startConverter();
     void pruneLocked();
     qint64 frameIntervalLocked() const;
 
@@ -186,6 +199,8 @@ private:
     std::atomic<int> pending_{0}; // 已投递未完成转换的帧数（积压控制）
     qint64 droppedByBacklog_ = 0; // 因积压丢弃的帧数
     QString activeFormatText_;
+    // 外部视频源模式（RealSense）：无 QCamera，但仍跑转换线程、仍用同一缓冲
+    bool externalMode_ = false;
 
     // 缓冲上限：按时间（秒）与数量双重限制
     static constexpr qint64 kMaxAgeMs = 5000;

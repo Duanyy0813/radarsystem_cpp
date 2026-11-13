@@ -9,7 +9,10 @@
 1. 串口：Port 选雷达的 COM 口，Baud 默认 256000（对齐官方上位机）→ 点「连接」
 2. 雷达：点「一键雷达配置」，等日志出现「配置下发完成（成功 43 / 失败 0）」，
    随后 RD 谱开始刷新、帧率显示非零
-3. 摄像头：选设备 → 点「打开摄像头」，左侧出现画面
+3. 摄像头：选设备 → 点「打开摄像头」，左侧出现画面。
+   设备下拉框最后一项是「RealSense（RGB + 深度）」：选中后由 Intel RealSense
+   SDK 同时取彩色图和深度图，右侧会多一块伪彩深度画面（近蓝远红）。
+   没装 SDK 时该项会显示「未检测到 SDK」，普通 UVC 摄像头照常可用。
 4. 采集：勾选要保存的内容 → 设置时长 → 点「开始采集」
 
 二、暂停 / 继续雷达
@@ -29,7 +32,12 @@
                     radarTsMs   = 该帧雷达原始数据被主机接收完成的时刻
                     camOffsetMs = 视频帧时刻 − radarTsMs（正常 ±17 ms 以内）
                     camFrameIdx = 该雷达帧对应的视频帧序号（可直接定位画面）
-  metadata.json     本次采集的元信息（含实际保存了哪些内容）
+  depth_u16.raw     RealSense 原始深度序列（勾「保存深度」且选了 RealSense 才有）
+                    uint16 小端、行主序，逐帧连续追加，一帧 = 宽×高×2 字节；
+                    米 = 像素值 × depthScale（D435i 通常 0.001）
+  depth_frames.csv  深度帧索引：frameIdx（= camera.avi 帧号）、RGB/深度各自的
+                    墙钟时间戳、两者差值、宽高、depthScale、byteOffset、帧字节数
+  metadata.json     本次采集的元信息（含实际保存了哪些内容；depth 段给深度格式）
 
 frames.csv 与 raw_serial.dat 逐帧一一对应：按 frames.csv 的第 N 行，就能在
 raw_serial.dat 里找到第 N 个完整帧。录制起点和终点几乎必然落在某一帧的传输
@@ -47,8 +55,9 @@ rawTrimmedBytes / rawTrimmedFrames，写进去的完整帧数记在 rawSerialFra
     python tools\check_capture.py captures\capture_xxx
 
 它逐包扫一遍 raw_serial.dat，把 csv 行数、帧号连续性、视频帧号、对齐偏差、
-帧完整性（只允许完整帧、首尾不许有游离字节）和 metadata 的整帧统计全对一遍账，
-最后给「全部正常」或具体告警。
+帧完整性（只允许完整帧、首尾不许有游离字节）和 metadata 的整帧统计全对一遍账；
+有深度产物时还会核对 depth_frames.csv 的帧号/字节偏移、raw 文件大小、
+与 camera.avi 帧数是否相等、深度值是否非全零。最后给「全部正常」或具体告警。
 
 四、语音播报
 ------------
@@ -241,3 +250,48 @@ FFmpeg，删掉那个插件就自动回退到 WMF。
     线材、增加光照再试。很多 USB 摄像头不开 MJPG 只能到 1080p@5fps。
   · 再看预览延迟是否随时间上涨。上涨说明有队列在堆积，把日志（logs\）
     发给开发，里面每帧的对齐偏移与转换积压都会记录下来。
+
+
+
+十三、RealSense 深度图与 RGB
+----------------------------
+「摄像头」下拉框最后一项是 RealSense。选中后点「打开摄像头」，程序会通过
+Intel RealSense SDK 2.0 同时打开两路流：
+
+    RGB8  640x480 @ 30fps   原来的「视频」面板，并照常写进 camera.avi
+    Z16   640x480 @ 30fps   新增的「深度图」面板（伪彩，近蓝远红，量程 3 m；
+                             深灰=无回波/无效值），同时保存原始 uint16 序列
+
+RGB 走的是与普通摄像头完全相同的缓冲、最近邻匹配与落盘链路，所以
+frames.csv 的 camOffsetMs / camFrameIdx 含义不变，雷达帧对齐方式不变。
+SDK 在 Windows 上给的帧时间戳本身就是系统墙钟（Unix 毫秒），与雷达帧的
+QDateTime 同源，不需要再做时钟拟合；实测 RGB 与深度两路时间差约 ±1 ms。
+
+采集时勾选「保存深度」（勾它会自动勾上「保存视频」）会多出两个文件：
+
+    depth_u16.raw       逐帧连续追加，第 N 帧从 depth_frames.csv 的
+                        byteOffset 开始，长度 640×480×2 = 614400 字节；
+                        米 = 像素值 × depthScale
+    depth_frames.csv    frameIdx 就是 camera.avi 的帧序号，按这个号能直接
+                        找到同一时刻的彩色画面和深度数据
+
+深度是 16 位原始值，不是伪彩图片 —— 伪彩只用于屏幕显示，落盘不损失精度。
+数据量不小：640x480@30 约 18 MB/s，10 秒约 180 MB，磁盘留够空间。
+没有选 RealSense 时「保存深度」是灰的，普通 UVC 摄像头不会产出这两个文件。
+
+程序不静态链接 SDK：运行时按「程序目录 → RADAR_REALSENSE_DLL → 用户文档下的
+RealSense SDK 2.0 → Program Files → 系统 PATH」的顺序找 realsense2.dll，用
+LoadLibrary + GetProcAddress 调用纯 C 接口。这样没装 SDK 的机器也能照常运行
+（只是下拉框显示「未检测到 SDK」，普通摄像头不受影响），也避开了 MSVC 版 SDK
+与 MinGW 程序 CRT 不兼容的问题。发布包 bin\ 里已自带一份 realsense2.dll。
+
+状态栏在 RealSense 模式下会多出「深度中心 x.xx m」（画面中心区域距离）、
+「RGB/深度时差 N ms」和 SDK 累计帧数。时差若长期是几十毫秒，说明驱动在
+复用上一帧深度，此时应以 depth_frames.csv 里各自的时间戳为准。
+
+真机自检（需要插着 RealSense，不需要雷达和串口）：
+
+    RadarSystemLite.exe --rs-selftest 3 > rs_selftest.log 2>&1
+
+它会录 3 秒并核对 camera.avi 帧数、depth_u16.raw 字节数、depth_frames.csv
+帧号/字节偏移连续性、深度值非全零，最后打印 PASS 或 FAIL。
