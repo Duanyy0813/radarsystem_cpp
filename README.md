@@ -425,6 +425,16 @@ FIFO 保证 `depth_frames.csv` 的 `frameIdx` 严格等于 `camera.avi` 帧号�
 回放 10 MB/s，走同一套解析/RD 路径）：主机侧完全跟得上，相机稳在 15/15、
 积压 0、预览延迟 50 ms —— 瓶颈确认在 USB，不在代码。
 
+本机拓扑（`Get-PnpDeviceProperty DEVPKEY_Device_Parent` 逐级上溯）：
+
+    RealSense D435i ─┐
+                     ├─ 通用 USB 集线器 (Genesys GL850, 05E3:0610) ─ USB3 根集线器 ─ xHCI
+    雷达串口 COM10 ──┘
+
+两者挂在**同一个 USB 2.0 集线器**下，共享那一条 480 Mbps；相机 30fps 已经
+吃满它，雷达再推数据必然互相挤。把相机直插主板 USB3 口（不经过这个集线器）
+即可恢复 30fps，串口继续用集线器也够。
+
 处理方式（`RealSenseController`）：
 
 - 启动时读 `RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR`，是 USB2 就把双流降到 15fps

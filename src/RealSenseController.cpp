@@ -192,9 +192,10 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     if (usb2 && fps > 15) {
         runFps = 15;
         emit info(QStringLiteral(
-            "[RealSense] 相机协商在 USB %1（不是 USB3）：双流 %2fps 已超出这条链路的"
-            "可用带宽，和雷达串口同时工作会互相抢带宽。本次自动降到 %3fps"
-            "（如需 %2fps，请把相机换到 USB3 口并用 USB3 数据线）")
+            "[RealSense] 相机协商在 USB %1（不是 USB3）：双流 %2fps 已吃满这条链路"
+            "（≈46 MB/s），和雷达串口同时工作会互相抢带宽。本次自动降到 %3fps。"
+            "要恢复 %2fps：把相机直插主板 USB3 口（蓝色，不要经过 USB 集线器），"
+            "并用 USB3 数据线")
                       .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
                       .arg(fps)
                       .arg(runFps));
@@ -290,9 +291,10 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                         stallWarned = true;
                         emit info(QStringLiteral(
                             "[RealSense] 相机实际只出 %1 fps（标称 %2）：这条 USB 链路"
-                            "喂不动当前档位。相机若插在 USB2 口，请换到 USB3 口并用"
-                            "USB3 线；若是 USB3，检查是否还有其它大流量设备（雷达"
-                            "串口、U 盘、扩展坞）与它共用同一个 USB 控制器")
+                            "喂不动当前档位。相机若插在 USB2 口，请直插主板 USB3 口"
+                            "（不要经过 USB 集线器）并用 USB3 线；若已经是 USB3，检查"
+                            "是否有其它大流量设备（雷达串口、U 盘、扩展坞）与它共用"
+                            "同一个 USB 集线器/控制器")
                                       .arg(fpsNow, 0, 'f', 1)
                                       .arg(runFps));
                     }
