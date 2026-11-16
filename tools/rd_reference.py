@@ -58,7 +58,7 @@ def hann(n):
     return (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n) / n)).astype(np.float32)
 
 
-def rd_of_frame(cube, loops, tx):
+def rd_of_frame(cube, loops, tx, mti=True):
     """按标准链路算 (range, doppler) 功率图，返回 (n, loops)。"""
     chirps, rx, n = cube.shape
     wf = hann(n)                                   # 1. 快时间窗
@@ -71,9 +71,11 @@ def rd_of_frame(cube, loops, tx):
     for t in range(tx):
         slow = x[t::tx, :, :][:loops]              # (loops, rx, n)
         slow = slow * ws[:, None, None]
-        dop = np.fft.fft(slow, axis=0)             # 4. dopplerFFT
-        dop = np.fft.fftshift(dop, axes=0)         # 5. fftshift
-        acc += np.sum(np.abs(dop) ** 2, axis=1).T   # 6. 通道非相干累加 → (range, doppler)
+        if mti:                                    # 4. 脉冲维均值 MTI（加窗之后、FFT 之前）
+            slow = slow - np.mean(slow, axis=0, keepdims=True)
+        dop = np.fft.fft(slow, axis=0)             # 5. dopplerFFT
+        dop = np.fft.fftshift(dop, axes=0)         # 6. fftshift
+        acc += np.sum(np.abs(dop) ** 2, axis=1).T   # 7. 通道非相干累加 → (range, doppler)
     return acc
 
 
@@ -109,6 +111,8 @@ def main():
     ap.add_argument("--dump", default="", help="把这一帧的功率图存成 .npy 便于与 C++ 对照")
     ap.add_argument("--compare", default="",
                     help="与 C++ 导出的 IWR_RD_RAW 文件逐格比对（float32, 头部 n,loops）")
+    ap.add_argument("--no-mti", action="store_true",
+                    help="不做脉冲维均值 MTI（程序默认做，只在对照时用）")
     args = ap.parse_args()
 
     meta = load_meta(args.session)
@@ -127,7 +131,7 @@ def main():
     with open(path, "rb") as fp:
         for k in range(args.frame, min(args.frame + args.frames, total)):
             cube = read_frame(fp, k, n, rx, loops * tx)
-            acc = rd_of_frame(cube, loops, tx)
+            acc = rd_of_frame(cube, loops, tx, mti=not args.no_mti)
             rb, db, snr = peak_of(acc)
             v = (db - loops // 2) * (2.0 * float(meta["maxVelocityMps"]) / loops)
             print("帧 %3d  峰值 range=%3d  doppler=%2d (零速=%d)  v=%+6.2f m/s  SNR=%5.1f dB"
