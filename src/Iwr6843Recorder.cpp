@@ -2,7 +2,6 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QJsonDocument>
 #include <QTextStream>
 
 #include "AppPaths.h"
@@ -37,17 +36,8 @@ bool Iwr6843Writer::openFiles(const QString &dirPath, const Iwr6843Params &param
         return false;
     }
 
-    // 帧号 = ti.bin 里的帧序（0 起、连续），offsetMs = tsMs - t0（四路共同时基）。
-    // byteOffset 是该帧在 bin 里的起始字节，用来「按第 i 行直接定位第 i 帧」。
-    csv_.setFileName(dir.filePath(QStringLiteral("ti_timestamps.csv")));
-    if (!csv_.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-        emit ioError(QStringLiteral("打不开 ti_timestamps.csv：%1").arg(csv_.errorString()));
-        return false;
-    }
-    QTextStream out(&csv_);
-    out << "frameIdx,tsMs,offsetMs,byteOffset,bytes,dcaPackets,gapFilled\n";
-    out.flush();
-
+    // 独立落盘也只留数据文件 ti.bin：不再写 ti_timestamps.csv / ti_metadata.json。
+    // 帧号 = 文件里的帧序（定长帧，第 i 帧从 i*frameBytes 开始），无需单独时间戳表。
     if (saveRaw_) {
         raw_.setFileName(dir.filePath(QStringLiteral("ti.bin")));
         if (!raw_.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -62,25 +52,15 @@ bool Iwr6843Writer::openFiles(const QString &dirPath, const Iwr6843Params &param
 void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
                               bool gapFilled)
 {
-    if (!csv_.isOpen()) {
+    Q_UNUSED(packetsInFrame);
+    if (!saveRaw_ || !raw_.isOpen()) {
         return;
     }
-    const qint64 offset = bytes_;
-    if (saveRaw_ && raw_.isOpen()) {
-        const qint64 w = raw_.write(frame);
-        if (w != frame.size()) {
-            emit ioError(QStringLiteral("写 ti.bin 失败：%1").arg(raw_.errorString()));
-        }
+    const qint64 w = raw_.write(frame);
+    if (w != frame.size()) {
+        emit ioError(QStringLiteral("写 ti.bin 失败：%1").arg(raw_.errorString()));
     }
-    {
-        // gapFilled=1：这一帧组装时补过零（UDP 丢包被填平），字节位置仍然对齐，
-        // 但相位已经不连续，离线处理时要跳过它（RD 那边就是这么做的）
-        QTextStream out(&csv_);
-        out << frames_ << ',' << tsMs << ','
-            << (sessionStartMs_ > 0 ? tsMs - sessionStartMs_ : 0) << ',' << offset << ','
-            << frame.size() << ',' << packetsInFrame << ',' << (gapFilled ? 1 : 0) << '\n';
-    }
-    // 独立落盘时这份 csv 就是这一路唯一的时间记录（会话模式不走这里）
+    // gapFilled=1 的坏帧仍写入以保持帧号连续（离线处理按 RD 侧剔除）。
     ++frames_;
     if (frames_ == 1) {
         firstTsMs_ = tsMs;
@@ -92,10 +72,7 @@ void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packets
     bytes_ += frame.size();
     sinceFlush_ += frame.size();
     if (sinceFlush_ >= 4 * 1024 * 1024) {
-        if (raw_.isOpen()) {
-            raw_.flush();
-        }
-        csv_.flush();
+        raw_.flush();
         sinceFlush_ = 0;
     }
     emit frameWritten(frames_, bytes_);
@@ -103,51 +80,25 @@ void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packets
 
 void Iwr6843Writer::closeFiles(const QJsonObject &meta)
 {
+    Q_UNUSED(meta);
     if (raw_.isOpen()) {
         raw_.flush();
         raw_.close();
     }
-    if (csv_.isOpen()) {
-        csv_.flush();
-        csv_.close();
-    }
     if (dirPath_.isEmpty()) {
         return;
     }
-
-    QJsonObject m = meta;
-    m["frames"] = frames_;
-    m["adcBytes"] = double(bytes_);
-    m["frameBytes"] = double(params_.frameBytes());
-    m["gapFilledFrames"] = gapFrames_;
-    m["firstTsMs"] = double(firstTsMs_);
-    m["lastTsMs"] = double(lastTsMs_);
-    if (sessionStartMs_ > 0) {
-        m["sessionStartMs"] = double(sessionStartMs_);
-        m["firstOffsetMs"] = double(firstTsMs_ - sessionStartMs_);
-        m["lastOffsetMs"] = double(lastTsMs_ - sessionStartMs_);
-    }
-    // durationSec / measuredFps 按首末帧时间戳算：中间夹着对齐、收尾（RECORD_STOP）
-    // 的耗时，用「开录→关文件」会把帧率算低（实测 20 fps 的流报成 17.7）
+    // 帧率/丢包仍写进日志（exe 目录），采集目录里只有 ti.bin 一个数据文件。
     const qint64 spanMs = (frames_ > 1) ? (lastTsMs_ - firstTsMs_) : 0;
-    m["durationSec"] = double(spanMs) / 1000.0;
-    m["wallSec"] = double(QDateTime::currentMSecsSinceEpoch() - startedAtMs_) / 1000.0;
-    m["savedAt"] = QDateTime::currentDateTime().toString(Qt::ISODate);
-    if (frames_ > 1 && spanMs > 0) {
-        m["measuredFps"] = double(frames_ - 1) * 1000.0 / double(spanMs);
-    }
-    m["rawLayout"] = QStringLiteral(
-        "ti.bin 每帧 %1 字节；每复采样点 4 B（I/Q int16 小端），"
-        "8 B 一组 = I0 I1 Q0 Q1；样本排列 chirp -> RX -> sample；"
-        "做距离谱时虚部需取反（硬件 Q 符号相反）。"
-        "gapFilled=1 的行是丢包补零的坏帧，离线处理请跳过")
-                           .arg(params_.frameBytes());
-
-    QFile metaFile(QDir(dirPath_).filePath(QStringLiteral("ti_metadata.json")));
-    if (metaFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        metaFile.write(QJsonDocument(m).toJson(QJsonDocument::Indented));
-        metaFile.close();
-    }
+    qInfo().noquote() << QStringLiteral("[IWR6843] 独立落盘收尾：目录=%1 %2帧/%3B "
+                                        "每帧%4B 补零坏帧%5 实测%6fps")
+                             .arg(dirPath_)
+                             .arg(frames_)
+                             .arg(bytes_)
+                             .arg(params_.frameBytes())
+                             .arg(gapFrames_)
+                             .arg(spanMs > 0 ? double(frames_ - 1) * 1000.0 / spanMs : 0.0,
+                                  0, 'f', 2);
     emit closed(dirPath_, frames_, bytes_);
     dirPath_.clear();
 }
@@ -217,7 +168,7 @@ bool Iwr6843Recorder::startSession(const QString &dirPath, qint64 sessionStartMs
     }
     Q_UNUSED(sessionStartMs);
     // 会话模式下本类不建任何文件：ti.bin 由会话写线程在对齐后统一写，
-    // ti_metadata.json 也是那边按四路共同时基生成，这里只负责把帧递过去。
+    // 会话时钟由写线程按四路共同时基统一处理，这里只负责把帧递过去。
     dirPath_ = dirPath;
     sessionFrames_.store(0, std::memory_order_relaxed);
     sessionBytes_.store(0, std::memory_order_relaxed);
@@ -283,7 +234,7 @@ void Iwr6843Recorder::finish(const QJsonObject &meta)
     if (sessionSink_) {
         // 会话模式：文件由会话写线程持有，它会在自己的收尾里把剩余对齐单元
         // 写完再关 ti.bin。这里回报的是「收到了多少帧」，不是「写成多少帧」——
-        // 写成多少看会话目录的 metadata.json（tiRadar.frames）。
+        // 会话模式下本类不持有文件，帧数由会话写线程统计。
         emit finished(dirPath_, sessionFrames_.load(std::memory_order_relaxed),
                       sessionBytes_.load(std::memory_order_relaxed));
         return;

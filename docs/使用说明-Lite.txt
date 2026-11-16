@@ -47,12 +47,12 @@
                          第 i 帧从字节偏移 i×frameBytes 开始
   ti.bin                 ④ TI IWR6843 原始 ADC，每帧 393216 字节、无文件头，
                          第 i 帧从字节偏移 i×frameBytes 开始
-  ti_metadata.json       ④ TI 波形参数、派生指标、帧数、实测帧率、坏帧数
   sync.csv               唯一的时间记录：一行 = 一个对齐单元，也就是四个数据文件
                          共同的第 i 帧；未启用的通道两列留空
-  session.json           会话清单：t0（采集窗口起点的墙钟 ms）、时长，以及上面
-                         这些文件名与各路是否启用
-  metadata.json          总统计：实际保存了哪些内容、对齐抽稀了多少、格式说明
+
+采集目录里**只有上面的数据文件和 sync.csv**，不再写 metadata.json / session.json /
+ti_metadata.json 或任何逐模态时间戳表。t0（采集窗口起点的墙钟 ms）可以由任意一行的
+tsMs − offsetMs 反推，不必再找单独的会话清单。
 
 四个数据文件的帧数**严格相等**，都等于 sync.csv 的行数；找某一时刻的四路数据，
 直接用行号 i 当帧号去各文件取，不用再查各路自己的时间戳表。
@@ -64,20 +64,13 @@
   · 其余各路取采集时刻离该单元最近的一帧。只有所有启用通道都配上的组才写盘；
     配不上（断流、掉帧或时间差超过「两路各半帧 + 1 ms」容差）的整组丢弃。
   · 因此快通道的帧会被抽稀：视频 30→12.5 fps、深度 30→12.5、TI 20→12.5。
-    各路原始帧数与抽稀数见 metadata.json 的 align.sourceFrames /
-    align.framesDecimated，锚切换次数见 align.anchorSwitches。
-
-华为那一路的残帧处理：录制起点和终点几乎必然落在某一帧的传输中途，那一帧的
-串口字节只有一部分在采集窗口内（chirp 数凑不满 3072），既不能回放也会让后面
-所有帧整体错开一格。落盘前按 frameNum 切帧，只把完整且配上的帧写进 huawei.dat，
-首尾残帧连同游离字节一并剔除；剔除量记在 rawTrimmedBytes / rawTrimmedFrames，
-切出的完整帧数记在 huaweiSourceFrames，最终写出的帧数记在 huaweiFrames（= 行数）。
+    落盘的每一帧都是配上的那一帧；没配上的直接丢弃，不在目录里留痕迹。
 
 sync.csv 的列（一行 = 一个对齐单元 = 四个文件共同的帧号 i）：
   pairIdx             对齐单元序号（0 起），与数据文件里的帧号一一对应
   refModality         本会话的基准模态：video / depth / huawei / ti
   tsMs                该对齐单元的采集时刻（主机墙钟 ms）
-  offsetMs            tsMs − t0（t0 就是 session.json 的 t0Ms）
+  offsetMs            tsMs − t0（t0 = 任一行 tsMs − offsetMs）
   videoTsMs / videoErrMs    视频实际用掉的那一帧的时刻 / 误差
   depthTsMs / depthErrMs    深度实际用掉的那一帧的时刻 / 误差
   huaweiTsMs / huaweiErrMs  华为实际用掉的那一帧的时刻 / 误差
@@ -93,12 +86,12 @@ sync.csv 的列（一行 = 一个对齐单元 = 四个文件共同的帧号 i）
 
     python tools\check_capture.py captures\capture_xxx
 
-它逐包扫一遍 huawei.dat，核对帧完整性（只允许完整帧、首尾无游离字节）与
-metadata 的整帧统计；有深度产物时核对 depth.raw 的帧长、文件大小与非零深度；
-有 TI 产物时核对 ti.bin 的帧数、字节数与 ADC 动态范围；最后拿 sync.csv 逐行
-回查：13 列表头、pairIdx 连续、时刻递增、offsetMs 与 *ErrMs/maxAbsErrMs 能否
-回算、四路帧数是否都等于行数，以及有没有遗留的旧时间戳表。结果给「全部正常」
-或具体告警。旧版本（每路一份时间戳表）的目录也还能读。
+它逐包扫一遍 huawei.dat，核对帧完整性（只允许完整帧、首尾无游离字节）；
+有深度产物时核对 depth.raw 的帧长、文件大小与非零深度；有 TI 产物时核对
+ti.bin 的帧数、字节数与 ADC 动态范围；最后拿 sync.csv 逐行回查：13 列表头、
+pairIdx 连续、时刻递增、offsetMs 与 *ErrMs/maxAbsErrMs 能否回算、四路帧数是否
+都等于行数，以及目录里有没有遗留的说明文件/旧时间戳表。结果给「全部正常」
+或具体告警。旧版本（每路一份时间戳表、带 metadata/session）的目录也还能读。
 
 四、语音播报
 ------------
@@ -140,9 +133,9 @@ Windows 媒体框架拿到的帧时间戳（QVideoFrame::startTime），再用�
 不会把数据链路堵住。
 
 关于第一帧：点「开始采集」的瞬间，串口管线里可能已经压着一帧收齐的数据，
-它的采集时刻早于录制窗口起点。这种帧不参与对齐（metadata.json 里
-droppedBeforeWindow 记了丢了几帧），因为摄像头那一刻才刚切进录制模式，
-视频的第一帧必然比它晚一整帧以上——写进去只会得到一条对不上的首行。
+它的采集时刻早于录制窗口起点。这种帧不参与对齐（直接丢弃，不进采集目录），
+因为摄像头那一刻才刚切进录制模式，视频的第一帧必然比它晚一整帧以上——写进去
+只会得到一条对不上的首行。
 
 六、没有雷达时怎么验证
 ----------------------
@@ -157,7 +150,7 @@ droppedBeforeWindow 记了丢了几帧），因为摄像头那一刻才刚切进
 - 摄像头帧率与雷达帧率不同，sync.csv 的 videoErrMs 是每行基准帧与最近视频帧的
   时间偏差，正常在 ±17 ms 以内；配不上的组直接丢弃，不会写进文件（见第五章）。
 - 采集窗口之外的帧（点击瞬间已在串口管线里收齐的那一帧）不参与对齐，
-  所以首行的 tsMs 一定在 metadata.json 的 captureStartMs 之后。
+  所以首行的 tsMs 一定晚于点「开始采集」的时刻。
 
 radarTsMs 是「这一帧的原始数据被电脑接收完成的时刻」，取的是串口那批字节被
 读到的时间，因此它不受处理快慢、界面卡顿影响；精度约为一次串口读取的时长
@@ -181,8 +174,8 @@ radarTsMs 是「这一帧的原始数据被电脑接收完成的时刻」，取�
     + 对齐等待（约 30 ms），正常 60~140 ms；这一段是物理等待，不是程序卡顿；
   · 「该帧雷达时刻相对点击」若为 0~+80 ms，说明录到的第一帧就是点击之后
     的画面；若明显为负，说明录进了点击前的画面。
-同样的三个数也写进 metadata.json：clickToStartMs / startToFirstFrameMs /
-clickToFirstFrameMs，可直接用于事后核对。
+这三个数只在运行日志里逐条留痕，不再单独写进采集目录（目录里只有数据文件
+和 sync.csv）；需要事后核对时翻当次的 RadarLog_*.txt。
 
 九、命令行
 ----------
@@ -526,21 +519,22 @@ sync.csv —— 见下面「四路同步采集」。
      「④ IWR6843 RD 谱」开始实时刷新（和另外三路并排，各刷各的）；
   2. 在「数据采集」分组勾上「保存 TI 雷达 ADC」→ 点「开始采集」。TI 那一路
      跟着这一次采集一起开始落盘，写进同一会话目录的 ti.bin；
-     日志出现 `[IWR6843] 已接入本次采集` 和 `session.json 已写：t0=…`；
+     日志出现 `[IWR6843] 已接入本次采集` 和四路会话就绪的时序行；
   3. 到时（或手动点「停止采集」）四路一起收尾。要把雷达本身停掉，再点
      「停止推流」（会先发 RECORD_STOP 再 sensorStop，最后才关 CLI 口）。
 
 四路同步采集是怎么同步的：
-  · 只有一个起点：点「开始采集」那一刻的墙钟 ms（session.json 的 t0Ms）。
-    RGB、深度、华为雷达帧、TI 帧的时间戳全部来自同一块主机时钟，各自减 t0
-    就是相对偏移，任意两路之间可以直接相减/插值，不需要额外做时钟同步。
+  · 只有一个起点：点「开始采集」那一刻的墙钟 ms（= sync.csv 里任一行
+    tsMs − offsetMs）。RGB、深度、华为雷达帧、TI 帧的时间戳全部来自同一块
+    主机时钟，各自减 t0 就是相对偏移，任意两路之间可以直接相减/插值，
+    不需要额外做时钟同步。
   · 只有一个终点：四路都由「开始采集 / 停止采集 / 到时」这一个事件收尾。
     采集没结束就点「停止推流」，日志会明确警告这次会话的 TI 数据提前截断。
   · 在线配对，不再事后对账：四路的帧都送进同一个写线程的 SessionAligner，
     以帧率最低的一路为基准，只有四路都配上的组才写盘。四个数据文件帧数严格
     相等，第 i 帧就是 sync.csv 第 i 行；各路的采集时刻与误差也记在这一行里。
-  · 被抽稀掉多少帧看 metadata.json 的 align.sourceFrames / align.framesDecimated；
-    TI 的原始收帧数另见 ti_metadata.json 的 sourceFrames。
+  · 采集目录只有五个数据文件 + sync.csv，没有 metadata / session / ti_metadata
+    等说明文件；t0、各路误差、丢帧情况都在 sync.csv 与运行日志里。
 
 每个传感器一条自己的采集线程（互不抢占）：
   摄像头   camera-capture（收帧+打戳，HighPriority）
@@ -653,8 +647,7 @@ R 是横向距离格、D 是纵向速度行，和图上位置一一对应。
   ti.bin              每帧 393216 字节的原始 ADC，逐帧连续追加、无文件头；
                       第 i 帧就是 sync.csv 第 i 行（tiTsMs 是它的采集时刻）。
                       丢包补零的坏帧不参与对齐、不写进文件，避免拿坏相位算 RD
-  ti_metadata.json    参数 + 帧数 + 原始收帧数 + 实测帧率 + 坏帧数 +
-                      rawLayout（字节布局）
+（不再写 ti_metadata.json；参数看 config\iwr6843_config.txt，帧数与时刻看 sync.csv）
 
 字节布局（自己写解析时最容易踩的一条）：每复采样点 4 B（I/Q 各 int16 小端），
 但字节流是 8 B 一组 = I0 I1 Q0 Q1，不是常见的 I0 Q0 I1 Q1；样本排列是
@@ -672,8 +665,8 @@ chirp → RX → sample；硬件 Q 的符号与上位机约定相反，做距离
   RadarSystemLite.exe --iwr-listen 8        只听：不碰雷达，只等 UDP 数据
   RadarSystemLite.exe --session-selftest 6  会话链路：听数据 → 开一次采集 →
                                             核对 ti.bin 落在会话根目录、行数等于
-                                            sync.csv 行数、offsetMs 以 session.json
-                                            的 t0 为基准，且基准模态为 ti
+                                            sync.csv 行数、offsetMs 以 tsMs − t0
+                                            回算一致，且基准模态为 ti
   python tools\replay_dca.py <会话目录或 ti.bin> --frames 100
                                             把落盘的原始 ADC 按 DCA 包格式重放，
                                             同一批数据可以反复验算法（给目录时

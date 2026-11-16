@@ -93,7 +93,7 @@ public:
     void startIwrListenSelfTest(int seconds);
     // 四路会话自测（--session-selftest <秒>）：只听模式收合成数据，然后走一遍
     // 「开始采集」，核对 TI 数据是否落进同一会话目录、csv 的 sessionOffsetMs
-    // 是否以 session.json 的 t0 为基准。没有相机/华为雷达时这是唯一能跑的
+    // 是否以录制窗口起点（t0）为基准。没有相机/华为雷达时这是唯一能跑的
     // 端到端验证。
     // stallMs > 0 时在采集中途故意把主线程卡住这么久（模拟弹框/重绘/切分辨率），
     // 用来验证"界面卡顿不影响三路采集"——TI 那一路的帧间隔应当纹丝不动。
@@ -179,7 +179,6 @@ private:
     // huawei.dat / ti.bin），时间记录只有一份 sync.csv。
     void startIwrSessionRecording();
     void finishIwrSessionRecording(const QString &reason);
-    void writeSessionJson(const QString &dirPath, qint64 t0Ms, int durationSec);
     // 本次采集会不会带上 TI 那一路（与 startIwrSessionRecording 的判断一致）。
     // 必须在 recorder_->start() 之前就知道：对齐引擎按「启用哪几路」决定配对，
     // 事后追加会让前面几组被当成"四路只配到三路"。

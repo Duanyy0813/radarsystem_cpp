@@ -209,8 +209,8 @@ private:
 //   huawei.dat             ③ 华为雷达串口整帧字节（帧边界对齐，可回放）
 //   ti.bin                 ④ TI IWR6843 原始 ADC 整帧
 //   sync.csv               对齐结果时间戳：一行 = 一个对齐单元，四路各自的时刻与误差
-//   session.json           会话元信息（t0、各流是否启用、指向哪几个文件）
-//   metadata.json          本次采集的统计（对齐/丢弃了多少帧、抽稀率、格式说明）
+//   采集目录里只有上述数据文件 + sync.csv，不再写任何说明性文件（metadata
+//   / session / ti_metadata 等）。t0 由每行 tsMs - offsetMs 反推。
 //   points.jsonl           点云（一行 = 一帧的点云，点云版才有；跟着对齐单元走）
 //
 // 只有 sync.csv 一份时间记录：因为每一路的第 i 帧都属于第 i 个对齐单元，
@@ -278,7 +278,7 @@ public slots:
     // 本次采集有没有 TI 那一路（由 startIwrSessionRecording 在 start 之后告知）
     void setTiParams(const QJsonObject &params) { tiParams_ = params; }
     bool tiEnabled() const { return !tiParams_.isEmpty(); }
-    // 本次实际启用了哪几路（session.json 要照这个写，不能照 UI 勾选状态猜：
+    // 本次实际启用了哪几路（对齐引擎按这个决定配对，不能照 UI 勾选状态猜：
     // 自测回放没有串口打开，但 huawei.dat 确实在写）
     const RecordSaveOptions &options() const { return options_; }
 

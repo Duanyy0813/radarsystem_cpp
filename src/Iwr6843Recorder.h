@@ -26,8 +26,7 @@ class QTimer;
 // ② 独立落盘（只推流、自测、单路调试）—— 自己建一个目录，自己写：
 //      captures/iwr6843_<时间戳>/ 或指定的会话目录
 //        ti.bin              整帧原始 ADC，逐帧连续追加
-//        ti_timestamps.csv   帧号/时刻/字节偏移/包数/补零（单路时没有对齐表可依）
-//        ti_metadata.json    波形参数、派生指标、实测帧率/丢包、配置原文
+//        （只有 ti.bin 一个数据文件，不再写时间戳表与说明文件）
 //
 // 写盘在独立线程里做：7.9 MB/s 连续追加，放主线程会让 RD 预览和视频一起抖。
 // 会话模式下这条线程不参与（帧直接投给会话写线程）。
@@ -77,12 +76,12 @@ public:
 
     // 独立目录（自测 / 单路调试）：captures/iwr6843_<时间戳>/
     bool start(const Iwr6843Params &params, bool saveRaw, QString *error);
-    // 指定目录并自己写文件（单路调试）：ti.bin / ti_timestamps.csv / ti_metadata.json
+    // 指定目录并自己写文件（单路调试）：只有 ti.bin
     bool startIn(const QString &dirPath, qint64 sessionStartMs, const Iwr6843Params &params,
                  bool saveRaw, QString *error);
     // 会话模式：挂进四路同步采集。本类**不持有文件**，整帧原样转给会话写线程，
     // 由它和另外三路一起对齐后再写 ti.bin。必须先 setSessionSink。
-    // 时钟与 ti_metadata.json 都由会话侧统一负责（四路共用一个 t0）。
+    // 时钟与统计都由会话侧统一负责（四路共用一个 t0）。
     using SessionSink = std::function<void(const QByteArray &frame, qint64 tsMs,
                                            int packetsInFrame, bool gapFilled)>;
     void setSessionSink(SessionSink sink) { sessionSink_ = std::move(sink); }
@@ -92,7 +91,7 @@ public:
     // 里的直连）—— 只做一次原子判断 + 一次事件投递，393 KB × 20 fps 的帧
     // 不经过 UI 线程，界面卡顿不会让 ADC 落盘的时间轴错位。
     void saveFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
-    // 收尾：关文件、写 metadata.json，完成后发 finished
+    // 收尾：关文件，完成后发 finished
     void finish(const QJsonObject &meta);
 
 signals:

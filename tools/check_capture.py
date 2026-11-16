@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""采集产物核查：把四路数据文件、时间戳记录、sync.csv 与 metadata 对一遍账。
+"""采集产物核查：把四路数据文件与 sync.csv 对一遍账。
 
 用法:
     python tools/check_capture.py captures/capture_2026-11-16_16-23-47
@@ -12,12 +12,12 @@
     video.avi / depth.raw / huawei.dat / ti.bin（按启用情况）
     sync.csv   13 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
                depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,maxAbsErrMs
-    session.json / metadata.json（align 段）/ ti_metadata.json（TI 参与时）
+    目录里只有上述数据文件 + sync.csv，不再有 metadata.json / session.json /
+    ti_metadata.json 或任何 *_timestamps.csv（出现即 WARN）。
     四个数据文件帧数严格相等，第 i 帧 = sync.csv 第 i 行；未启用通道两列留空。
-    不得出现各 *_timestamps.csv（出现即 WARN）。
-    检查项：无残留时间戳表；表头/pairIdx/tsMs/offsetMs/*ErrMs/maxAbsErrMs 逐项回算；
-    未启用列同时留空；四路帧数=行数、字节数与 metadata 对账；
-    AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样照常检查。
+    检查项：无说明文件；表头/pairIdx/tsMs/offsetMs/*ErrMs/maxAbsErrMs 逐项回算；
+    未启用列同时留空；t0 由 tsMs - offsetMs 反推；四路帧数=行数、字节数从文件
+    本身核对；AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样照常检查。
 
 【旧结构（兼容）】四路各一个数据文件 + 一份自己的时间戳表：
 
@@ -527,21 +527,18 @@ def check_sync(report, dirpath, t0, hw_rows, video_rows, depth_rows, ti_rows):
            else f"{warn_rows} 行标了 warn：该模态那一刻掉帧/断流，按 *Idx 取帧要谨慎")
 
 
-def check_new(report, dirpath, meta, session):
-    """新结构核查：在线对齐后只写对齐帧，sync.csv 是唯一的时间记录。"""
-    print("\n== 新结构：对齐后落盘（四路帧数严格相等）==")
+def check_new(report, dirpath):
+    """新结构核查：目录里只有数据文件 + sync.csv，帧数/尺寸从文件本身推算。"""
+    print("\n== 新结构：对齐后落盘（只有数据文件 + sync.csv）==")
 
-    # t0 优先取 session.json，缺失时退化到 metadata.timeBase（如仅 RGB+深度的自测）
-    t0 = int(session.get("t0Ms", 0)) if session else 0
-    if t0 <= 0:
-        t0 = int(meta.get("timeBase", {}).get("t0Ms", 0))
-    report(OK if t0 > 0 else WARN, f"t0Ms 有效（={t0}，来自 session.json / metadata.timeBase）")
-
-    # 1. 新结构不得残留逐模态时间戳表
+    # 1. 采集目录只留数据文件 + 对齐表：任何说明文件都不该出现
+    docs = [n for n in ("metadata.json", "session.json", "ti_metadata.json")
+            if os.path.isfile(os.path.join(dirpath, n))]
     stale = [n for n in TS_TABLES if os.path.isfile(os.path.join(dirpath, n))]
-    report(OK if not stale else WARN,
-           "无逐模态时间戳表（sync.csv 是唯一时间记录）" if not stale
-           else f"仍存在逐模态时间戳表：{', '.join(stale)}（新结构应删除）")
+    extra = docs + stale
+    report(OK if not extra else WARN,
+           "只有数据文件 + sync.csv（无 metadata/session/ti_metadata/时间戳表）"
+           if not extra else f"出现说明文件：{', '.join(extra)}（应删除）")
 
     # 2. sync.csv 表头与逐项回算
     print("\n-- sync.csv（对齐单元表，新结构）--")
@@ -558,29 +555,19 @@ def check_new(report, dirpath, meta, session):
         return
     print(f"  {len(rows)} 行 | 基准 {rows[0].get('refModality')} | 列 {len(header)} 个")
 
+    # t0 不再单独落盘：每行 offsetMs = tsMs - t0，任一行都能反推 t0
+    t0 = intv(rows[0].get("tsMs")) - intv(rows[0].get("offsetMs"))
+    t0_ok = (t0 > 0
+             and all(intv(r.get("tsMs")) - intv(r.get("offsetMs")) == t0 for r in rows))
+    report(OK if t0_ok else WARN,
+           f"t0Ms 有效且各行一致（={t0}，由 tsMs - offsetMs 反推）")
+
     # 启用通道：*TsMs 列任意一行非空即视为启用
     enabled = [m for m in NEW_MODS
                if any(r.get(m + "TsMs", "").strip() for r in rows)]
     print(f"  启用通道（按 sync.csv 列）：{', '.join(enabled) if enabled else '无'}")
 
-    align = meta.get("align", {})
-    need = ("anchor", "anchorSwitches", "units", "droppedUnits",
-            "silentChannels", "periodMs", "sourceFrames", "framesDecimated")
-    missing = [k for k in need if k not in align]
-    report(OK if not missing else WARN,
-           "metadata.align 段字段齐全" if not missing
-           else f"metadata.align 缺少字段：{', '.join(missing)}")
-    if align:
-        print(f"  align: anchor={align.get('anchor')} 切换={align.get('anchorSwitches')} "
-              f"单元={align.get('units')} 丢弃={align.get('droppedUnits')} "
-              f"静默={align.get('silentChannels')}")
-        print(f"        sourceFrames={align.get('sourceFrames')} "
-              f"framesDecimated={align.get('framesDecimated')}")
     n = len(rows)
-    for tag, val in (("metadata.sync.rows", intv(meta.get("sync", {}).get("rows"), -1)),
-                     ("metadata.framesSaved", meta.get("framesSaved")),
-                     ("align.units", align.get("units"))):
-        report(OK if val == n else WARN, f"{tag} = sync.csv 行数（{n}）")
 
     report(OK if all(intv(r.get("pairIdx"), -1) == i for i, r in enumerate(rows)) else WARN,
            "pairIdx 连续 0..N-1")
@@ -618,13 +605,12 @@ def check_new(report, dirpath, meta, session):
     refs = {r.get("refModality") for r in rows}
     report(OK if refs and refs <= set(enabled) else WARN,
            f"refModality 都是启用通道名：{sorted(refs)}")
-    anchor, switches = align.get("anchor"), intv(align.get("anchorSwitches"), -1)
-    if anchor and switches == 0:
-        report(OK if refs == {anchor} else WARN,
-               f"refModality 恒为 align.anchor={anchor}（anchorSwitches=0）")
+    report(OK if len(refs) == 1 else WARN,
+           f"refModality 全程不变（本次基准 {sorted(refs)}）")
 
-    # 3. 四路数据文件：存在性、帧数、字节数与 metadata 对账
+    # 3. 数据文件：存在性/帧数/字节数全部从文件本身核对（无 metadata 可读）
     print("\n-- 对齐帧数据文件 --")
+    avi = None
     if "video" in enabled:
         avi_path = pick(dirpath, "video.avi", "camera.avi")
         if not avi_path:
@@ -636,24 +622,20 @@ def check_new(report, dirpath, meta, session):
                   f"{1e6/usec:.3f} fps | 时长 {frames*usec/1e6:.3f} s")
             report(OK if frames == avi.get("total") == avi.get("idx1") else WARN,
                    "AVI 帧块数 = avih 声明 = idx1 条目")
-            report(OK if frames == n == intv(meta.get("video", {}).get("frames"), -1) else WARN,
-                   "video.avi 帧数 = sync 行数 = metadata.video.frames")
+            report(OK if frames == n else WARN, "video.avi 帧数 = sync 行数")
 
     if "depth" in enabled:
         raw_path = pick(dirpath, "depth.raw", "depth_u16.raw")
-        dmeta = meta.get("depth", {})
-        w, h = intv(dmeta.get("width")), intv(dmeta.get("height"))
+        # RGB 与深度同一次 frameset 出帧，分辨率一致：宽高取 AVI 头
+        w = intv((avi or {}).get("w"))
+        h = intv((avi or {}).get("h"))
         fb = w * h * 2
         if not raw_path or fb <= 0:
-            report(WARN, "depth 已启用但缺少 depth.raw 或 metadata.depth 宽高无效")
+            report(WARN, "depth 已启用但缺少 depth.raw 或 video.avi 无法确定宽高")
         else:
             size = os.path.getsize(raw_path)
             print(f"  depth.raw: {w}x{h} {size} B（每帧 {fb} B）")
             report(OK if size == n * fb else WARN, "depth.raw 字节数 = sync 行数 × 宽×高×2")
-            report(OK if intv(dmeta.get("frames"), -1) == n else WARN,
-                   "metadata.depth.frames = sync 行数")
-            report(OK if intv(dmeta.get("bytes"), -1) == size else WARN,
-                   "metadata.depth.bytes = depth.raw 实测字节数")
             with open(raw_path, "rb") as f:
                 mid = (n // 2) * fb + (h // 2) * w * 2
                 f.seek(mid)
@@ -664,7 +646,6 @@ def check_new(report, dirpath, meta, session):
 
     if "huawei" in enabled:
         dat = pick(dirpath, "huawei.dat", "raw_serial.dat")
-        hmeta = meta.get("huaweiRadar", {})
         if not dat:
             report(WARN, "huawei 已启用但缺少 huawei.dat")
         else:
@@ -683,39 +664,19 @@ def check_new(report, dirpath, meta, session):
                    "帧首/帧尾无游离字节")
             report(OK if complete == n else WARN,
                    f"huawei.dat 完整帧数 {complete} = sync 行数 {n}")
-            hb = meta.get("huaweiFileBytes")
-            if hb is not None:
-                report(OK if raw["bytes"] == hb == intv(hmeta.get("bytes"), -1) else WARN,
-                       "huawei.dat 字节数 = huaweiFileBytes = huaweiRadar.bytes")
-            report(OK if intv(hmeta.get("frames"), -1) == n else WARN,
-                   "metadata.huaweiRadar.frames = sync 行数")
-            hf = meta.get("huaweiFrames")
-            if hf is not None:
-                report(OK if hf == n else WARN, "metadata.huaweiFrames = sync 行数")
+            report(OK if raw["bytes"] % n == 0 else WARN,
+                   "huawei.dat 字节数能被帧数整除（定长帧）")
 
     if "ti" in enabled:
         binp = pick(dirpath, "ti.bin")
-        timeta = pick(dirpath, "ti_metadata.json")
-        if not binp or not timeta:
-            report(WARN, "ti 已启用但缺少 ti.bin / ti_metadata.json")
+        if not binp:
+            report(WARN, "ti 已启用但缺少 ti.bin")
         else:
-            tmeta = json.load(open(timeta, encoding="utf-8"))
-            fb, size = intv(tmeta.get("frameBytes")), os.path.getsize(binp)
-            print(f"  ti.bin: {size} B（每帧 {fb} B）")
+            size = os.path.getsize(binp)
+            fb = size // n if n else 0
+            print(f"  ti.bin: {size} B（{n} 帧，每帧 {fb} B）")
             report(OK if fb > 0 and size == n * fb else WARN,
-                   "ti.bin 字节数 = sync 行数 × frameBytes")
-            report(OK if intv(tmeta.get("frames"), -1) == n else WARN,
-                   "ti_metadata.frames = sync 行数")
-            report(OK if intv(tmeta.get("adcBytes"), -1) == size else WARN,
-                   "ti_metadata.adcBytes = ti.bin 实测字节数")
-
-    # align.sourceFrames 至少要够产出这么多对齐帧
-    sf = align.get("sourceFrames", {})
-    if isinstance(sf, dict):
-        bad = [m for m in enabled if intv(sf.get(m), -1) < n]
-        report(OK if not bad else WARN,
-               "align.sourceFrames 各启用通道均 ≥ 对齐帧数" if not bad
-               else f"sourceFrames 小于对齐帧数：{bad}")
+                   "ti.bin 字节数 = sync 行数 × 每帧字节（定长帧）")
 
 
 def check(dirpath):
@@ -739,11 +700,7 @@ def check(dirpath):
     # ---- 新结构优先：sync.csv 含 *TsMs/*ErrMs 列（没有逐模态时间戳表）----
     # 旧产物走下面原有逻辑，保证兼容。
     if is_new_structure(sync_header(os.path.join(dirpath, "sync.csv"))):
-        meta = json.load(open(meta_path, encoding="utf-8")) if os.path.isfile(meta_path) else {}
-        session_path = os.path.join(dirpath, "session.json")
-        session = json.load(open(session_path, encoding="utf-8")) \
-            if os.path.isfile(session_path) else {}
-        check_new(report, dirpath, meta, session)
+        check_new(report, dirpath)
         return warn
 
     hw_csv = pick(dirpath, "huawei_timestamps.csv", "frames.csv")

@@ -602,6 +602,7 @@ void RecordingWriter::closeAll()
 
 void RecordingWriter::finish(const QJsonObject &meta)
 {
+    Q_UNUSED(meta);
     // 先 flush：把锚队列里还能凑出的组写完。收到 finish 之前的最后几个锚帧
     // 可能还在等「t 之后的帧」，直接关文件就等于把它们丢了。
     align_.flush();
@@ -609,162 +610,16 @@ void RecordingWriter::finish(const QJsonObject &meta)
     rawSlicer_.end();
     closeAll();
 
-    QJsonObject root = meta;
-    root[QStringLiteral("framesSaved")] = groupsSaved_;
-
-    // 时间基准：sync.csv 是唯一的逐帧时间记录，offsetMs 一律 = tsMs - t0
-    QJsonObject timeBase;
-    timeBase[QStringLiteral("t0Ms")] = double(cfg_.t0Ms);
-    timeBase[QStringLiteral("offsetColumn")] = QStringLiteral("offsetMs = tsMs - t0Ms");
-    root[QStringLiteral("timeBase")] = timeBase;
-
-    // 对齐统计：这是最能解释「为什么文件比原始数据少了这么多帧」的地方
-    QJsonObject alignInfo;
-    alignInfo[QStringLiteral("anchor")] =
-        QString::fromLatin1(SessionAligner::channelName(align_.anchor()));
-    alignInfo[QStringLiteral("anchorSwitches")] = align_.anchorSwitches();
-    alignInfo[QStringLiteral("units")] = groupsSaved_;
-    alignInfo[QStringLiteral("droppedUnits")] = align_.droppedGroups();
-    alignInfo[QStringLiteral("silentChannels")] = align_.silentChannels();
-    alignInfo[QStringLiteral("rule")] = QStringLiteral(
-        "只有四路都配上的一组才写盘：基准（帧率最低的那一路）每出一帧就是一个"
-        "对齐单元，其余各路取时刻最近的那一帧；时间差超出「两路各自半帧 + 1 ms」"
-        "说明那一刻没有真正对齐的帧，整组丢弃。因此四个数据文件的帧数严格相等，"
-        "第 i 帧就是 sync.csv 第 i 行");
-    static const SessionAligner::Channel kOrder[] = {
-        SessionAligner::Video, SessionAligner::Depth,
-        SessionAligner::Huawei, SessionAligner::Ti};
-    QJsonObject periods;
-    QJsonObject pushed;
-    QJsonObject decimated;
-    for (SessionAligner::Channel c : kOrder) {
-        const QString name = QString::fromLatin1(SessionAligner::channelName(c));
-        periods[name] = align_.periodMs(c);
-        pushed[name] = align_.pushedFrames(c);
-        decimated[name] = align_.droppedFrames(c);
-    }
-    alignInfo[QStringLiteral("periodMs")] = periods;
-    alignInfo[QStringLiteral("sourceFrames")] = pushed;
-    alignInfo[QStringLiteral("framesDecimated")] = decimated;
-    root[QStringLiteral("align")] = alignInfo;
-
-    // huawei.dat：只含被对齐选中的完整帧
-    if (!rawFile_.fileName().isEmpty()) {
-        root[QStringLiteral("huaweiFrames")] = huaweiFrames_;
-        root[QStringLiteral("huaweiFileBytes")] = huaweiBytes_;
-        root[QStringLiteral("huaweiSourceFrames")] = rawSlicer_.writtenFrames();
-        root[QStringLiteral("rawTrimmedBytes")] = rawSlicer_.droppedBytes();
-        root[QStringLiteral("rawTrimmedFrames")] = rawSlicer_.droppedFrames();
-        root[QStringLiteral("rawBadPackets")] = rawSlicer_.badPackets();
-        if (skippedBundles_ > 0) {
-            root[QStringLiteral("droppedBundlesWithoutRawFrame")] = skippedBundles_;
-        }
-    }
-
-    // 本次采集实际保存了哪些内容（关闭项明确标注，避免下游把"没这个文件"
-    // 误判成"采集中途丢了"）
-    QJsonObject saved;
-    saved[QStringLiteral("video")] = cfg_.saveVideo && video_.frameCount() > 0;
-    saved[QStringLiteral("radarRawBytes")] = !rawFile_.fileName().isEmpty();
-    saved[QStringLiteral("pointCloud")] = cfg_.savePoints;
-    saved[QStringLiteral("depthRaw")] = depthBytes_ > 0;
-    saved[QStringLiteral("tiRaw")] = tiBytes_ > 0;
-    root[QStringLiteral("saved")] = saved;
-
-    QJsonObject syncInfo;
-    syncInfo[QStringLiteral("file")] = QStringLiteral("sync.csv");
-    syncInfo[QStringLiteral("rows")] = groupsSaved_;
-    syncInfo[QStringLiteral("columns")] = QStringLiteral(
-        "pairIdx = 对齐单元序号（= 四路数据文件里的帧号）；refModality = 基准模态；"
-        "tsMs = 该单元的采集时刻；offsetMs = tsMs - t0Ms；"
-        "*TsMs = 该路实际用的那一帧的采集时刻；*ErrMs = 该路时刻 - tsMs（正 = 更晚）；"
-        "maxAbsErrMs = 最坏的时间差");
-    root[QStringLiteral("sync")] = syncInfo;
-
-    if (depthBytes_ > 0) {
-        QJsonObject d;
-        d[QStringLiteral("file")] = QStringLiteral("depth.raw");
-        d[QStringLiteral("frames")] = groupsSaved_;
-        d[QStringLiteral("bytes")] = depthBytes_;
-        d[QStringLiteral("width")] = depthWidth_;
-        d[QStringLiteral("height")] = depthHeight_;
-        d[QStringLiteral("depthScale")] = depthScale_;
-        d[QStringLiteral("format")] = QStringLiteral(
-            "uint16 little-endian, row-major; 第 i 帧从字节偏移 i*width*height*2 开始; "
-            "meters = value * depthScale");
-        d[QStringLiteral("mapping")] = QStringLiteral(
-            "第 i 帧 = sync.csv 第 i 行（depthTsMs 是它的采集时刻）");
-        root[QStringLiteral("depth")] = d;
-    }
-
-    if (cfg_.savePoints) {
-        QJsonObject cloudInfo;
-        cloudInfo[QStringLiteral("file")] = QStringLiteral("points.jsonl");
-        cloudInfo[QStringLiteral("format")] = QStringLiteral(
-            "JSON Lines: one JSON object per line = one aligned frame's point cloud");
-        root[QStringLiteral("pointCloud")] = cloudInfo;
-    } else {
-        root[QStringLiteral("pointCloud")] = QStringLiteral("disabled");
-    }
-
-    if (video_.frameCount() > 0) {
-        QJsonObject v;
-        v[QStringLiteral("file")] = QStringLiteral("video.avi");
-        v[QStringLiteral("codec")] = QStringLiteral("MJPEG");
-        v[QStringLiteral("frames")] = video_.frameCount();
-        v[QStringLiteral("fps")] = video_.fps();
-        v[QStringLiteral("width")] = video_.width();
-        v[QStringLiteral("height")] = video_.height();
-        v[QStringLiteral("mapping")] = QStringLiteral(
-            "第 i 帧 = sync.csv 第 i 行；帧率等于基准模态的帧率（视频被抽稀过），"
-            "播放时长与真实时间一致");
-        root[QStringLiteral("video")] = v;
-    }
-
-    if (huaweiFrames_ > 0) {
-        QJsonObject h;
-        h[QStringLiteral("file")] = QStringLiteral("huawei.dat");
-        h[QStringLiteral("frames")] = huaweiFrames_;
-        h[QStringLiteral("bytes")] = huaweiBytes_;
-        h[QStringLiteral("format")] = QStringLiteral(
-            "整帧串口字节，帧边界对齐；第 i 帧从字节偏移 i*frameBytes 开始，"
-            "frameBytes = chirpCount*(2*sampleCount+14)");
-        h[QStringLiteral("mapping")] = QStringLiteral("第 i 帧 = sync.csv 第 i 行");
-        root[QStringLiteral("huaweiRadar")] = h;
-    }
-
-    if (!cfg_.tiParams.isEmpty()) {
-        QJsonObject t = cfg_.tiParams;
-        t[QStringLiteral("file")] = QStringLiteral("ti.bin");
-        t[QStringLiteral("frames")] = groupsSaved_;
-        t[QStringLiteral("adcBytes")] = tiBytes_;
-        t[QStringLiteral("sourceFrames")] = tiFramesIn_;
-        t[QStringLiteral("gapFilledDropped")] = tiGapFrames_;
-        t[QStringLiteral("sessionT0Ms")] = double(cfg_.t0Ms);
-        t[QStringLiteral("firstOffsetMs")] = tiFirstTsMs_ > 0 ? double(tiFirstTsMs_ - cfg_.t0Ms) : 0.0;
-        t[QStringLiteral("lastOffsetMs")] = tiLastTsMs_ > 0 ? double(tiLastTsMs_ - cfg_.t0Ms) : 0.0;
-        t[QStringLiteral("format")] = QStringLiteral(
-            "每帧定长原始 ADC，逐帧连续追加、无文件头；第 i 帧从字节偏移 "
-            "i*frameBytes 开始");
-        t[QStringLiteral("mapping")] = QStringLiteral(
-            "第 i 帧 = sync.csv 第 i 行（tiTsMs 是它的采集时刻；丢包补零的坏帧已剔除）");
-        root[QStringLiteral("tiRadar")] = t;
-
-        // 同时落一份独立的 ti_metadata.json：TI 那一路的参数与实测指标单放一份，
-        // 看波形配置不用翻整个会话的 metadata。
-        QFile tiMeta(QDir(cfg_.dirPath).filePath(QStringLiteral("ti_metadata.json")));
-        if (tiMeta.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-            tiMeta.write(QJsonDocument(t).toJson(QJsonDocument::Indented));
-            tiMeta.close();
-        }
-    }
-
-    QFile metaFile(QDir(cfg_.dirPath).filePath(QStringLiteral("metadata.json")));
-    if (metaFile.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-        metaFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        metaFile.close();
-    }
-
+    // 采集目录只留数据文件 + sync.csv：不再写 metadata.json / ti_metadata.json。
+    // 运行统计仍经 qInfo 进日志（日志在 exe 目录，不混进采集产物）。
+    qInfo().noquote() << QStringLiteral("[采集] 收尾目录=%1 对齐单元=%2 huawei=%3帧/%4B "
+                                        "depth=%5B ti=%6B")
+                             .arg(cfg_.dirPath)
+                             .arg(groupsSaved_)
+                             .arg(huaweiFrames_)
+                             .arg(huaweiBytes_)
+                             .arg(depthBytes_)
+                             .arg(tiBytes_);
     emit finished(cfg_.dirPath, groupsSaved_);
 }
 
@@ -1178,87 +1033,22 @@ void RecordingManager::finalize()
     expireTimer_.stop();
     ticker_.stop();
 
-    const double actualSec = startedAt_.msecsTo(QDateTime::currentDateTime()) / 1000.0;
+    // 采集目录只留数据文件 + sync.csv：不再构造 metadata 说明对象。
+    // 时序与丢弃统计仍打到日志（日志在 exe 目录，不混进采集产物）。
+    const qint64 startMs = startedAt_.toMSecsSinceEpoch();
+    const qint64 rawBytes = rawBytes_.load(std::memory_order_relaxed);
+    qInfo().noquote() << QStringLiteral("[采集][收尾] 时长=%1s 点击→开录=%2ms 开录→首帧=%3ms "
+                                        "原始串口=%4B 窗口前丢弃=%5 跨帧丢弃=%6")
+                             .arg(startedAt_.msecsTo(QDateTime::currentDateTime()) / 1000.0,
+                                  0, 'f', 2)
+                             .arg(clickAtMs_ > 0 ? startMs - clickAtMs_ : 0)
+                             .arg(firstFrameSavedMs_ > 0 ? firstFrameSavedMs_ - startMs : 0)
+                             .arg(rawBytes)
+                             .arg(droppedBeforeWindow_)
+                             .arg(droppedStraddle_);
 
-    QJsonObject meta;
-    meta[QStringLiteral("startTime")] = startedAt_.toString(Qt::ISODateWithMs);
-    meta[QStringLiteral("actualDurationSec")] = actualSec;
-    // 采集时序：点击 → 录制窗口打开（startTime）→ 首帧落盘。
-    // 这三段合起来回答"点下按钮后多久才真正开始采到数据"。
-    {
-        const qint64 startMs = startedAt_.toMSecsSinceEpoch();
-        meta[QStringLiteral("clickTimeMs")] = clickAtMs_;
-        meta[QStringLiteral("captureStartMs")] = startMs;
-        if (clickAtMs_ > 0) {
-            meta[QStringLiteral("clickToStartMs")] = startMs - clickAtMs_;
-        }
-        if (firstFrameSavedMs_ > 0) {
-            meta[QStringLiteral("firstFrameSavedMs")] = firstFrameSavedMs_;
-            meta[QStringLiteral("startToFirstFrameMs")] = firstFrameSavedMs_ - startMs;
-            if (clickAtMs_ > 0) {
-                meta[QStringLiteral("clickToFirstFrameMs")] = firstFrameSavedMs_ - clickAtMs_;
-            }
-        }
-    }
-    meta[QStringLiteral("rawSerialBytes")] = rawBytes_.load(std::memory_order_relaxed);
-    meta[QStringLiteral("rawSerialFile")] = QStringLiteral("huawei.dat");
-    // 窗口起点之前收齐的帧（点击瞬间还在串口管线里的那一帧）不计入时间戳表，
-    // 否则首行就是"采集窗口之外"的数据，且必然配不到视频
-    if (droppedBeforeWindow_ > 0) {
-        meta[QStringLiteral("droppedBeforeWindow")] = droppedBeforeWindow_;
-    }
-    // 录制起点落在某帧传输中途 → 那一帧的字节不全在 huawei.dat 里，已丢弃。
-    // 正常情况下每次采集都是 1（录制起点不可能正好落在帧边界上）。
-    if (droppedStraddle_ > 0) {
-        meta[QStringLiteral("droppedStraddleFrame")] = droppedStraddle_;
-    }
-    QStringList notes = metaNotes_;
-    notes.append(QStringLiteral("四路都只存对齐之后的结果：video.avi / depth.raw / "
-                                "huawei.dat / ti.bin 的帧数严格相等，第 i 帧就是第 i 个对齐单元"));
-    notes.append(QStringLiteral("sync.csv 是唯一的时间记录：一行 = 一个对齐单元，"
-                                "tsMs 是该单元的采集时刻，offsetMs = tsMs - session.json 的 t0Ms，"
-                                "*TsMs 为该路实际用掉那一帧的时刻，*ErrMs 为该路时刻减 tsMs"
-                                "（正 = 更晚），maxAbsErrMs 是最坏的时间差"));
-    notes.append(QStringLiteral("对齐规则：以实测帧率最低的那一路为基准，它每出一帧就是一个"
-                                "对齐单元，其余各路取时刻最近的那一帧；只有四路都配上的组才写盘，"
-                                "没配上的帧直接丢弃 —— 丢弃了多少见 metadata.json 的 "
-                                "align.framesDecimated（各路原始帧数见 align.sourceFrames）"));
-    if (options_.saveRadar) {
-        notes.append(QStringLiteral("huawei.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
-                                    "已在落盘前剔除，剔除量见 rawTrimmedBytes / rawTrimmedFrames；"
-                                    "文件从帧边界开始、到帧边界结束"));
-        notes.append(QStringLiteral("录制起点所在的那一帧（串口字节不全在窗口内，凑不齐 3072 chirp）"
-                                    "不参与对齐，丢弃数见 droppedStraddleFrame"));
-    }
-    if (options_.saveDepth) {
-        notes.append(QStringLiteral("depth.raw 为 RealSense 原始深度序列："
-                                    "uint16 小端、行主序、逐帧连续追加，米 = 像素值 × depthScale，"
-                                    "第 i 帧从字节偏移 i*width*height*2 开始"));
-    }
-    if (savePoints_) {
-        notes.append(QStringLiteral("points.jsonl 一行对应一个对齐单元的点云；"
-                                    "video.avi 为摄像头原始分辨率的 MJPEG 视频"));
-    } else {
-        QStringList kept;
-        if (options_.saveVideo) {
-            kept.append(QStringLiteral("video.avi"));
-        }
-        if (options_.saveRadar) {
-            kept.append(QStringLiteral("huawei.dat"));
-        }
-        if (options_.saveDepth) {
-            kept.append(QStringLiteral("depth.raw"));
-        }
-        if (!tiParams_.isEmpty()) {
-            kept.append(QStringLiteral("ti.bin"));
-        }
-        notes.append(QStringLiteral("本次未开启点云：无 points.jsonl，只保留 %1")
-                         .arg(kept.join(QStringLiteral(" 与 "))));
-    }
-    meta[QStringLiteral("notes")] = QJsonArray::fromStringList(notes);
-
-    // 让写线程收尾（排队）；实际原始字节数此时已知，一并写入 metadata
-    emit writerFinishRequested(meta);
+    // 让写线程收尾（排队）
+    emit writerFinishRequested(QJsonObject());
     pendingCloudByTs_.clear();
 }
 

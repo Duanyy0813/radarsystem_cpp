@@ -1,0 +1,67 @@
+采集产物收敛验证报告：只留数据文件 + 对齐表
+================================================
+
+一、需求
+用户要求：保存时仅需保存数据文件和对齐表，其他说明不必要。
+
+二、改动：停止生成一切说明性文件
+采集目录现在只有：
+    video.avi / depth.raw / huawei.dat / ti.bin（+ 开启时 points.jsonl）
+    sync.csv    —— 唯一的时间记录 / 对齐表
+
+不再生成（原来都有）：
+    metadata.json        会话总统计（对齐/抽稀/格式说明）
+    session.json         会话清单（t0、各路是否启用）
+    ti_metadata.json     TI 波形参数与实测指标
+    ti_timestamps.csv    单路 TI 录制时的帧时刻表
+
+对应代码：
+  src/RecordingManager.cpp   RecordingWriter::finish() 去掉 metadata.json /
+                             ti_metadata.json 的拼装与落盘；RecordingManager::
+                             finalize() 去掉不再有人消费的 meta 对象。
+  src/Iwr6843Recorder.cpp    单路 Writer 去掉 ti_timestamps.csv 与 ti_metadata.json。
+  src_lite/LiteMainWindow.cpp 删除 writeSessionJson() 及其三处调用；三处自检
+                             （verifyAlignSelfTest / verifySessionSelfTest /
+                             verifyIwrSelfTest）改为直接从数据文件与 sync.csv
+                             反推帧数、宽高、t0，不再读任何说明文件；新增
+                             AVI 头直读辅助函数。
+  tools/check_capture.py     check_new() 改为纯文件对账：t0 = tsMs − offsetMs，
+                             帧数/字节数与 sync.csv 行数比对，并显式断言目录里
+                             没有 metadata/session/ti_metadata/*_timestamps。
+                             旧结构兼容分支保留，老采集目录仍可校验。
+  docs/使用说明-Lite.txt     全文同步（产物清单、t0 来源、抽稀说明、命令行释义）。
+
+  t0 不再需要单独文件：任意一行 tsMs − offsetMs 即为采集窗口起点。
+
+三、验证（三类自测，均为真实落盘产物）
+编译：cmake --build build_lite -j 4 通过；python -m py_compile check_capture.py 通过。
+
+1) 华为单路自测（--selftest <dat> 3）
+   产物目录仅 huawei.dat + sync.csv，无 avi/points/说明文件；
+   huawei.dat 以 ICLH 起、完整帧、帧尾对齐，sync.csv 行数 = 写出帧数。  PASS
+
+2) TI 会话单路自测（--session-selftest 6，fake_dca 供数）
+   产物目录仅 ti.bin + sync.csv；ti.bin 字节数 = 帧数 × 393216，
+   sync.csv 行数 = ti.bin 帧数，基准模态 ti，t0 逐行回算一致。      PASS
+
+3) 四路联合自测（--align-selftest <dat> 6，fake_dca 供数）
+   产物目录 capture_2026-11-16_20-39-13/ 实际文件：
+       video.avi  4,702,960 B   51 帧  640x480 MJPEG 11.795 fps
+       depth.raw 31,334,400 B   51 帧  640x480 uint16
+       huawei.dat 42,301,440 B  51 帧  ICLH 完整帧
+       ti.bin     20,054,016 B  51 帧  × 393216 B
+       sync.csv        5,198 B  51 行  13 列
+   无任何 metadata.json / session.json / ti_metadata.json / *_timestamps.csv。
+
+   check_capture.py 输出「结果：全部正常」，逐项 PASS：
+     只有数据文件 + sync.csv；表头固定 13 列；t0 有效且逐行一致；
+     pairIdx 连续 0..50、tsMs 严格递增；offsetMs / *ErrMs / maxAbsErrMs
+     全部可回算；refModality 全程 huawei；启用列逐行填写、未启用列留空；
+     AVI 帧块数 = avih = idx1 = 51；depth 帧长/字节数/非零深度通过；
+     huawei ICLT 校验通过、无残帧、首尾无游离字节、帧数 = 行数；
+     ti.bin 字节数 = 行数 × 每帧字节。
+
+四、结论
+四类说明性文件与逐模态时间戳表已全部停止生成，采集目录只剩数据文件 + 对齐表
+sync.csv；t0 由 sync.csv 自描述（tsMs − offsetMs）。编译、三类自测、校验脚本
+全部通过，旧采集目录仍可被校验脚本读取。

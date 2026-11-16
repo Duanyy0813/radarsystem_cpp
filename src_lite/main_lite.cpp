@@ -116,7 +116,7 @@ int main(int argc, char *argv[])
         }
         // 四路会话自测：--session-selftest [秒数] [卡顿毫秒]，同样用 fake_dca.py
         // 的合成数据，但走一遍「开始采集 -> 四路会话目录 -> 自动收尾」，核对 TI
-        // 是否落在同一目录、csv 的 sessionOffsetMs 是否以 session.json 的 t0 为基准。
+        // 是否落在同一目录、csv 的 offsetMs 是否以录制窗口起点 t0 为基准。
         // 第二个参数给定时，中途故意把主线程卡住这么久，验证界面卡顿不影响采集。
         const int sessIdx = args.indexOf(QStringLiteral("--session-selftest"));
         if (sessIdx >= 0) {
