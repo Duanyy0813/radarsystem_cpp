@@ -293,7 +293,9 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     iwrRdWorker_->moveToThread(&iwrRdThread_);
     connect(&iwrRdThread_, &QThread::finished, iwrRdWorker_, &QObject::deleteLater);
     iwrRdThread_.setObjectName(QStringLiteral("iwr6843-rd"));
-    iwrRdThread_.start(QThread::HighPriority);
+    // RD 是纯计算，算慢了只会让谱图少刷几帧；UDP 收包一旦被抢就会真丢包，
+    // 所以这里保持普通优先级，把高优先级留给 iwr6843-udp 收包线程。
+    iwrRdThread_.start();
 
     connect(iwrRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshIwrPorts);
     connect(iwrStartButton_, &QPushButton::clicked, this, &LiteMainWindow::onIwrStartClicked);
@@ -727,7 +729,8 @@ void LiteMainWindow::buildDataPipeline()
     connect(parseWorker_, &ParseWorker::frameParsed, rdWorker_, &RdWorker::enqueueFrame,
             Qt::QueuedConnection);
     rdThread_.setObjectName(QStringLiteral("radar-rd"));
-    rdThread_.start(QThread::HighPriority);
+    // 同上：华为 RD 也只是显示，不与 UDP 收包抢高优先级。
+    rdThread_.start();
 
     // ---- 采集（自带写线程）----
     recorder_ = new RecordingManager(this);

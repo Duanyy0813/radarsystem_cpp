@@ -1,11 +1,14 @@
 #include "Iwr6843RdWorker.h"
 
 #include <QMutexLocker>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QDebug>
 #include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace
 {
@@ -34,6 +37,14 @@ inline QRgb jet(float v)
 Iwr6843RdWorker::Iwr6843RdWorker(QObject *parent)
     : QObject(parent)
 {
+    const QByteArray maxFps = qgetenv("IWR_RD_MAX_FPS");
+    if (!maxFps.isEmpty()) {
+        bool ok = false;
+        const int v = maxFps.toInt(&ok);
+        if (ok) {
+            forcedMaxDisplayFps_ = std::max(0, v);
+        }
+    }
 }
 
 void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
@@ -53,7 +64,28 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
     for (int i = 0; i < params_.numLoops; ++i) {
         hannSlow_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numLoops));
     }
+    // 按当前波形一次分配好，buildRd() 里只 fill / 覆盖，不再每帧 new 近 1 MB。
+    const size_t chirps = size_t(params_.chirpsPerFrame());
+    cube_.resize(chirps * size_t(params_.numRx) * size_t(params_.numAdcSamples));
+    fftBuf_.resize(size_t(std::max(params_.numAdcSamples, params_.rdVelocityBins())));
+    power_.assign(size_t(params_.numAdcSamples) * size_t(params_.rdVelocityBins()), 0.0);
+    samples_.resize(power_.size());
+    computeMsEwma_ = 0.0;
+    lastAcceptedTsMs_ = 0;
     queue_.clear();
+}
+
+int Iwr6843RdWorker::throttleIntervalMsLocked() const
+{
+    if (forcedMaxDisplayFps_ > 0) {
+        return std::max(1, 1000 / forcedMaxDisplayFps_);
+    }
+    if (computeMsEwma_ <= 30.0) {
+        return 0;   // 17 ms 一帧以内不必限；台机和快笔记本行为不变
+    }
+    // 让 RD 的 CPU 占用约一半：算 40 ms 就 80 ms 出一图（12.5 fps），
+    // 算 100 ms 就压到 5 fps。上限 200 ms 防止极端慢机器画面彻底不动。
+    return int(std::min(200.0, 2.0 * computeMsEwma_));
 }
 
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
@@ -75,11 +107,20 @@ void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool ga
     bool needSchedule = false;
     {
         QMutexLocker lock(&mutex_);
+        // 只给「显示」限频，收包/落盘仍在 UDP 线程全速进行。Windows 笔记本
+        // 上若 RD 单帧算了 40 ms，再按 20 fps 全画就会吃掉两个核、把收包线程
+        // 挤掉包；这里按实测耗时自动把上屏压到约半帧率，数据一帧不少。
+        const int interval = throttleIntervalMsLocked();
+        if (interval > 0 && lastAcceptedTsMs_ > 0 && tsMs > 0
+            && tsMs - lastAcceptedTsMs_ < interval) {
+            return;
+        }
         // 处理跟不上时只留最新一帧：界面可以跳帧，但不能越拖越远
         if (queue_.size() >= 1) {
             queue_.clear();
         }
         queue_.enqueue(qMakePair(frame, tsMs));
+        lastAcceptedTsMs_ = tsMs;
         if (!scheduled_) {
             scheduled_ = true;
             needSchedule = true;
@@ -122,6 +163,9 @@ void Iwr6843RdWorker::processPending()
 QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                                double *peakDb, bool *detected)
 {
+    QElapsedTimer buildTimer;
+    buildTimer.start();
+
     Iwr6843Params p;
     std::vector<float> hf;
     std::vector<float> hs;
@@ -153,8 +197,12 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     //
     // 这一步只加窗和 FFT：不去直流、不减去均值。静止目标本来就该停在零速，
     // 减去快时间均值只会把近距的强反射摊到整个距离谱上。
-    std::vector<std::complex<float>> cube(size_t(chirps) * rx * n);
-    std::vector<std::complex<float>> buf(static_cast<size_t>(std::max(n, dbins)));
+    auto &cube = cube_;
+    auto &buf = fftBuf_;
+    if (cube.size() != size_t(chirps) * size_t(rx) * size_t(n)
+        || buf.size() < size_t(std::max(n, dbins))) {
+        return QImage();
+    }
     for (int c = 0; c < chirps; ++c) {
         for (int r = 0; r < rx; ++r) {
             const qint64 base = qint64(c * rx + r) * n;
@@ -189,7 +237,8 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + dbins/2) % dbins 行，
     // 零速正好在中间行。不做 shift 的话零速在第 0 行，卷到图的上下两侧，
     // 看起来就像"总有一个速度不为 0 的亮点"。
-    std::vector<double> power(size_t(n) * size_t(dbins), 0.0);
+    auto &power = power_;
+    std::fill(power.begin(), power.end(), 0.0);
     for (int t = 0; t < tx; ++t) {
         for (int r = 0; r < rx; ++r) {
             for (int rb = 0; rb < n; ++rb) {
@@ -222,28 +271,32 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // dB 相对中值只用来判「峰值够不够算目标」和状态栏读数，不参与配色。
     // 两张谱图放一起时红色都代表那一帧相对最强的回波，语义一致。
     const double maxVal = std::max(1e-12, *std::max_element(power.begin(), power.end()));
-    std::vector<double> samples(power);
+    auto &samples = samples_;
+    samples = power;
     std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
     const double noise = std::max(samples.at(samples.size() / 2), 1e-12);
 
     QImage img(n, dbins, QImage::Format_RGB32);
     img.fill(Qt::black);
-    double bestDb = -1e9;
+    double bestLinear = -1.0;
     int bestX = -1;
     int bestY = -1;
     for (int rb = 0; rb < n; ++rb) {
         const double *row = power.data() + size_t(rb) * size_t(dbins);
+        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(rb));
         for (int k = 0; k < dbins; ++k) {
             const float v = static_cast<float>(std::clamp(row[k] / maxVal, 0.0, 1.0));
-            img.setPixel(rb, k, jet(v));
-            const double db = 10.0 * std::log10(std::max(row[k], 1e-12) / noise);
-            if (db > bestDb) {
-                bestDb = db;
+            dst[k] = jet(v);
+            // 单调函数：线性最大值就是 dB 最大值。原来每格一次 log10
+            // （16384 次/帧）纯属浪费，笔记本上这块能省下可观的 CPU。
+            if (row[k] > bestLinear) {
+                bestLinear = row[k];
                 bestX = rb;
                 bestY = k;
             }
         }
     }
+    const double bestDb = 10.0 * std::log10(std::max(bestLinear, 1e-12) / noise);
     const bool det = bestX >= 0 && bestDb >= kDetectSnrDb;
 
     // IWR_RD_RAW=<路径>：把本帧的 dB 矩阵按 float32 原样落一份，供
@@ -271,6 +324,22 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 rawDumped.store(true, std::memory_order_relaxed);
             }
         }
+    }
+
+    // 更新「显示限频」用的实测耗时。这里只影响上屏节奏，不改动任何 RD 数值。
+    const double computeMs = double(buildTimer.elapsed());
+    {
+        QMutexLocker lock(&mutex_);
+        computeMsEwma_ = computeMsEwma_ <= 0.0
+                             ? computeMs
+                             : 0.8 * computeMsEwma_ + 0.2 * computeMs;
+    }
+    static int profileCount = 0;
+    static const bool profile = !qgetenv("IWR_RD_PROFILE").isEmpty();
+    if (profile && (++profileCount % 20 == 0)) {
+        qWarning().noquote() << QStringLiteral("[IWR RD] 单帧计算 %1 ms（均值 %2 ms）")
+                                    .arg(computeMs, 0, 'f', 1)
+                                    .arg(computeMsEwma_, 0, 'f', 1);
     }
 
     if (peakX) {

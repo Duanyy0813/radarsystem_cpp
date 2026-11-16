@@ -112,6 +112,9 @@ struct Iwr6843Stats
     qint64 bytes = 0;       // 收到的负载字节数
     qint64 gapFrames = 0;   // 组装时补过零的坏帧数（丢包被填平的那几帧）
     qint64 foreignPackets = 0; // 非 DCA 源地址的包数（真机模式直接丢弃，不参与组帧）
+    // 操作系统实际给的 UDP 收缓冲（字节）。Windows 会静默截断过大的 SO_RCVBUF，
+    // 状态栏显示实际值，换机后一眼能看出是不是被系统限到了几十 KB。
+    qint64 recvBufferBytes = 0;
     double fps = 0.0;       // 最近一个统计窗口的帧率
     double mbps = 0.0;      // 最近一个统计窗口的负载数据率（MB/s）
     int offsetSamples = -1; // 流起点对齐偏移（样本数），-1 = 尚未锁定
@@ -143,7 +146,8 @@ signals:
     void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void aligned(int dropSamples, double sharpness);
     void statsChanged(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                      double fps, double mbps, qint64 gapFrames, qint64 foreignPackets);
+                      double fps, double mbps, qint64 gapFrames, qint64 foreignPackets,
+                      qint64 recvBufferBytes);
     void errorOccurred(const QString &text);
     void finished();
 
@@ -197,7 +201,8 @@ private slots:
     void onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
                          bool gapFilled);
     void onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                         double fps, double mbps, qint64 gapFrames, qint64 foreignPackets);
+                         double fps, double mbps, qint64 gapFrames, qint64 foreignPackets,
+                         qint64 recvBufferBytes);
     void onAligned(int dropSamples, double sharpness);
 
 private:

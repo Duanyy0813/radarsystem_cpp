@@ -1,6 +1,7 @@
 #include "Iwr6843Radar.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QRegularExpression>
@@ -365,10 +366,21 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
     // 或任何本机进程都能往 4098 灌合成 ADC，和真实流一起参与序号/字节计数，
     // 最终在 RD 上混出一个看似"运动目标"的亮点。只听模式下留空，合成/回放
     // 工具从本机 192.168.33.30 发包仍要走同一条链路。
-    const bool filterSource = !allowedSourceIp.isEmpty();
+    // 源地址比较用 32 位 IPv4 整数，不在每个包上转 QString。DCA 是 20 Hz ×
+    // 270 包/s，笔记本上每秒 5400 次字符串分配 + IPv6 映射判断会明显放大卡顿。
+    const QHostAddress allowedAddr(allowedSourceIp);
+    const bool filterSource = !allowedSourceIp.isEmpty() && !allowedAddr.isNull()
+                              && allowedAddr.toIPv4Address() != 0;
+    const quint32 allowedV4 = filterSource ? allowedAddr.toIPv4Address() : 0;
     qint64 foreignPackets = 0;
 
     QUdpSocket sock;
+    // 7.9 MB/s ≈ 5400 包/s 的突发很容易把默认 64 KB 缓冲打满。必须在 bind
+    // 之前申请：Windows 下 bind 之后再改 SO_RCVBUF 对新会话不一定生效。
+    // 这里只是"要"，Windows 会在策略上限处静默截断，所以再把实际值读回来
+    // 放进状态栏，换机后不用猜是不是被系统限到了几十 KB。
+    constexpr int kRecvBufferBytes = 16 * 1024 * 1024;
+    sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, kRecvBufferBytes);
     if (!sock.bind(QHostAddress(bindIp), quint16(port),
                    QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
         emit errorOccurred(QStringLiteral("绑定 %1:%2 失败：%3")
@@ -378,10 +390,15 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
         emit finished();
         return;
     }
-    // 7.9 MB/s 的突发很容易把默认 64 KB 缓冲打满，收缓冲直接要 16 MB。
-    // 这里只能"要"，Windows 会在策略上限处静默截断；真被截断了，丢包率会在
-    // 状态栏的「丢包 x%」上如实反映出来，而不是靠代码里补零掩盖。
-    sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16 * 1024 * 1024);
+    // Qt 在 Windows 上是延迟创建 SOCKET 的：bind 前 setSocketOption 只记在
+    // 待应用表里，真正 bind 时未必落到原生 socket 上。bind 后再设一次并读回，
+    // 确保拿到的是内核实际缓冲（原生 Winsock 可以稳定设到 16 MB）。
+    sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, kRecvBufferBytes);
+    const qint64 recvBufferBytes =
+        sock.socketOption(QAbstractSocket::ReceiveBufferSizeSocketOption).toLongLong();
+    qWarning().noquote() << QStringLiteral("[IWR UDP] 收缓冲申请 %1 MB，系统实际 %2 MB")
+                                .arg(double(kRecvBufferBytes) / (1024.0 * 1024.0), 0, 'f', 1)
+                                .arg(double(recvBufferBytes) / (1024.0 * 1024.0), 0, 'f', 1);
 
     SimpleFft fft(numSamples);
 
@@ -432,12 +449,9 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                     continue;
                 }
                 if (filterSource) {
-                    QString src = sender.toString();
-                    if (src.startsWith(QLatin1String("::ffff:"))
-                        && sender.toIPv4Address() != 0) {
-                        src = QHostAddress(sender.toIPv4Address()).toString();
-                    }
-                    if (src != allowedSourceIp) {
+                    // 只比 IPv4 整数。Qt 在 IPv4 socket 上给的就是 IPv4 地址；
+                    // 即便是 ::ffff:a.b.c.d 映射形式，toIPv4Address() 也能还原。
+                    if (sender.toIPv4Address() != allowedV4) {
                         // 不更新 packets/lost/expectedByte：外来流必须对这个
                         // 收包器完全不可见，否则一样会把真实帧的字节位置带偏。
                         ++foreignPackets;
@@ -589,14 +603,15 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
             const double fps = double(winFrames) * 1000.0 / double(span);
             const double mbps = double(winBytes) / (double(span) / 1000.0) / 1e6;
             emit statsChanged(frames, packets, lost, bytes, fps, mbps, gapFrames,
-                              foreignPackets);
+                              foreignPackets, recvBufferBytes);
             winStart = now;
             winFrames = 0;
             winBytes = 0;
         }
     }
 
-    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0, gapFrames, foreignPackets);
+    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0, gapFrames,
+                      foreignPackets, recvBufferBytes);
     emit finished();
 }
 
@@ -1163,7 +1178,7 @@ void Iwr6843Radar::onReceiverFrame(const QByteArray &frame, qint64 tsMs, int pac
 
 void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
                                    double fps, double mbps, qint64 gapFrames,
-                                   qint64 foreignPackets)
+                                   qint64 foreignPackets, qint64 recvBufferBytes)
 {
     stats_.frames = frames;
     stats_.packets = packets;
@@ -1173,6 +1188,7 @@ void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, q
     stats_.mbps = mbps;
     stats_.gapFrames = gapFrames;
     stats_.foreignPackets = foreignPackets;
+    stats_.recvBufferBytes = recvBufferBytes;
     emit statsTextChanged(statsText());
 }
 
@@ -1205,6 +1221,10 @@ QString Iwr6843Radar::statsText() const
                                 : QStringLiteral("未锁定"));
     if (stats_.foreignPackets > 0) {
         text += QStringLiteral(" · 外来包 %1").arg(stats_.foreignPackets);
+    }
+    if (stats_.recvBufferBytes > 0) {
+        text += QStringLiteral(" · 缓冲 %1 MB")
+                    .arg(double(stats_.recvBufferBytes) / (1024.0 * 1024.0), 0, 'f', 1);
     }
     return text;
 }

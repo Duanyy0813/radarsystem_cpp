@@ -60,6 +60,8 @@ signals:
     void rdPeakReady(int x, int y, double db, bool detected, qint64 frameTsMs);
 
 private:
+    // 调用时必须持有 mutex_。
+    int throttleIntervalMsLocked() const;
     QImage buildRd(const QByteArray &frame, int *peakX, int *peakY, double *peakDb,
                    bool *detected);
 
@@ -72,6 +74,20 @@ private:
     SimpleFft dopplerFft_;
     std::vector<float> hannFast_;
     std::vector<float> hannSlow_;
+
+    // 帧缓冲在 setParams() 里按当前波形一次分配、逐帧复用。笔记本上每帧
+    // 786 KB cube + 131 KB power 的反复 new/delete 会明显放大卡顿，但数值不变。
+    std::vector<std::complex<float>> cube_;
+    std::vector<std::complex<float>> fftBuf_;
+    std::vector<double> power_;
+    std::vector<double> samples_;
+
+    // 上屏限频（只作用于显示，不影响收包/落盘）。0 = 按单帧计算耗时自动决定：
+    // 计算 ≤30 ms 不限帧；超过后按 2×耗时拉长间隔，最多降到 5 fps。
+    // IWR_RD_MAX_FPS 可强制指定；IWR_RD_PROFILE=1 打印单帧计算耗时。
+    int forcedMaxDisplayFps_ = 0;
+    double computeMsEwma_ = 0.0;
+    qint64 lastAcceptedTsMs_ = 0;
 
     // 上屏的 dB 直接取本帧实测值，不做任何时域滤波：画面/数值就是这一帧
     // 传感器读到的数据。想让画面稳，唯一正确的方向是把「读」做稳（不丢包、
