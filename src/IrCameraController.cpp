@@ -15,9 +15,15 @@
 // AGC：原始 A/D 量（偏置约 3600、动态约 100~150 counts）拉伸到 0..255。
 // 行序自下而上 -> 显示要行倒序。伪彩三套：灰度 / 铁红 / jet。
 // 用 1%/99% 百分位估计区间（隔点采样，回调线程不能做重活）。
+//
+// 左右方向随安装方向而定（SDK 手册 §6.1/§6.3）：现场这台需要 180°
+// （行倒序 + 左右翻转）才与真实场景、RealSense 一致。默认开左右翻转，
+// RADAR_IR_MIRROR=0 可关掉（只剩行倒序），换安装方向时无需重编译即可选。
+// 这里只影响显示图；落盘的 infrared.raw 始终是 SDK 原始 int16，绝不改。
 // ---------------------------------------------------------------------------
 QImage IrCameraController::renderRaw(const QByteArray &raw, int w, int h, int palette)
 {
+    static const bool mirrorH = qgetenv("RADAR_IR_MIRROR") != "0";
     if (w <= 0 || h <= 0 || raw.size() < w * h * 2) {
         return QImage();
     }
@@ -42,7 +48,9 @@ QImage IrCameraController::renderRaw(const QByteArray &raw, int w, int h, int pa
         const short *row = src + (h - 1 - y) * w;   // 行倒序：第 0 行是画面底部
         QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
         for (int x = 0; x < w; ++x) {
-            int v = (int(row[x]) - lo) * 255 / (hi - lo);
+            // mirrorH 时列也倒序：row[w-1-x] -> dst[x]，即整体旋转 180°
+            const int srcX = mirrorH ? (w - 1 - x) : x;
+            int v = (int(row[srcX]) - lo) * 255 / (hi - lo);
             v = std::max(0, std::min(255, v));
             int r = v, g = v, b = v;
             if (palette == 1) {          // ironbow（铁红）：黑->紫->红->黄->白

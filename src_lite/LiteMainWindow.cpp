@@ -799,7 +799,7 @@ void LiteMainWindow::buildUi()
     iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
 
     infraredLabel_ = makeView(QStringLiteral("红外热像（打开红外后显示）"));
-    infraredLabel_->setToolTip(QStringLiteral("Mars 热像 256×192，行倒序 + 1%/99% AGC 铁红伪彩"));
+    infraredLabel_->setToolTip(QStringLiteral("Mars 热像 256×192，180° 旋转（行倒序+左右翻转）+ 1%/99% AGC 铁红伪彩；镜像方向可用 RADAR_IR_MIRROR=0 切换"));
 
     auto *viewRow = new SquareViewRow(center);
     viewRow->setViews({
@@ -3535,7 +3535,7 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
     // 显示链路：worker 已做行倒序 + AGC 伪彩，UI 侧应拿到 256×192 的图
     check(!lastInfraredImage_.isNull() && lastInfraredImage_.width() == 256
           && lastInfraredImage_.height() == 192,
-          "红外伪彩图已生成（256×192，行倒序 + AGC）");
+          "红外伪彩图已生成（256×192，180° 旋转[行倒序+左右翻转] + AGC）");
 
     const qint64 frameBytes = 256 * 192 * 2;   // 98304
     const QFileInfo irInfo(d.filePath(QStringLiteral("infrared.raw")));
