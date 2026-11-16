@@ -17,6 +17,7 @@
 
 #include "PointCloudTypes.h"
 #include "RawFrameSlice.h"
+#include "SessionSync.h"
 
 // 单帧采集包：雷达处理结果 + 与该帧采集时刻对齐的视频帧。
 // 经排队连接送到写线程，所以需要注册成 metatype（QByteArray/QVector 浅拷贝）。
@@ -42,7 +43,7 @@ Q_DECLARE_METATYPE(RecordBundle)
 // 极简 MJPEG AVI 封装器（纯 Qt，无外部依赖）。
 // 帧到达即将 JPEG 字节追加进 'movi' 列表（零转码）；close() 时回填 RIFF 尺寸、
 // 总帧数与实测帧率（由首末帧时间戳推导），并写出 idx1 索引。
-// 相机帧跟随雷达帧率（~10fps），产物为 camera.avi，绝大多数播放器可播。
+// 相机帧跟随雷达帧率（~10fps），产物为 video.avi，绝大多数播放器可播。
 class MjpegAviWriter
 {
 public:
@@ -85,22 +86,21 @@ private:
 };
 
 // 一次采集要保存哪些内容。精简版（只做视频 + RD 谱）用它关掉视频或原始雷达数据。
-// 三个开关互相独立；frames.csv 是索引（每帧时间戳/对齐偏差，几 KB），
-// 只要采集就写，不算"数据"。
+// 三个开关互相独立；huawei_timestamps.csv 是华为雷达的帧索引（每帧时间戳/字节偏移），
+// sync.csv 是四路对齐表 —— 这两份只要采集就写，不算"数据"。
 struct RecordSaveOptions
 {
     bool savePoints = true; // points.jsonl（点云版专用，精简版恒为 false）
-    bool saveVideo = true;  // camera.avi
-    bool saveRadar = true;  // raw_serial.dat（只含完整帧的可回放串口字节）
+    bool saveVideo = true;  // video.avi
+    bool saveRadar = true;  // huawei.dat（只含完整帧的可回放串口字节）
     // 视频帧从哪来：
     //   false = 每个雷达帧取一张相机帧（旧行为，视频帧率 = 雷达帧率 ~15.8fps）
     //   true  = 相机帧流独立落盘（视频帧率 = 相机帧率 30fps）
     // 后者才是"忠实录像"：帧率与真实时间一致，任何播放器按 30fps 播也不会变快；
-    // frames.csv 的 camFrameIdx 仍指向该雷达帧对应的视频帧序号。
+    // video_timestamps.csv 记的是视频自己的每帧时刻，与雷达帧无关。
     bool videoFromCameraFrames = false;
-    // RealSense 深度原始序列（depth_u16.raw + depth_frames.csv）。
+    // RealSense 深度原始序列（depth.raw + depth_timestamps.csv）。
     // 只有外部视频源真正有深度帧时才会写文件；普通 USB 摄像头勾了也不会产出。
-    // 必须与 saveVideo 一起开：深度帧号就是 camera.avi 的帧号。
     bool saveDepth = false;
 };
 
@@ -111,55 +111,60 @@ class RecordingWriter : public QObject
     Q_OBJECT
 
 public slots:
-    // 创建目录并按需打开 raw_serial.dat / frames.csv / points.jsonl；失败返回 false。
+    // 创建目录并按需打开 huawei.dat / huawei_timestamps.csv / points.jsonl；失败返回 false。
     // 声明为 slot 以便主线程经 BlockingQueuedConnection 调用（跨线程安全）。
-    // saveRadar=false 时不建 raw_serial.dat，savePoints=false 时不建 points.jsonl。
+    // saveRadar=false 时不建 huawei.dat，savePoints=false 时不建 points.jsonl。
+    // t0Ms = 录制窗口起点（session.json 的 t0Ms），所有 *_timestamps.csv 的
+    // offsetMs 都以它为基准；sync  收集本会话各模态的帧号/时间戳（可为 nullptr）。
     bool start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar,
-               bool videoFromCameraFrames);
+               bool videoFromCameraFrames, qint64 t0Ms, SessionSyncCollector *sync);
 
     void saveBundle(const RecordBundle &bundle);
-    // 相机帧流式落盘（videoFromCameraFrames 模式）。按到达顺序追加进 camera.avi，
-    // 视频帧率因此等于相机帧率，与真实时间 1:1。
+    // 相机帧流式落盘（videoFromCameraFrames 模式）。按到达顺序追加进 video.avi，
+    // 视频帧率因此等于相机帧率，与真实时间 1:1。同时逐帧写 video_timestamps.csv。
     void saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 深度帧：与 saveCameraFrame 成对调用（同一个 RGB 帧）。懒创建文件，
-    // 没收到过深度帧就不会留下空文件。frameIdx 直接取 camera.avi 当前帧号，
-    // 保证「按视频帧号找深度」不需要再猜偏移量。
+    // 没收到过深度帧就不会留下空文件。深度有自己独立的帧号（= depth.raw 的帧序），
+    // rgbFrameIdx 列记下同刻的视频帧号，两边都能查。
     void saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs, int width, int height,
                         double depthScale, const QByteArray &z16);
     // 串口原始字节追加。由主线程转发（排队连接），真正落盘发生在本写线程，
     // 主线程不做任何文件 IO —— 慢盘上原来每几 KB 一次 write 足以卡住界面。
     // 字节不直接落盘：先过整帧切片（见 RawFrameSlice.h），只有完整帧写进
-    // raw_serial.dat，窗口首尾的残帧丢弃 —— 残帧的 chirp 数凑不满 3072，
-    // 留着会让「csv 第 i 行 ↔ raw 第 i 帧」整体错位一格。
+    // huawei.dat，窗口首尾的残帧丢弃 —— 残帧的 chirp 数凑不满 3072，
+    // 留着会让「时间戳表第 i 行 ↔ dat 第 i 帧」整体错位一格。
     void appendRaw(const QByteArray &data);
-    // 收尾：合成 camera.avi 收口、写 metadata.json、关闭文件、发 finished。
+    // 收尾：合成 video.avi 收口、写 metadata.json、关闭文件、发 finished。
     // meta 由主线程组装（含原始字节数等只有主线程知道的统计）。
     void finish(const QJsonObject &meta);
 
 signals:
     void finished(const QString &dirPath, int framesSaved);
     void ioError(const QString &text);
-    // 首帧真正写进 frames.csv / camera.avi 的时刻（写线程里打，单位墙钟 ms）。
+    // 首帧真正写进 huawei_timestamps.csv / video.avi 的时刻（写线程里打，单位墙钟 ms）。
     // 用来回答「点了采集之后，数据到底多久才开始落盘」——建目录、开文件、
     // 等下一个雷达帧、等对齐用的摄像头帧，这些都算在这段延迟里。
     void firstFrameSaved(qint64 epochMs, qint64 radarTsMs, bool withVideo);
 
 private:
     QString dirPath_;
-    QFile rawFile_;      // 串口原始字节（本质检流，字节序与到达顺序一致）
-    QFile framesCsv_;
+    QFile rawFile_;      // huawei.dat：串口整帧字节（本质检流，字节序与到达顺序一致）
+    QFile huaweiCsv_;    // huawei_timestamps.csv：华为雷达的帧索引（帧号 ↔ dat 偏移）
+    QFile videoCsv_;     // video_timestamps.csv：视频每一帧的采集时刻
     QFile pointsJsonl_;
-    QFile depthFile_;    // depth_u16.raw：uint16 小端、行主序、逐帧连续追加
-    QFile depthCsv_;     // depth_frames.csv：帧号/时间戳/字节偏移索引
+    QFile depthFile_;    // depth.raw：uint16 小端、行主序、逐帧连续追加
+    QFile depthCsv_;     // depth_timestamps.csv：深度帧的索引与字节偏移
     MjpegAviWriter video_;
     bool savePoints_ = true;
     bool saveVideo_ = true;
     bool videoFromCameraFrames_ = false;
+    qint64 t0Ms_ = 0;                // 会话起点：offsetMs = tsMs - t0Ms
+    SessionSyncCollector *sync_ = nullptr;
     // 视频帧序号按相机时间戳记账：雷达帧落盘时用 camOffsetMs 反查对应的视频帧号，
-    // 这样 frames.csv 的 camFrameIdx 在"相机帧流"模式下依然指向正确的视频帧。
+    // 这样 huawei_timestamps.csv 的 camFrameIdx 在"相机帧流"模式下依然指向正确的视频帧。
     QHash<qint64, int> videoIdxByCamTs_;
     int framesSaved_ = 0;
-    // raw_serial.dat 的整帧切片：只让完整帧落盘（窗口首尾的残帧丢弃）
+    // huawei.dat 的整帧切片：只让完整帧落盘（窗口首尾的残帧丢弃）
     RawFrameSlicer rawSlicer_;
     int rawFlushMb_ = 0;   // 已落盘 MB 数，跨过 1 MB 边界时 flush 一次
     int skippedBundles_ = 0; // 没有对应 raw 完整帧、因此没写 csv 的帧数
@@ -175,15 +180,20 @@ private:
 
 // 采集管理器（主线程）：定时窗口 + 串口原始字节流式落盘 + 帧关联。
 //
-// 一次采集 = <exe>/captures/capture_<时间>/ 目录：
-//   raw_serial.dat         录制窗口内完整的雷达帧（整帧边界对齐，首尾残帧已剔除，
-//                          Load Data 可回放）
-//   frames.csv             每帧索引、时间戳、视频对齐偏差、点数（一行一帧）
-//   points.jsonl           点云（一行 = 一帧的点云，JSON Lines）
-//   camera.avi             全部视频帧合成的 MJPEG AVI（相机未开则无此文件）
-//   depth_u16.raw          RealSense 深度原始序列（uint16 小端，逐帧连续）
-//   depth_frames.csv       深度帧索引：视频帧号、RGB/深度时间戳、字节偏移
-//   metadata.json          采集元信息（含视频与深度格式说明）
+// 一次采集 = <exe>/captures/capture_<时间>/ 目录。四路传感器各存一个数据文件，
+// 各带一份自己的时间戳表，另有一份对齐表把四路串起来：
+//   video.avi              ① RGB（MJPEG，原生分辨率）
+//   video_timestamps.csv   ① 视频每帧：帧号、墙钟、相对 t0 偏移
+//   depth.raw              ② RealSense 深度（uint16 小端，逐帧连续）
+//   depth_timestamps.csv   ② 深度每帧：帧号、墙钟、偏移、字节偏移、对应视频帧号
+//   huawei.dat             ③ 华为雷达串口整帧字节（帧边界对齐，可回放）
+//   huawei_timestamps.csv  ③ 华为每帧：帧号、墙钟、偏移、dat 内字节偏移
+//   ti.bin                 ④ TI IWR6843 原始 ADC 整帧
+//   ti_timestamps.csv      ④ TI 每帧：帧号、墙钟、偏移、bin 内字节偏移、包数、是否补零
+//   sync.csv               帧同步表：每个对齐单元给出四路各自的原始帧号与对齐误差
+//   session.json           会话元信息（t0、各流是否启用、指向哪几个文件）
+//   metadata.json          本次采集的统计（字节数、丢帧、格式说明）
+//   points.jsonl           点云（一行 = 一帧的点云，点云版才有）
 //
 // 帧关联：ProcessingWorker 对每帧先后发 pointCloudReady（点云）和
 // frameProcessed（结果 + 时间戳）。两者用相同时间戳，管理器按时间戳把点云
@@ -207,6 +217,10 @@ public:
     // 记下"点击开始采集"的墙钟时刻（ms），只进 metadata，用于事后核对
     // 点击 → 录制窗口打开 → 首帧落盘 这条延迟链。0 表示非按钮触发（自测）。
     void setClickTimestamp(qint64 epochMs) { clickAtMs_ = epochMs; }
+
+    // 本会话的帧索引收集器（四路共用，由主线程创建并持有）。
+    // 必须在 start() 之前设置：写线程在 start 里就拿到这个指针。
+    void setSyncCollector(SessionSyncCollector *c) { syncCollector_ = c; }
 
 public slots:
     // durationSec: 采集时长（秒），到点自动收尾；提前调用 stop() 也完整落盘。
@@ -234,7 +248,7 @@ public slots:
     void onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
                       const QByteArray &camJpeg, int camWidth, int camHeight,
                       bool hasCam, qint64 camOffsetMs);
-    // 相机帧流（videoFromCameraFrames 模式）：每帧都写进 camera.avi。
+    // 相机帧流（videoFromCameraFrames 模式）：每帧都写进 video.avi。
     // 与雷达帧解耦——视频不再等雷达帧，帧率 = 相机帧率。
     void onCameraFrame(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // RealSense 深度帧（与 onCameraFrame 成对、同一次 RGB 帧回调里先后调用）。
@@ -265,7 +279,7 @@ private:
     void finalize();
     void pruneStalePending();
     // 首帧判定：录制起点落在该帧传输中途时，它的串口字节有一部分在窗口之外、
-    // 不会进 raw_serial.dat，写进 frames.csv 只会让回放比 csv 少一帧。
+    // 不会进 huawei.dat，写进 huawei_timestamps.csv 只会让回放比 csv 少一帧。
     // 返回 true 表示这一帧应当丢弃。chirps/samples 为 0（未知帧长）时判不了，按不丢处理。
     bool firstFrameStraddles(int chirps, int samples, qint64 frameTsMs);
 
@@ -281,14 +295,14 @@ private:
     QDateTime expireAt_;
     int durationSec_ = 0;   // 本次采集总时长，倒计时播报用
     int lastTickSec_ = -1;  // 上一次已播报的剩余秒数（去重用）
-    // 录制窗口起点（墙钟 ms）：早于它的雷达帧不计入 frames.csv。
+    // 录制窗口起点（墙钟 ms）：早于它的雷达帧不计入 huawei_timestamps.csv。
     // 点击瞬间可能已有一帧在串口管线里收齐，它的采集时刻在窗口之外，
     // 而摄像头此刻才刚切进录制模式，视频第一帧必然晚它一整帧以上 ——
     // 放进来的话首行就是一条"偏差超半个帧周期"的假对齐。
     qint64 windowStartMs_ = 0;
     int droppedBeforeWindow_ = 0;
     // 首帧结构性裁剪：录制起点几乎必然落在某个雷达帧的传输中途，那一帧的字节
-    // 有一部分在窗口之外、不会进 raw_serial.dat。见 .cpp 里的注释。
+    // 有一部分在窗口之外、不会进 huawei.dat。见 .cpp 里的注释。
     bool firstBundleChecked_ = false;
     int droppedStraddle_ = 0;
     QString dirPath_;
@@ -306,6 +320,9 @@ private:
 
     QThread writerThread_;
     RecordingWriter *writer_ = nullptr;
+    // 四路帧索引收集器（不拥有）：写线程往里记视频/深度/华为的帧号，
+    // TI 那一路由 iwr6843-writer 记同一个对象，收尾后由主线程据此写 sync.csv
+    SessionSyncCollector *syncCollector_ = nullptr;
 
     // 10 秒配不上对儿的点云帧直接丢，防泄漏（正常配对延迟 < 1s）
     static constexpr qint64 kPairTimeoutMs = 10000;

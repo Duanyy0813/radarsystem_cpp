@@ -13,8 +13,9 @@
     偏移 10  1456 B 原始 ADC 负载
 
 用法：
-    python replay_dca.py captures/iwr6843_xxx/iwr6843_adc.bin [--fps 20] [--frames 30]
-    python replay_dca.py <bin> --frames 0        # 0 = 全部
+    python replay_dca.py captures/capture_xxx            # 直接给会话目录
+    python replay_dca.py captures/capture_xxx/ti.bin [--fps 20] [--frames 30]
+    python replay_dca.py <bin> --frames 0                # 0 = 全部
 """
 
 import argparse
@@ -30,15 +31,28 @@ HEADER = 10
 DCA_DATA = ("192.168.33.30", 4098)
 
 
+def find_bin(target):
+    """参数既可以是 ti.bin 本身，也可以是会话目录（自动找 ti.bin / 旧的 iwr6843_adc.bin）。"""
+    if os.path.isfile(target):
+        return target
+    for base, name in ((target, "ti.bin"), (target, "iwr6843_adc.bin"),
+                       (os.path.join(target, "iwr6843"), "iwr6843_adc.bin")):
+        path = os.path.join(base, name)
+        if os.path.isfile(path):
+            return path
+    return target
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("bin")
+    ap.add_argument("bin", help="ti.bin 或会话目录")
     ap.add_argument("--fps", type=float, default=20.0)
     ap.add_argument("--frames", type=int, default=0, help="0 = 全部")
     ap.add_argument("--loop", action="store_true", help="发完循环重发，直到 Ctrl-C")
     ap.add_argument("--host", default=DCA_DATA[0])
     ap.add_argument("--port", type=int, default=DCA_DATA[1])
     args = ap.parse_args()
+    args.bin = find_bin(args.bin)
 
     size = os.path.getsize(args.bin)
     total = size // FRAME_BYTES

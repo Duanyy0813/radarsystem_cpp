@@ -10,11 +10,11 @@
 //
 // 为什么需要它：
 //   录制窗口的起点/终点几乎必然落在某个雷达帧的传输中途 —— 那一帧的头或尾字节
-//   在窗口之外，raw_serial.dat 里就只剩一个残帧。残帧有两个害处：
+//   在窗口之外，huawei.dat 里就只剩一个残帧。残帧有两个害处：
 //     1. 数据本身不完整（chirp 数凑不满 3072），下游做 FFT/CFAR 没有任何意义；
-//     2. frames.csv 一行对应一帧，下游按第 i 行去 raw 里取第 i 帧时，残帧会让
+//     2. huawei_timestamps.csv 一行对应一帧，下游按第 i 行去 raw 里取第 i 帧时，残帧会让
 //        后面所有帧整体错位一格 —— 这类错误不会报错，只会让结果全错。
-//   所以 raw_serial.dat 只写整帧：帧首之前的字节、未收齐的帧尾一律丢弃。
+//   所以 huawei.dat 只写整帧：帧首之前的字节、未收齐的帧尾一律丢弃。
 //
 // 帧边界判定与 RadarParser 完全一致（同一份串口协议）：
 //   包 = "ICLH" + payloadLen(u16 小端 @+4) + payload + "ICLT"，每包 2 个 chirp；
@@ -22,7 +22,7 @@
 //   frameNum 变化即帧边界，一帧固定 3072 chirps = 1536 包。
 //
 // 关键约定：一帧只有在「看到下一帧的首包」时才算收全（= 解析器收尾的时机）。
-// 因此写进 raw 的帧集合与 frames.csv 的行严格一一对应：
+// 因此写进 raw 的帧集合与 huawei_timestamps.csv 的行严格一一对应：
 //   多一帧会让 raw 末尾多出 csv 没有的一帧，少一帧会让下游错位。
 class RawFrameSlicer
 {
@@ -68,7 +68,7 @@ public:
         drain();
     }
 
-    // 收尾：最后一组即使凑满 1536 包也不写 —— frames.csv 里不会有这一行
+    // 收尾：最后一组即使凑满 1536 包也不写 —— huawei_timestamps.csv 里不会有这一行
     // （解析器要等到下一帧的首包才收尾），写了就比 csv 多一帧。
     void end()
     {
@@ -88,7 +88,7 @@ public:
 
     // 采集收尾时的对齐：只保留前 n 个已写出的帧，返回文件应保留的字节数。
     // 停止采集那一刻，串口字节已经到齐但解析结果还在管线里排队，raw 于是可能
-    // 比 frames.csv 多一两帧。这种帧虽然完整，却没有对应的 csv 行，留着同样会让
+    // 比 huawei_timestamps.csv 多一两帧。这种帧虽然完整，却没有对应的 csv 行，留着同样会让
     // 下游错位，所以由调用方把文件截到这个字节数。
     std::int64_t keepFrames(std::int64_t n)
     {
@@ -105,6 +105,21 @@ public:
         frameEnds_.resize(std::size_t(n));
         droppedBytes_ = received_ - written_;
         return bytes;
+    }
+
+    // 第 i 帧（0 起）写完之后的累计字节数 = 该帧在文件里的结束位置。
+    // 第 i 帧的起始字节 = frameEnd(i-1)。落盘时要在时间戳表里记每帧的
+    // byteOffset，就用这两个值算 —— 不能用 written()，因为此刻文件里
+    // 可能已经比 csv 多写了一两帧（收尾时才会截掉）。
+    std::int64_t frameEnd(std::int64_t i) const
+    {
+        if (i < 0) {
+            return 0;
+        }
+        if (std::size_t(i) >= frameEnds_.size()) {
+            return written_;
+        }
+        return frameEnds_[std::size_t(i)];
     }
 
     // ---- 统计（metadata 与日志用）----

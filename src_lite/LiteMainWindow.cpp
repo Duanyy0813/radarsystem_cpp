@@ -233,7 +233,8 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(cameraButton_, &QPushButton::clicked, this, &LiteMainWindow::onCameraStartClicked);
     connect(recordButton_, &QPushButton::clicked, this, &LiteMainWindow::onRecordClicked);
     connect(loadDataButton_, &QPushButton::clicked, this, &LiteMainWindow::loadDataFile);
-    // depth_frames.csv 的 frameIdx 就是 camera.avi 的帧号，两个开关必须同开同关
+    // 深度与视频成对产生（同一次 frameset），所以两个开关必须同开同关：
+    // 只有 RGB 帧到了才会写对应那帧的深度，单独开深度没有意义
     connect(saveDepthCheck_, &QCheckBox::toggled, this, [this](bool on) {
         if (on && !saveVideoCheck_->isChecked()) {
             saveVideoCheck_->setChecked(true);
@@ -348,6 +349,9 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
                                .arg(frames)
                                .arg(double(bytes) / 1e6, 0, 'f', 1)
                                .arg(dir));
+                // TI 写线程已经关完文件：四路帧索引齐了，可以出对齐表
+                syncAwaitIwr_ = false;
+                tryWriteSyncIndex();
                 if (iwrSelfTest_) {
                     verifyIwrSelfTest(dir, frames, bytes);
                 } else if (sessionSelfTest_) {
@@ -561,23 +565,23 @@ void LiteMainWindow::buildUi()
     capRow->setContentsMargins(8, 6, 8, 6);
     saveVideoCheck_ = new QCheckBox(QStringLiteral("保存视频"), capBox);
     saveVideoCheck_->setChecked(true);
-    saveVideoCheck_->setToolTip(QStringLiteral("camera.avi：相机原始分辨率的 MJPEG，帧率 = 相机帧率"));
+    saveVideoCheck_->setToolTip(QStringLiteral("video.avi：相机原始分辨率的 MJPEG，帧率 = 相机帧率"));
     saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据"), capBox);
     saveRadarCheck_->setChecked(true);
-    saveRadarCheck_->setToolTip(QStringLiteral("raw_serial.dat：华为雷达的串口字节，只含完整帧，可回放"));
+    saveRadarCheck_->setToolTip(QStringLiteral("huawei.dat：华为雷达的串口字节，只含完整帧，可回放"));
     saveDepthCheck_ = new QCheckBox(QStringLiteral("保存深度"), capBox);
     saveDepthCheck_->setChecked(true);
     // 只有 RealSense 源才有深度帧；普通 USB 摄像头下灰掉，避免勾了却没文件
     saveDepthCheck_->setEnabled(false);
     saveDepthCheck_->setToolTip(QStringLiteral(
-        "仅在选择 RealSense 视频源时可用。保存 uint16 原始深度序列 + "
-        "depth_frames.csv 索引，帧号与 camera.avi 一一对应；需同时保存视频。"));
-    // TI 雷达也由这次「开始采集」统一起停，产物落在同一会话目录的 iwr6843/ 下，
+        "仅在选择 RealSense 视频源时可用。保存 uint16 原始深度序列 depth.raw + "
+        "depth_timestamps.csv（深度自己的帧号，另记 rgbFrameIdx 指向视频帧）；需同时保存视频。"));
+    // TI 雷达也由这次「开始采集」统一起停，产物落在同一个会话目录里（ti.bin），
     // 与视频/深度/华为雷达共用一个 t0（session.json），这才是四路同步采集。
     iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存 TI 雷达 ADC"), capBox);
     iwrSaveCheck_->setChecked(true);
     iwrSaveCheck_->setToolTip(QStringLiteral(
-        "随本次采集一起起停，写进同一会话目录的 iwr6843/ 子目录。\n"
+        "随本次采集一起起停，写进同一个会话目录（ti.bin + ti_timestamps.csv）。\n"
         "每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时，注意磁盘）。\n"
         "需要先在「IWR6843」分组里点「开始推流」。"));
     speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
@@ -652,7 +656,7 @@ void LiteMainWindow::buildUi()
     parserLabel_ = new QLabel(QStringLiteral("解析: 0.00 fps"), center);
     loadDataButton_ = new QPushButton(QStringLiteral("回放录制文件..."), center);
     loadDataButton_->setToolTip(QStringLiteral("没有雷达时用它验证解析与 RD 谱显示：\n"
-                                               "把 raw_serial.dat 分块喂给同一个解析器"));
+                                               "把 huawei.dat 分块喂给同一个解析器"));
     statusRow->addWidget(rxRateLabel_);
     statusRow->addSpacing(16);
     statusRow->addWidget(frameRateLabel_);
@@ -767,6 +771,11 @@ void LiteMainWindow::buildDataPipeline()
                 // 自动到时（倒计时结束）走的也是这里：TI 雷达必须跟着同一次收尾，
                 // 否则它会一直写下去，下次采集就对不齐了
                 finishIwrSessionRecording(QStringLiteral("auto"));
+                // 对齐表要等两个写线程都收完才写：TI 若还在写，syncPendingDir_
+                // 先记下来，等它的 finished 到了再落盘（见 tryWriteSyncIndex）
+                syncPendingDir_ = dirPath;
+                syncPendingT0Ms_ = recorder_ ? recorder_->windowStartMs() : 0;
+                tryWriteSyncIndex();
                 // 收尾耗时：从点「停止」到文件全部关好。自动到时收尾没有点击时刻，
                 // 用 0 表示（跳过这条）。
                 if (captureStopClickMs_ > 0) {
@@ -809,7 +818,7 @@ void LiteMainWindow::buildDataPipeline()
     // 不必用固定时间去"猜"摄像头什么时候到
     connect(cameraSync_, &CameraSyncController::frameCaptured,
             this, &LiteMainWindow::flushAligned);
-    // 录制期相机帧逐帧进 camera.avi（不经过雷达帧），视频帧率 = 相机帧率。
+    // 录制期相机帧逐帧进 video.avi（不经过雷达帧），视频帧率 = 相机帧率。
     // RealSense 模式下同一帧还要写深度：两个调用都 emit 到同一个写线程，
     // 先 AVI 后深度，帧号严格对齐。深度数据在 SDK 回调里按 tsMs 暂存，
     // 因为 JPEG 编码在转换线程里是异步的，不能提前写。
@@ -1170,7 +1179,7 @@ void LiteMainWindow::feedLoadedData()
     QMetaObject::invokeMethod(parseWorker_, "enqueueData", Qt::QueuedConnection,
                               Q_ARG(QByteArray, chunk),
                               Q_ARG(QVector<ArrivalMark>, QVector<ArrivalMark>()));
-    // 自测：同一批字节也当串口数据喂给采集器，覆盖 raw_serial.dat 落盘路径
+    // 自测：同一批字节也当串口数据喂给采集器，覆盖 huawei.dat 落盘路径
     if (selfTest_ && recorder_ && recorder_->isRecording()) {
         recorder_->onRawSerial(chunk);
         selfTestRawBytes_ += chunk.size();
@@ -1211,20 +1220,20 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
         connect(recorder_, &RecordingManager::recordingFinished, this,
                 [this](const QString &dirPath, int framesSaved, qint64 rawBytes) {
                     const QDir d(dirPath);
-                    const QFileInfo rawInfo(d.filePath(QStringLiteral("raw_serial.dat")));
-                    const bool hasCsv = QFileInfo::exists(d.filePath(QStringLiteral("frames.csv")));
-                    const bool hasAvi = QFileInfo::exists(d.filePath(QStringLiteral("camera.avi")));
+                    const QFileInfo rawInfo(d.filePath(QStringLiteral("huawei.dat")));
+                    const bool hasCsv = QFileInfo::exists(d.filePath(QStringLiteral("huawei_timestamps.csv")));
+                    const bool hasAvi = QFileInfo::exists(d.filePath(QStringLiteral("video.avi")));
                     const bool hasPoints =
                         QFileInfo::exists(d.filePath(QStringLiteral("points.jsonl")));
                     int csvRows = 0;
-                    QFile csv(d.filePath(QStringLiteral("frames.csv")));
+                    QFile csv(d.filePath(QStringLiteral("huawei_timestamps.csv")));
                     if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
                         csvRows = int(csv.readAll().count('\n')) - 1; // 减表头
                         csv.close();
                     }
 
                     // 本次只勾「雷达数据」：应当有 raw + csv，不应该有 avi / points。
-                    // raw_serial.dat 只含完整帧，所以文件会比喂进去的字节略小：
+                    // huawei.dat 只含完整帧，所以文件会比喂进去的字节略小：
                     // 首尾残帧被剔除，剔除量必须与 metadata 对得上账。
                     QJsonObject meta;
                     QFile metaFile(d.filePath(QStringLiteral("metadata.json")));
@@ -1238,8 +1247,8 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
                         startsAtFrame = rawFile.read(4) == QByteArray("ICLH");
                         rawFile.close();
                     }
-                    const qint64 fileBytes = meta.value(QStringLiteral("rawSerialFileBytes")).toInt(-1);
-                    const int rawFrames = meta.value(QStringLiteral("rawSerialFrames")).toInt(-1);
+                    const qint64 fileBytes = meta.value(QStringLiteral("huaweiFileBytes")).toInt(-1);
+                    const int rawFrames = meta.value(QStringLiteral("huaweiFrames")).toInt(-1);
                     const qint64 trimmed = meta.value(QStringLiteral("rawTrimmedBytes")).toInt(-1);
                     const bool rawOk = startsAtFrame
                                        && fileBytes == rawInfo.size()
@@ -1251,7 +1260,7 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
                                     && !lastRdImage_.isNull()
                                     && lastRdImage_.width() == 128 && lastRdImage_.height() == 128;
 
-                    std::printf("SELFTEST: 帧数=%d  frames.csv=%d 行  raw=%lld B（喂入 %lld B，"
+                    std::printf("SELFTEST: 帧数=%d  huawei_timestamps.csv=%d 行  raw=%lld B（喂入 %lld B，"
                                 "剔除 %lld B / 完整帧 %d）\n",
                                 framesSaved, csvRows, (long long)rawInfo.size(),
                                 (long long)selfTestRawBytes_, (long long)trimmed, rawFrames);
@@ -1267,6 +1276,8 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
         opt.savePoints = false;
         opt.saveVideo = false;
         opt.saveRadar = true;
+        sessionSync_.reset();
+        recorder_->setSyncCollector(&sessionSync_);
         if (!recorder_->start(captureSeconds, QStringList{QStringLiteral("selftest")}, opt)) {
             std::printf("SELFTEST: 采集启动失败\n");
             std::fflush(stdout);
@@ -1332,9 +1343,9 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
             const double scale = depth.value(QStringLiteral("depthScale")).toDouble(0.001);
             const qint64 frameBytes = qint64(w) * h * 2;
             const qint64 expectBytes = frameBytes * depthFrames;
-            const QFileInfo aviInfo(d.filePath(QStringLiteral("camera.avi")));
-            const QFileInfo rawInfo(d.filePath(QStringLiteral("depth_u16.raw")));
-            const QFileInfo csvInfo(d.filePath(QStringLiteral("depth_frames.csv")));
+            const QFileInfo aviInfo(d.filePath(QStringLiteral("video.avi")));
+            const QFileInfo rawInfo(d.filePath(QStringLiteral("depth.raw")));
+            const QFileInfo csvInfo(d.filePath(QStringLiteral("depth_timestamps.csv")));
 
             int rows = 0;
             bool idxOk = true, offOk = true, sizeOk = true;
@@ -1350,21 +1361,24 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                         continue;
                     }
                     const QList<QByteArray> p = line.split(',');
-                    if (p.size() < 9) {
+                    if (p.size() < 10) {
                         sizeOk = false;
                         break;
                     }
+                    // 列序：frameIdx,tsMs,offsetMs,byteOffset,bytes,width,height,
+                    //       depthScale,rgbFrameIdx,rgbDeltaMs
                     if (p.at(0).toInt() != rows) {
                         idxOk = false;
                     }
-                    if (p.at(7).toLongLong() != qint64(rows) * frameBytes) {
+                    if (p.at(3).toLongLong() != qint64(rows) * frameBytes) {
                         offOk = false;
                     }
-                    if (p.at(8).toLongLong() != frameBytes) {
+                    if (p.at(4).toLongLong() != frameBytes) {
                         sizeOk = false;
                     }
-                    const qint64 off = p.at(3).toLongLong();
-                    maxOffMs = qMax(maxOffMs, qAbs(off));
+                    // rgbDeltaMs：深度与同刻 RGB 的时间戳差（两路 sensor 曝光独立）
+                    const qint64 delta = p.at(9).toLongLong();
+                    maxOffMs = qMax(maxOffMs, qAbs(delta));
                     if (rows == 0) {
                         firstRgbTs = p.at(1).toLongLong();
                     }
@@ -1401,7 +1415,7 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                             && idxOk && offOk && sizeOk && nonzero > 0
                             && rgbOk && tsOk;
 
-            std::printf("RS-SELFTEST: camera.avi=%d 帧  depth=%d 帧 %dx%d  "
+            std::printf("RS-SELFTEST: video.avi=%d 帧  depth=%d 帧 %dx%d  "
                         "raw=%lld B（应 %lld）  csv=%d 行  scale=%.6f\n",
                         aviFrames, depthFrames, w, h,
                         (long long)rawInfo.size(), (long long)expectBytes, rows, scale);
@@ -1421,6 +1435,8 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
         opt.videoFromCameraFrames = true;
         opt.saveDepth = true;
         setCaptureMode(true);
+        sessionSync_.reset();
+        recorder_->setSyncCollector(&sessionSync_);
         if (!recorder_->start(captureSeconds,
                               QStringList{QStringLiteral("rs-selftest")}, opt)) {
             std::printf("RS-SELFTEST: 采集启动失败\n");
@@ -1885,14 +1901,14 @@ void LiteMainWindow::onRecordClicked()
     const bool iwrStreaming = iwr_ && iwr_->isRunning();
 
     if (camWanted && !camRunning) {
-        logMessage(QStringLiteral("[采集] 注意：勾了保存视频，但摄像头没打开 —— 本次不会有 camera.avi"));
+        logMessage(QStringLiteral("[采集] 注意：勾了保存视频，但摄像头没打开 —— 本次不会有 video.avi"));
     }
     if (radarWanted && !serialReady) {
-        logMessage(QStringLiteral("[采集] 注意：勾了保存雷达数据，但串口没连 —— 本次不会有 raw_serial.dat"));
+        logMessage(QStringLiteral("[采集] 注意：勾了保存雷达数据，但串口没连 —— 本次不会有 huawei.dat"));
     }
     if (iwrWanted && !iwrStreaming) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存 TI 雷达 ADC，但 IWR6843 没在推流 —— "
-                                  "先在「IWR6843」分组点「开始推流」，本次不会有 iwr6843/"));
+                                  "先在「IWR6843」分组点「开始推流」，本次不会有 ti.bin"));
     }
 
     RecordSaveOptions opt;
@@ -1903,7 +1919,7 @@ void LiteMainWindow::onRecordClicked()
     // 若按雷达帧抽帧（~15.8fps），播放器多半按 30fps 播，5 秒录像会被播成
     // 2.6 秒的快放——这就是"视频里动作时刻对不上"的直接原因。
     opt.videoFromCameraFrames = opt.saveVideo;
-    // 深度帧号 = camera.avi 帧号，所以深度必须与视频一起保存；
+    // 深度帧与 RGB 帧成对产生（同一次 frameset），所以深度必须与视频一起保存；
     // 界面上勾「保存深度」时会自动勾上「保存视频」，这里再兜一次底。
     opt.saveDepth = realSenseMode_ && realSense_ && realSense_->isRunning()
                     && saveDepthCheck_->isChecked() && opt.saveVideo;
@@ -1925,9 +1941,11 @@ void LiteMainWindow::onRecordClicked()
     notes.append(QStringLiteral("雷达: %1").arg(sourceDescription()));
     notes.append(camRunning ? QStringLiteral("相机: %1").arg(cameraSync_->activeFormatText())
                             : QStringLiteral("相机: 未开启（本次无视频帧）"));
-    notes.append(QStringLiteral("模式: 精简版（只存视频与原始雷达字节，无 CFAR/点云）"));
-    notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
-                                "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
+    notes.append(QStringLiteral("模式: 精简版（只存四路原始数据与各自的时间戳表，无 CFAR/点云）"));
+    notes.append(QStringLiteral("一个模态一个数据文件 + 一份自己的时间戳表："
+                                "video.avi/video_timestamps.csv、depth.raw/depth_timestamps.csv、"
+                                "huawei.dat/huawei_timestamps.csv、ti.bin/ti_timestamps.csv"));
+    notes.append(QStringLiteral("四路帧号与对齐误差见 sync.csv（相对索引 + 误差 + 告警位）"));
 
     // 开录前先把还压在等待队列里的帧放掉：它们的雷达时间戳早于本次采集起点，
     // 留在队列里会以"采集已开始"的身份被写进新目录
@@ -1950,6 +1968,10 @@ void LiteMainWindow::onRecordClicked()
     logMessage(QStringLiteral("[采集][时序] 已切采集模式 +%1 ms")
                    .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
 
+    // 本次会话的帧索引从零开始：上一次采集的帧号绝不能混进新的 sync.csv
+    sessionSync_.reset();
+    recorder_->setSyncCollector(&sessionSync_);
+
     if (!recorder_->start(captureSecondsSpin_->value(), notes, opt)) {
         setCaptureMode(false);
         recordButton_->setText(QStringLiteral("开始采集"));
@@ -1961,7 +1983,7 @@ void LiteMainWindow::onRecordClicked()
     logMessage(QStringLiteral("[采集][时序] 录制窗口打开 +%1 ms（此后到达的帧全部落盘）")
                    .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
 
-    // 四路同步：TI 雷达跟着同一次点击开始落盘，写进同一会话目录的 iwr6843/，
+    // 四路同步：TI 雷达跟着同一次点击开始落盘，写进同一个会话目录（ti.bin），
     // 时间戳共用主机墙钟，t0 与华为那套的录制窗口起点完全一致。
     startIwrSessionRecording();
     writeSessionJson(recorder_->dirPath(), recorder_->windowStartMs(),
@@ -2342,7 +2364,7 @@ void LiteMainWindow::onIwrStopClicked()
         // 采集还没停就先把推流掐了：这次会话的 TI 数据只覆盖到这一步，明确告警，
         // 免得事后以为四路是齐的
         logMessage(QStringLiteral("[IWR6843] 警告：采集尚未结束就停了推流，"
-                                  "本次会话的 iwr6843_adc.bin 提前截断"));
+                                  "本次会话的 ti.bin 提前截断"));
         QJsonObject meta = iwr_->params().toJson();
         meta["stopReason"] = QStringLiteral("manual");
         iwrRecorder_->finish(meta);
@@ -2416,8 +2438,11 @@ void LiteMainWindow::startIwrSessionRecording()
     if (!iwrSaveCheck_->isChecked()) {
         return;
     }
-    // 与华为那套同目录：captures/capture_<时间戳>/iwr6843/
-    const QString dir = recorder_->dirPath() + QStringLiteral("/iwr6843");
+    // 四路同目录：会话根目录下直接放 ti.bin / ti_timestamps.csv，不分子目录 ——
+    // 一个传感器的数据就是一个文件，找数据不用再记路径规则。
+    const QString dir = recorder_->dirPath();
+    // 帧索引收集器要与华为那套共用同一个：sync.csv 才能把四路的帧号对起来
+    iwrRecorder_->setSyncCollector(&sessionSync_);
     QString err;
     if (!iwrRecorder_->startIn(dir, recorder_->windowStartMs(), iwr_->params(), true, &err)) {
         logMessage(QStringLiteral("[IWR6843] 本会话落盘启动失败：%1（本次没有 TI 数据）").arg(err));
@@ -2432,6 +2457,9 @@ void LiteMainWindow::finishIwrSessionRecording(const QString &reason)
     if (!iwrRecorder_ || !iwrRecorder_->isRecording()) {
         return;
     }
+    // 它确实在写本次会话 → 收尾后要等它的写线程真的关完文件，再出 sync.csv，
+    // 否则对齐表会漏掉最后几帧（帧索引还在队列里没落到 collector）
+    syncAwaitIwr_ = true;
     QJsonObject meta = iwr_->params().toJson();
     meta["stopReason"] = reason;
     meta["sensor"] = QStringLiteral("TI IWR6843 + DCA1000EVM");
@@ -2441,6 +2469,32 @@ void LiteMainWindow::finishIwrSessionRecording(const QString &reason)
     // 帧数由写线程收尾后回报（见构造里 finished 的日志），这里还没关完文件，
     // 报 framesSaved() 会读到上一次的旧值
     logMessage(QStringLiteral("[IWR6843] 本会话收尾（%1），正在关文件…").arg(reason));
+}
+
+void LiteMainWindow::tryWriteSyncIndex()
+{
+    if (syncPendingDir_.isEmpty() || syncAwaitIwr_) {
+        return; // 没有待写的会话，或 TI 那一路还没关完文件
+    }
+    QString err;
+    const int rows = sessionSync_.writeIndex(syncPendingDir_, syncPendingT0Ms_, &err);
+    const QString dir = syncPendingDir_;
+    syncPendingDir_.clear();
+    if (rows < 0) {
+        logMessage(QStringLiteral("[采集] sync.csv 写入失败：%1").arg(err));
+        return;
+    }
+    if (rows == 0) {
+        return; // 本次没有任何模态的帧，不产出空表
+    }
+    logMessage(QStringLiteral("[采集] 帧同步表已写：%1 行（视频 %2 / 深度 %3 / 华为 %4 / TI %5 帧）→ %6")
+                   .arg(rows)
+                   .arg(sessionSync_.count(SessionSyncCollector::Video))
+                   .arg(sessionSync_.count(SessionSyncCollector::Depth))
+                   .arg(sessionSync_.count(SessionSyncCollector::Huawei))
+                   .arg(sessionSync_.count(SessionSyncCollector::Ti))
+                   .arg(QDir::toNativeSeparators(QDir(dir).filePath(
+                       QStringLiteral("sync.csv")))));
 }
 
 void LiteMainWindow::writeSessionJson(const QString &dirPath, qint64 t0Ms, int durationSec)
@@ -2454,31 +2508,39 @@ void LiteMainWindow::writeSessionJson(const QString &dirPath, qint64 t0Ms, int d
     const bool huaweiOn = serialManager_ && serialManager_->isOpen() && saveRadarCheck_->isChecked();
     const bool iwrOn = iwrRecorder_ && iwrRecorder_->isRecording();
 
+    // 一个模态一份数据文件 + 一份自己的时间戳表
     QJsonObject rgb;
     rgb["sensor"] = QStringLiteral("彩色相机");
     rgb["enabled"] = camOn;
-    rgb["file"] = camOn ? QStringLiteral("camera.avi") : QString();
-    rgb["index"] = QStringLiteral("frames.csv 的 camFrameIdx 列");
+    rgb["file"] = camOn ? QStringLiteral("video.avi") : QString();
+    rgb["timestamps"] = camOn ? QStringLiteral("video_timestamps.csv") : QString();
+    rgb["index"] = QStringLiteral("video_timestamps.csv 的 frameIdx = video.avi 帧序");
     rgb["format"] = camOn ? cameraSync_->activeFormatText() : QString();
 
     QJsonObject depth;
     depth["sensor"] = QStringLiteral("RealSense 深度");
     depth["enabled"] = depthOn;
-    depth["file"] = depthOn ? QStringLiteral("depth_u16.raw") : QString();
-    depth["index"] = QStringLiteral("depth_frames.csv（frameIdx = camera.avi 帧号）");
+    depth["file"] = depthOn ? QStringLiteral("depth.raw") : QString();
+    depth["timestamps"] = depthOn ? QStringLiteral("depth_timestamps.csv") : QString();
+    depth["index"] = QStringLiteral("depth_timestamps.csv 的 frameIdx = depth.raw 帧序"
+                                    "（rgbFrameIdx 给出对应视频帧号）");
 
     QJsonObject huawei;
     huawei["sensor"] = QStringLiteral("华为毫米波雷达");
     huawei["enabled"] = huaweiOn;
-    huawei["file"] = huaweiOn ? QStringLiteral("raw_serial.dat") : QString();
-    huawei["index"] = QStringLiteral("frames.csv 的 radarTsMs 列");
+    huawei["file"] = huaweiOn ? QStringLiteral("huawei.dat") : QString();
+    huawei["timestamps"] = huaweiOn ? QStringLiteral("huawei_timestamps.csv") : QString();
+    huawei["index"] = QStringLiteral("huawei_timestamps.csv 的 frameIdx = huawei.dat 帧序"
+                                     "（byteOffset/bytes 给出该帧在文件中的位置）");
 
     QJsonObject ti;
     ti["sensor"] = QStringLiteral("TI IWR6843 + DCA1000EVM");
     ti["enabled"] = iwrOn;
-    ti["dir"] = iwrOn ? QStringLiteral("iwr6843") : QString();
-    ti["file"] = iwrOn ? QStringLiteral("iwr6843/iwr6843_adc.bin") : QString();
-    ti["index"] = QStringLiteral("iwr6843/iwr6843_frames.csv 的 sessionOffsetMs 列");
+    ti["file"] = iwrOn ? QStringLiteral("ti.bin") : QString();
+    ti["timestamps"] = iwrOn ? QStringLiteral("ti_timestamps.csv") : QString();
+    ti["metadata"] = iwrOn ? QStringLiteral("ti_metadata.json") : QString();
+    ti["index"] = QStringLiteral("ti_timestamps.csv 的 frameIdx = ti.bin 帧序"
+                                 "（gapFilled=1 为丢包补零的坏帧）");
     ti["frameBytes"] = iwrOn ? double(iwr_->params().frameBytes()) : 0.0;
 
     QJsonObject streams;
@@ -2487,6 +2549,28 @@ void LiteMainWindow::writeSessionJson(const QString &dirPath, qint64 t0Ms, int d
     streams["huaweiRadar"] = huawei;
     streams["tiRadar"] = ti;
 
+    QJsonObject sync;
+    sync["file"] = QStringLiteral("sync.csv");
+    sync["refRule"] = QStringLiteral(
+        "每个对齐单元（一行）以华为雷达帧为基准；没有华为帧时依次退到 TI、视频");
+    sync["columns"] = QStringLiteral(
+        "*Idx = 该模态数据文件里的原始帧号，*OffsetMs = 该帧相对 t0Ms 的偏移，"
+        "*ErrMs = 该帧时刻 - 基准帧时刻（正=更晚），maxAbsErrMs = 最坏误差，"
+        "flag=warn 表示该模态这一刻没有真正对齐的帧（掉帧/断流）");
+
+    QJsonObject files;
+    files["video"] = QStringLiteral("video.avi");
+    files["videoTimestamps"] = QStringLiteral("video_timestamps.csv");
+    files["depth"] = QStringLiteral("depth.raw");
+    files["depthTimestamps"] = QStringLiteral("depth_timestamps.csv");
+    files["huaweiRadar"] = QStringLiteral("huawei.dat");
+    files["huaweiTimestamps"] = QStringLiteral("huawei_timestamps.csv");
+    files["tiRadar"] = QStringLiteral("ti.bin");
+    files["tiTimestamps"] = QStringLiteral("ti_timestamps.csv");
+    files["sync"] = QStringLiteral("sync.csv");
+    files["metadata"] = QStringLiteral("metadata.json");
+    files["tiMetadata"] = QStringLiteral("ti_metadata.json");
+
     QJsonObject root;
     root["session"] = QFileInfo(dirPath).fileName();
     root["t0Ms"] = double(t0Ms);
@@ -2494,11 +2578,14 @@ void LiteMainWindow::writeSessionJson(const QString &dirPath, qint64 t0Ms, int d
     root["durationSec"] = durationSec;
     root["createdAt"] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     root["timeBase"] = QStringLiteral(
-        "四路时间戳都是主机墙钟毫秒（QDateTime::currentMSecsSinceEpoch），"
-        "减 t0Ms 即为相对本次采集起点的偏移，可直接互相插值对齐");
+        "四路时间戳都是主机墙钟毫秒（QDateTime::currentMSecsSinceEpoch）；"
+        "各 *_timestamps.csv 与 sync.csv 的 offsetMs 都是 tsMs - t0Ms，可直接互相插值对齐");
     root["note"] = QStringLiteral(
-        "各路帧率/丢包/时长在各自的 metadata.json 里（华为那套在本目录，TI 在 iwr6843/ 下）");
+        "一个模态一个数据文件 + 一份自己的时间戳表；跨模态对齐看 sync.csv。"
+        "各路的帧率/丢包/时长在 metadata.json 与 ti_metadata.json 里");
+    root["files"] = files;
     root["streams"] = streams;
+    root["sync"] = sync;
 
     QFile file(QDir(dirPath).filePath(QStringLiteral("session.json")));
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -2622,8 +2709,8 @@ void LiteMainWindow::startSessionSelfTest(int seconds, int stallMs)
         QCoreApplication::exit(2);
         return;
     }
-    std::printf("SESSION-SELFTEST: 等合成数据出帧（tools/fake_dca.py），"
-                "出帧后开始 %d 秒会话\n",
+    std::printf("SESSION-SELFTEST: 等 TI 出帧（真机推流，或 "
+                "python tools/replay_dca.py <ti.bin> 重放），出帧后开始 %d 秒会话\n",
                 sessionSelfTestSeconds_);
     std::fflush(stdout);
 }
@@ -2646,7 +2733,7 @@ void LiteMainWindow::tickSessionSelfTest()
             return;
         }
         // 会话只跑 TI 这一路：没有相机、没有华为串口，另两路本来就是空的。
-        // 这里借 saveRadar 把会话窗口开起来（无字节进来，raw_serial.dat 为空），
+        // 这里借 saveRadar 把会话窗口开起来（无字节进来，huawei.dat 为空），
         // 目的是验证「TI 落进同一目录 + 共用 t0 + 一起收尾」这条新链路。
         RecordSaveOptions opt;
         opt.savePoints = false;
@@ -2655,6 +2742,8 @@ void LiteMainWindow::tickSessionSelfTest()
         opt.saveDepth = false;
         captureClickMs_ = now;
         recorder_->setClickTimestamp(now);
+        sessionSync_.reset();
+        recorder_->setSyncCollector(&sessionSync_);
         if (!recorder_->start(sessionSelfTestSeconds_,
                               QStringList{QStringLiteral("session-selftest")}, opt)) {
             std::printf("SESSION-SELFTEST: FAIL —— 会话启动失败\n");
@@ -2714,10 +2803,10 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
     std::printf("SESSION-SELFTEST: 会话目录 %s\n", sessionDir.toLocal8Bit().constData());
     std::printf("SESSION-SELFTEST: TI 目录   %s\n", iwrDirPath.toLocal8Bit().constData());
 
-    // 1) 目录关系：TI 必须在会话目录的 iwr6843/ 下
+    // 1) 目录关系：四路同处一个会话目录，TI 不再有子目录
     check(!sessionDir.isEmpty(), "会话目录非空");
-    check(iwrDirPath == sessionDir + QStringLiteral("/iwr6843"),
-          "TI 数据落在同一会话目录的 iwr6843/ 子目录（不是另起一个 captures/iwr6843_*）");
+    check(iwrDirPath == sessionDir,
+          "TI 数据直接落在会话根目录（与另外三路同级，不再有 iwr6843/ 子目录）");
 
     // 2) session.json
     QJsonObject session;
@@ -2731,20 +2820,25 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
     check(qint64(session.value("t0Ms").toDouble()) == t0, "session.json 的 t0Ms = 录制窗口起点");
     const QJsonObject ti = session.value("streams").toObject().value("tiRadar").toObject();
     check(ti.value("enabled").toBool(), "session.json 标记 tiRadar 已启用");
-    check(ti.value("file").toString() == QStringLiteral("iwr6843/iwr6843_adc.bin"),
-          "session.json 指向 iwr6843/iwr6843_adc.bin");
+    check(ti.value("file").toString() == QStringLiteral("ti.bin"),
+          "session.json 的 tiRadar.file = ti.bin");
+    check(ti.value("timestamps").toString() == QStringLiteral("ti_timestamps.csv"),
+          "session.json 的 tiRadar.timestamps = ti_timestamps.csv");
+    const QJsonObject files = session.value("files").toObject();
+    check(files.value("sync").toString() == QStringLiteral("sync.csv"),
+          "session.json 的 files.sync = sync.csv");
 
     // 3) 落盘内容
-    const qint64 adcSize =
-        QFileInfo(QDir(iwrDirPath).filePath(QStringLiteral("iwr6843_adc.bin"))).size();
+    const qint64 adcSize = QFileInfo(QDir(iwrDirPath).filePath(QStringLiteral("ti.bin"))).size();
     check(frames > 0, "TI 帧数 > 0");
-    check(adcSize == qint64(frames) * p.frameBytes(), "adc.bin 字节数 = 帧数 × 每帧字节");
+    check(adcSize == qint64(frames) * p.frameBytes(), "ti.bin 字节数 = 帧数 × 每帧字节");
 
     QVector<qint64> ts;
     QVector<qint64> offsets;
+    QVector<qint64> csvIdx;
     int gapRows = 0;
     {
-        QFile csv(QDir(iwrDirPath).filePath(QStringLiteral("iwr6843_frames.csv")));
+        QFile csv(QDir(iwrDirPath).filePath(QStringLiteral("ti_timestamps.csv")));
         if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
             bool first = true;
             while (!csv.atEnd()) {
@@ -2754,13 +2848,14 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
                 }
                 if (first) {
                     first = false;
-                    check(line.contains(QStringLiteral("sessionOffsetMs"))
-                              && line.contains(QStringLiteral("gapFilled")),
-                          "csv 表头含 sessionOffsetMs / gapFilled");
+                    check(line == QStringLiteral("frameIdx,tsMs,offsetMs,byteOffset,bytes,"
+                                                 "dcaPackets,gapFilled"),
+                          "ti_timestamps.csv 表头 = 帧号/时间戳/偏移/字节偏移/字节数/包数/补零");
                     continue;
                 }
                 const QStringList f = line.split(QLatin1Char(','));
                 if (f.size() >= 7) {
+                    csvIdx.append(f.at(0).toLongLong());
                     ts.append(f.at(1).toLongLong());
                     offsets.append(f.at(2).toLongLong());
                     if (f.at(6).toInt() != 0) {
@@ -2770,14 +2865,21 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
             }
         }
     }
-    check(ts.size() == frames, "csv 行数 = metadata.frames");
+    check(ts.size() == frames, "时间戳表行数 = metadata.frames");
+    bool idxOk = !csvIdx.isEmpty();
+    for (int i = 0; i < csvIdx.size(); ++i) {
+        if (csvIdx.at(i) != i) {
+            idxOk = false;
+        }
+    }
+    check(idxOk, "frameIdx 连续 0..N-1（= ti.bin 的帧序）");
     bool offsetOk = !offsets.isEmpty();
     for (int i = 0; i < offsets.size(); ++i) {
         if (offsets.at(i) != ts.at(i) - t0) {
             offsetOk = false;
         }
     }
-    check(offsetOk, "每行 sessionOffsetMs = tsMs - t0（与另外三路同一基准）");
+    check(offsetOk, "每行 offsetMs = tsMs - t0（与另外三路同一基准）");
     // 帧间隔：一路采样是否被"别的线程/界面"拖慢，看这一项最直接。
     // 正常 20 fps 是 50 ms 一格；主线程卡顿若影响到采集，就一定会出现
     // 成倍的空洞（卡 400 ms ≈ 少 8 帧）。
@@ -2798,16 +2900,78 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
         std::fflush(stdout);
     }
 
-    // 4) metadata 里的会话字段
+    // 4) ti_metadata.json
     QJsonObject meta;
     {
-        QFile f(QDir(iwrDirPath).filePath(QStringLiteral("metadata.json")));
+        QFile f(QDir(iwrDirPath).filePath(QStringLiteral("ti_metadata.json")));
         if (f.open(QIODevice::ReadOnly)) {
             meta = QJsonDocument::fromJson(f.readAll()).object();
         }
     }
+    check(!meta.isEmpty(), "ti_metadata.json 存在");
     check(qint64(meta.value("sessionStartMs").toDouble()) == t0, "TI metadata 记下了同一个 t0");
     check(qint64(meta.value("adcBytes").toDouble()) == bytes, "TI metadata.adcBytes = 实写字节");
+
+    // 5) 帧同步表：这次只有 TI 一路（没有相机、没有串口），所以基准应当退到 TI
+    QVector<qint64> syncTiIdx;
+    QVector<qint64> syncErr;
+    int syncRows = 0;
+    int warnRows = 0;
+    QString refModality;
+    {
+        QFile f(QDir(sessionDir).filePath(QStringLiteral("sync.csv")));
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            bool first = true;
+            while (!f.atEnd()) {
+                const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                if (first) {
+                    first = false;
+                    check(line.contains(QStringLiteral("refModality"))
+                              && line.contains(QStringLiteral("tiIdx"))
+                              && line.contains(QStringLiteral("tiErrMs"))
+                              && line.contains(QStringLiteral("maxAbsErrMs")),
+                          "sync.csv 表头含基准、各模态索引与误差列");
+                    continue;
+                }
+                const QStringList c = line.split(QLatin1Char(','));
+                // 列序（0 起）：pairIdx,refModality,refIdx,refTsMs,refOffsetMs,
+                //   videoIdx/videoOffsetMs/videoErrMs(5-7),
+                //   depthIdx/depthOffsetMs/depthErrMs(8-10),
+                //   huaweiIdx/huaweiOffsetMs/huaweiErrMs(11-13),
+                //   tiIdx/tiOffsetMs/tiErrMs(14-16), maxAbsErrMs(17), flag(18)
+                if (c.size() >= 19) {
+                    ++syncRows;
+                    if (refModality.isEmpty()) {
+                        refModality = c.at(1);
+                    }
+                    syncTiIdx.append(c.at(14).toLongLong());
+                    syncErr.append(c.at(16).toLongLong());
+                    if (!c.at(18).startsWith(QStringLiteral("ok"))) {
+                        ++warnRows;
+                    }
+                }
+            }
+        }
+    }
+    check(syncRows > 0, "sync.csv 已生成且有对齐行");
+    check(syncRows == frames, "sync.csv 行数 = TI 帧数（本次只有 TI 有帧，基准退到 TI）");
+    check(refModality == QStringLiteral("ti"), "基准模态 = ti（没有华为/视频时的兜底）");
+    bool syncIdxOk = !syncTiIdx.isEmpty();
+    bool syncErrOk = !syncErr.isEmpty();
+    for (int i = 0; i < syncTiIdx.size(); ++i) {
+        if (syncTiIdx.at(i) != i) {
+            syncIdxOk = false;
+        }
+        if (syncErr.at(i) != 0) { // 基准自身的误差恒为 0
+            syncErrOk = false;
+        }
+    }
+    check(syncIdxOk, "sync.csv 的 tiIdx 连续指向 ti.bin 的帧序 0..N-1");
+    check(syncErrOk, "基准模态自己的 tiErrMs 恒为 0");
+    check(warnRows == 0, "没有 warn 行（单路时不该出现对齐告警）");
 
     std::printf("SESSION-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
     std::fflush(stdout);
@@ -2876,10 +3040,10 @@ void LiteMainWindow::verifyIwrSelfTest(const QString &dirPath, int frames, qint6
     const double periodMs = p.framePeriodMs > 0 ? p.framePeriodMs : 50.0;
     const int expected = int(iwrSelfTestSeconds_ * 1000.0 / periodMs);
 
-    const qint64 adcSize = QFileInfo(QDir(dirPath).filePath(QStringLiteral("iwr6843_adc.bin"))).size();
+    const qint64 adcSize = QFileInfo(QDir(dirPath).filePath(QStringLiteral("ti.bin"))).size();
     int csvLines = 0;
     {
-        QFile csv(QDir(dirPath).filePath(QStringLiteral("iwr6843_frames.csv")));
+        QFile csv(QDir(dirPath).filePath(QStringLiteral("ti_timestamps.csv")));
         if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
             while (!csv.atEnd()) {
                 csv.readLine();

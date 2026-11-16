@@ -32,7 +32,7 @@ public slots:
     // frame 拷贝是浅拷贝（引用共享），跨线程传帧代价可忽略
     void convert(const QVideoFrame &frame, qint64 tsMs);
     // 外部视频源（RealSense）直接送 QImage 进来，走同一套「预览缩放 + 录制
-    // JPEG 编码」管线，保证 camera.avi、frames.csv 的语义与普通摄像头一致。
+    // JPEG 编码」管线，保证 video.avi、huawei_timestamps.csv 的语义与普通摄像头一致。
     void encode(qint64 tsMs, const QImage &image);
 
 public:

@@ -229,12 +229,14 @@ bool MjpegAviWriter::close()
 // ---------- RecordingWriter ----------
 
 bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVideo, bool saveRadar,
-                            bool videoFromCameraFrames)
+                            bool videoFromCameraFrames, qint64 t0Ms, SessionSyncCollector *sync)
 {
     dirPath_ = dirPath;
     savePoints_ = savePoints;
     saveVideo_ = saveVideo;
     videoFromCameraFrames_ = videoFromCameraFrames;
+    t0Ms_ = t0Ms;
+    sync_ = sync;
     framesSaved_ = 0;
     rawFlushMb_ = 0;
     skippedBundles_ = 0;
@@ -242,6 +244,7 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
     videoIdxByCamTs_.clear();
     video_.close(); // 上一次采集残留（正常为已关闭状态）
     rawFile_.close();
+    videoCsv_.close();
     depthFile_.close();
     depthCsv_.close();
     depthFrames_ = 0;
@@ -257,14 +260,14 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
         return false;
     }
 
-    // 串口原始字节：整个采集窗口内先按帧切好，只把完整帧写进 raw_serial.dat。
+    // 串口原始字节：整个采集窗口内先按帧切好，只把完整帧写进 huawei.dat。
     // 录制起止几乎必然落在某帧传输中途，那一帧的头/尾字节在窗口外，写进文件
-    // 既是一个不可用的残帧，又会让「csv 第 i 行 ↔ raw 第 i 帧」整体错位。
+    // 既是一个不可用的残帧，又会让「时间戳表第 i 行 ↔ dat 第 i 帧」整体错位。
     // 由本线程持盘，主线程只负责转发，不碰磁盘。
     if (saveRadar) {
-        rawFile_.setFileName(dir.filePath(QStringLiteral("raw_serial.dat")));
+        rawFile_.setFileName(dir.filePath(QStringLiteral("huawei.dat")));
         if (!rawFile_.open(QIODevice::WriteOnly)) {
-            emit ioError(QStringLiteral("无法创建 raw_serial.dat: %1").arg(rawFile_.errorString()));
+            emit ioError(QStringLiteral("无法创建 huawei.dat: %1").arg(rawFile_.errorString()));
             return false;
         }
         rawSlicer_.begin([this](const char *data, std::size_t size) {
@@ -276,13 +279,36 @@ bool RecordingWriter::start(const QString &dirPath, bool savePoints, bool saveVi
         rawSlicer_.begin({}); // 不保存原始数据时切片器不接收数据
     }
 
-    framesCsv_.setFileName(dir.filePath(QStringLiteral("frames.csv")));
-    if (!framesCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        emit ioError(QStringLiteral("无法创建 frames.csv: %1").arg(framesCsv_.errorString()));
-        return false;
+    // 华为雷达的帧索引：帧号 = huawei.dat 里的帧序。byteOffset/bytes 由切片器
+    // 的帧边界给出，所以「按第 i 行去 dat 里取数据」不需要再算任何偏移。
+    // 不保存雷达数据时整份文件都不建 —— 留着空表只会让下游以为这一路掉了。
+    if (saveRadar) {
+        huaweiCsv_.setFileName(dir.filePath(QStringLiteral("huawei_timestamps.csv")));
+        if (!huaweiCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            emit ioError(QStringLiteral("无法创建 huawei_timestamps.csv: %1")
+                             .arg(huaweiCsv_.errorString()));
+            return false;
+        }
+        huaweiCsv_.write(
+            "frameIdx,tsMs,offsetMs,byteOffset,bytes,chirpCount,sampleCount,pointCount\n");
+    } else {
+        huaweiCsv_.setFileName(QString());
     }
-    framesCsv_.write("index,sequence,radarTsMs,camTsMs,camOffsetMs,camFrameIdx,"
-                     "pointCount,chirpCount,sampleCount\n");
+
+    // 视频自己的时间戳：帧号 = video.avi 里的帧序，与雷达帧无关（相机帧流模式
+    // 下视频 30 fps、雷达 10 fps，两者不是一一对应）。
+    // 不保存视频时就不建这个文件 —— 留一个空表容易被误读成"视频这一路丢了"。
+    if (saveVideo_) {
+        videoCsv_.setFileName(dir.filePath(QStringLiteral("video_timestamps.csv")));
+        if (!videoCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            emit ioError(QStringLiteral("无法创建 video_timestamps.csv: %1")
+                             .arg(videoCsv_.errorString()));
+            return false;
+        }
+        videoCsv_.write("frameIdx,tsMs,offsetMs\n");
+    } else {
+        videoCsv_.setFileName(QString());
+    }
 
     // CFAR/点云关闭时不建 points.jsonl：没有点云可言，空文件只会让
     // 下游误以为"采集到了 0 个点"，不如干脆不产出。
@@ -305,7 +331,7 @@ void RecordingWriter::appendRaw(const QByteArray &data)
     }
     rawSlicer_.append(data.constData(), std::size_t(data.size()));
     if (rawSlicer_.failedWrites() == 1) {
-        emit ioError(QStringLiteral("raw_serial.dat 写入失败，后续帧仍会尝试写入"));
+        emit ioError(QStringLiteral("huawei.dat 写入失败，后续帧仍会尝试写入"));
     }
     // 每跨过 1 MB 边界 flush 一次，崩溃时最多丢尾部 1 MB
     const int mb = int(rawSlicer_.written() >> 20);
@@ -323,8 +349,8 @@ void RecordingWriter::saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const
     }
     QDir dir(dirPath_);
     if (!video_.isOpen()
-        && !video_.open(dir.filePath(QStringLiteral("camera.avi")), size.width(), size.height())) {
-        emit ioError(QStringLiteral("无法创建 camera.avi"));
+        && !video_.open(dir.filePath(QStringLiteral("video.avi")), size.width(), size.height())) {
+        emit ioError(QStringLiteral("无法创建 video.avi"));
         return;
     }
     if (!video_.isOpen()) {
@@ -332,6 +358,15 @@ void RecordingWriter::saveCameraFrame(qint64 tsMs, const QByteArray &jpeg, const
     }
     const int idx = video_.addFrame(jpeg, tsMs);
     if (idx >= 0) {
+        // 视频有自己的时间戳表：帧号 = video.avi 的帧序，时刻 = 这帧被相机采到的时刻
+        videoCsv_.write(QStringLiteral("%1,%2,%3\n")
+                            .arg(idx)
+                            .arg(tsMs)
+                            .arg(tsMs - t0Ms_)
+                            .toUtf8());
+        if (sync_) {
+            sync_->note(SessionSyncCollector::Video, idx, tsMs);
+        }
         videoIdxByCamTs_.insert(tsMs, idx);
         // 只保留最近几秒的映射：雷达帧落盘只可能用到最近的时间戳
         if ((idx & 0xFF) == 0) {
@@ -356,23 +391,19 @@ void RecordingWriter::saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
         return;
     }
 
-    // frameIdx = camera.avi 的帧序号。saveCameraFrame 与本函数由主线程成对
-    // 发出、投递到同一个写线程，FIFO 保证此刻 AVI 已经写完这一帧。
-    // 万一 JPEG 写失败（AVI 没加帧），深度也不写，宁可少一行也不能让
-    // 「按视频帧号取深度」整体错位。
-    int frameIdx = depthFrames_;
+    // 深度有自己的帧号：depth.raw 第 i 帧就是 frameIdx=i。以前直接借用视频帧号，
+    // 一旦某一帧 JPEG 写失败，深度就会跟着缺号，两边都说不清少的是哪一帧。
+    // 现在靠 rgbFrameIdx 列做对应，缺视频帧时留空但不影响深度序列本身。
+    const int frameIdx = depthFrames_;
+    int rgbFrameIdx = -1;
     if (saveVideo_ && videoFromCameraFrames_) {
-        const int aviIdx = video_.frameCount() - 1;
-        if (aviIdx < 0 || aviIdx < frameIdx) {
-            return;
-        }
-        frameIdx = aviIdx;
+        rgbFrameIdx = video_.frameCount() - 1;
     }
 
     if (!depthFile_.isOpen()) {
         const QDir dir(dirPath_);
-        depthFile_.setFileName(dir.filePath(QStringLiteral("depth_u16.raw")));
-        depthCsv_.setFileName(dir.filePath(QStringLiteral("depth_frames.csv")));
+        depthFile_.setFileName(dir.filePath(QStringLiteral("depth.raw")));
+        depthCsv_.setFileName(dir.filePath(QStringLiteral("depth_timestamps.csv")));
         if (!depthFile_.open(QIODevice::WriteOnly)
             || !depthCsv_.open(QIODevice::WriteOnly | QIODevice::Text)) {
             emit ioError(QStringLiteral("无法创建深度序列文件: %1 / %2")
@@ -381,13 +412,13 @@ void RecordingWriter::saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
             depthCsv_.close();
             return;
         }
-        depthCsv_.write("frameIdx,rgbTsMs,depthTsMs,depthOffsetMs,width,height,"
-                        "depthScale,byteOffset,z16Bytes\n");
+        depthCsv_.write("frameIdx,tsMs,offsetMs,byteOffset,bytes,width,height,"
+                        "depthScale,rgbFrameIdx,rgbDeltaMs\n");
     }
 
     const qint64 byteOffset = depthBytes_;
     if (depthFile_.write(z16) != z16.size()) {
-        emit ioError(QStringLiteral("depth_u16.raw 写入失败"));
+        emit ioError(QStringLiteral("depth.raw 写入失败"));
         return;
     }
     const qint64 offsetMs = depthTsMs - rgbTsMs;
@@ -397,17 +428,21 @@ void RecordingWriter::saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
     depthWidth_ = width;
     depthHeight_ = height;
     depthScale_ = depthScale;
+    if (sync_) {
+        sync_->note(SessionSyncCollector::Depth, frameIdx, depthTsMs);
+    }
 
-    const QByteArray line = QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9\n")
+    const QByteArray line = QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9,%10\n")
                                 .arg(frameIdx)
-                                .arg(rgbTsMs)
                                 .arg(depthTsMs)
-                                .arg(offsetMs)
+                                .arg(depthTsMs - t0Ms_)
+                                .arg(byteOffset)
+                                .arg(z16.size())
                                 .arg(width)
                                 .arg(height)
                                 .arg(depthScale, 0, 'g', 6)
-                                .arg(byteOffset)
-                                .arg(z16.size())
+                                .arg(rgbFrameIdx >= 0 ? QString::number(rgbFrameIdx) : QString())
+                                .arg(offsetMs)
                                 .toUtf8();
     depthCsv_.write(line);
     // 深度 640x480@30 ≈ 18 MB/s，每 4 MB flush 一次（约 7 帧）
@@ -418,13 +453,15 @@ void RecordingWriter::saveDepthFrame(qint64 rgbTsMs, qint64 depthTsMs,
 
 void RecordingWriter::saveBundle(const RecordBundle &b)
 {
-    if (!framesCsv_.isOpen()) {
+    // 既不存雷达原始数据、也不按雷达帧抽视频帧时，这个回调没有任何东西可写
+    const bool writeVideoHere = saveVideo_ && !videoFromCameraFrames_;
+    if (!huaweiCsv_.isOpen() && !writeVideoHere) {
         return;
     }
-    // raw 里没有对应完整帧的雷达帧一律不记 csv（也不写点云/视频）。
+    // dat 里没有对应完整帧的雷达帧一律不记（也不写点云/视频）。
     // 串口字节是同步转发、解析结果要跨两个工作线程才回来，起始那一帧可能
     // 已经在解析管线里收齐、但它的字节只有一半落在录制窗口内。写一行没有
-    // 数据支撑的 csv 会让后面所有帧按行号取数时错开一格。
+    // 数据支撑的时间戳表会让后面所有帧按行号取数时错开一格。
     if (!rawFile_.fileName().isEmpty()
         && rawSlicer_.writtenFrames() <= framesSaved_) {
         ++skippedBundles_;
@@ -433,11 +470,11 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
 
     QDir dir(dirPath_);
 
-    // 视频帧 -> camera.avi（首帧打开文件并定分辨率）
-    QString camFrameIdx;
+    // 视频帧 -> video.avi（首帧打开文件并定分辨率）
+    int camFrameIdx = -1;
     if (saveVideo_ && videoFromCameraFrames_) {
         // 相机帧流模式：视频已经在 saveCameraFrame 里按 30fps 写满了，
-        // 这里只负责把雷达帧指向那个视频帧序号。
+        // 这里只负责把这一行指向那个视频帧序号（全量配对在 sync.csv 里）。
         // camOffsetMs 是 frameNearest 给的「相机帧时刻 - 雷达帧时刻」，
         // 正常情况下 radarTs+offset 就是相机帧时间戳，能精确命中；万一
         // 时间戳来自不同快照（旧版 csv、测试数据），退化成找最近的一帧。
@@ -453,19 +490,26 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
                 }
             }
         }
-        if (idx >= 0) {
-            camFrameIdx = QString::number(idx);
-        }
+        camFrameIdx = idx;
     } else if (saveVideo_ && b.hasCam && !b.camJpeg.isEmpty()) {
         if (!video_.isOpen()
-            && !video_.open(dir.filePath(QStringLiteral("camera.avi")),
+            && !video_.open(dir.filePath(QStringLiteral("video.avi")),
                             b.camWidth, b.camHeight)) {
-            emit ioError(QStringLiteral("无法创建 camera.avi"));
+            emit ioError(QStringLiteral("无法创建 video.avi"));
         }
         if (video_.isOpen()) {
-            const int idx = video_.addFrame(b.camJpeg, b.radarTsMs + b.camOffsetMs);
+            const qint64 camTs = b.radarTsMs + b.camOffsetMs;
+            const int idx = video_.addFrame(b.camJpeg, camTs);
             if (idx >= 0) {
-                camFrameIdx = QString::number(idx);
+                camFrameIdx = idx;
+                videoCsv_.write(QStringLiteral("%1,%2,%3\n")
+                                    .arg(idx)
+                                    .arg(camTs)
+                                    .arg(camTs - t0Ms_)
+                                    .toUtf8());
+                if (sync_) {
+                    sync_->note(SessionSyncCollector::Video, idx, camTs);
+                }
             }
         }
     }
@@ -496,51 +540,66 @@ void RecordingWriter::saveBundle(const RecordBundle &b)
         pointsJsonl_.write("\n");
     }
 
-    // camTsMs / camOffsetMs 只要"这帧配到了相机帧"就写（对齐信息独立成立），
-    // camFrameIdx 则取决于该帧是否真的进了 video——相机帧流模式下偶发查不到
-    // 映射时，前两列仍然有效，不至于把整行对齐信息一起丢空。
-    const bool hasCamRow = b.hasCam || !camFrameIdx.isEmpty();
-    framesCsv_.write(QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9\n")
-                         .arg(b.index)
-                         .arg(b.sequence)
+    // 华为雷达的时间戳表：帧号 = huawei.dat 的帧序，byteOffset 由整帧切片器
+    // 给出（第 n 帧起点 = 第 n-1 帧终点）。没保存原始字节时这两列留空。
+    QString byteOffset;
+    QString bytes;
+    if (!rawFile_.fileName().isEmpty() && framesSaved_ < rawSlicer_.writtenFrames()) {
+        const qint64 begin = rawSlicer_.frameEnd(framesSaved_ - 1);
+        const qint64 end = rawSlicer_.frameEnd(framesSaved_);
+        byteOffset = QString::number(begin);
+        bytes = QString::number(end - begin);
+    }
+    huaweiCsv_.write(QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8\n")
+                         .arg(framesSaved_)
                          .arg(b.radarTsMs)
-                         .arg(hasCamRow ? QString::number(b.radarTsMs + b.camOffsetMs)
-                                        : QString())
-                         .arg(hasCamRow ? QString::number(b.camOffsetMs) : QString())
-                         .arg(camFrameIdx)
-                         .arg(b.pointCount)
+                         .arg(b.radarTsMs - t0Ms_)
+                         .arg(byteOffset)
+                         .arg(bytes)
                          .arg(b.chirpCount)
                          .arg(b.sampleCount)
+                         .arg(b.pointCount)
                          .toUtf8());
+    if (sync_) {
+        sync_->note(SessionSyncCollector::Huawei, framesSaved_, b.radarTsMs);
+    }
     ++framesSaved_;
     if (!firstFrameAnnounced_) {
         firstFrameAnnounced_ = true;
-        emit firstFrameSaved(QDateTime::currentMSecsSinceEpoch(), b.radarTsMs, hasCamRow);
+        emit firstFrameSaved(QDateTime::currentMSecsSinceEpoch(), b.radarTsMs,
+                             camFrameIdx >= 0 || b.hasCam);
     }
 }
 
 void RecordingWriter::finish(const QJsonObject &meta)
 {
-    // 原始字节先落盘再关：finish 由主线程以 BlockingQueuedConnection 投递，
-    // 排在本批 appendRaw 之后，顺序有保证。收尾时切片器把最后一组的尾巴丢掉
-    // （它不可能在 frames.csv 里有对应行），所以文件一定停在帧边界上。
+    // 原始字节先落盘再关：finish 由主线程排队投递，排在本批 appendRaw 之后，
+    // 顺序有保证。收尾时切片器把最后一组的尾巴丢掉（它不可能在时间戳表里有
+    // 对应行），所以文件一定停在帧边界上。
     rawSlicer_.end();
-    // 停止采集那一刻，串口字节已经到齐、解析结果却还在管线里排队：raw 里会
-    // 多出一两个「完整但没有 csv 行」的帧。把它们整帧截掉（文件仍停在帧边界），
-    // 保证 frames.csv 行数 == raw 完整帧数，宁可少存一帧也不制造错位。
+    // 停止采集那一刻，串口字节已经到齐、解析结果却还在管线里排队：dat 里会
+    // 多出一两个「完整但没有时间戳行」的帧。把它们整帧截掉（文件仍停在帧边界），
+    // 保证时间戳表行数 == dat 完整帧数，宁可少存一帧也不制造错位。
     if (!rawFile_.fileName().isEmpty()
         && rawSlicer_.writtenFrames() > framesSaved_) {
         const qint64 keepBytes = rawSlicer_.keepFrames(framesSaved_);
         if (rawFile_.isOpen() && !rawFile_.resize(keepBytes)) {
-            emit ioError(QStringLiteral("raw_serial.dat 收尾截断失败，"
-                                        "文件可能比 frames.csv 多出整帧"));
+            emit ioError(QStringLiteral("huawei.dat 收尾截断失败，"
+                                        "文件可能比 huawei_timestamps.csv 多出整帧"));
         }
     }
     if (rawFile_.isOpen()) {
         rawFile_.flush();
         rawFile_.close();
     }
-    framesCsv_.close();
+    if (huaweiCsv_.isOpen()) {
+        huaweiCsv_.flush();
+        huaweiCsv_.close();
+    }
+    if (videoCsv_.isOpen()) {
+        videoCsv_.flush();
+        videoCsv_.close();
+    }
     pointsJsonl_.close();
     video_.close();
     if (depthFile_.isOpen()) {
@@ -555,11 +614,11 @@ void RecordingWriter::finish(const QJsonObject &meta)
     QJsonObject root = meta;
     root[QStringLiteral("framesSaved")] = framesSaved_;
 
-    // raw_serial.dat 只含完整帧。记录整帧切片的结果，方便解释
-    // 「串口明明收到 N 字节，文件却小了一点」以及复核 csv ↔ raw 一一对应。
+    // huawei.dat 只含完整帧。记录整帧切片的结果，方便解释
+    // 「串口明明收到 N 字节，文件却小了一点」以及复核时间戳表 ↔ dat 一一对应。
     if (!rawFile_.fileName().isEmpty()) {
-        root[QStringLiteral("rawSerialFrames")] = rawSlicer_.writtenFrames();
-        root[QStringLiteral("rawSerialFileBytes")] = rawSlicer_.written();
+        root[QStringLiteral("huaweiFrames")] = rawSlicer_.writtenFrames();
+        root[QStringLiteral("huaweiFileBytes")] = rawSlicer_.written();
         root[QStringLiteral("rawTrimmedBytes")] = rawSlicer_.droppedBytes();
         root[QStringLiteral("rawTrimmedFrames")] = rawSlicer_.droppedFrames();
         root[QStringLiteral("rawBadPackets")] = rawSlicer_.badPackets();
@@ -580,10 +639,16 @@ void RecordingWriter::finish(const QJsonObject &meta)
     saved[QStringLiteral("depthRaw")] = depthFrames_ > 0;
     root[QStringLiteral("saved")] = saved;
 
+    // 时间基准：四份 *_timestamps.csv 与 sync.csv 的 offsetMs 都是 tsMs - t0
+    QJsonObject timeBase;
+    timeBase[QStringLiteral("t0Ms")] = double(t0Ms_);
+    timeBase[QStringLiteral("offsetColumn")] = QStringLiteral("offsetMs = tsMs - t0Ms");
+    root[QStringLiteral("timeBase")] = timeBase;
+
     if (depthFrames_ > 0) {
         QJsonObject d;
-        d[QStringLiteral("file")] = QStringLiteral("depth_u16.raw");
-        d[QStringLiteral("index")] = QStringLiteral("depth_frames.csv");
+        d[QStringLiteral("file")] = QStringLiteral("depth.raw");
+        d[QStringLiteral("index")] = QStringLiteral("depth_timestamps.csv");
         d[QStringLiteral("frames")] = depthFrames_;
         d[QStringLiteral("bytes")] = depthBytes_;
         d[QStringLiteral("width")] = depthWidth_;
@@ -594,8 +659,8 @@ void RecordingWriter::finish(const QJsonObject &meta)
             "uint16 little-endian, row-major, frame N starts at byteOffset; "
             "meters = value * depthScale");
         d[QStringLiteral("frameMapping")] = QStringLiteral(
-            "depth_frames.csv 的 frameIdx = camera.avi 的帧序号；"
-            "RGB 与深度来自同一次 pipeline frameset，各自时间戳记在 csv");
+            "depth_timestamps.csv 的 frameIdx = depth.raw 的帧序；"
+            "rgbFrameIdx 列给出同刻的视频帧号，rgbDeltaMs 是两路时间戳之差");
         root[QStringLiteral("depth")] = d;
     }
 
@@ -613,15 +678,28 @@ void RecordingWriter::finish(const QJsonObject &meta)
     // 视频信息（无帧则不写字段）
     if (video_.frameCount() > 0) {
         QJsonObject v;
-        v[QStringLiteral("file")] = QStringLiteral("camera.avi");
+        v[QStringLiteral("file")] = QStringLiteral("video.avi");
+        v[QStringLiteral("index")] = QStringLiteral("video_timestamps.csv");
         v[QStringLiteral("codec")] = QStringLiteral("MJPEG");
         v[QStringLiteral("frames")] = video_.frameCount();
         v[QStringLiteral("fps")] = video_.fps();
         v[QStringLiteral("width")] = video_.width();
         v[QStringLiteral("height")] = video_.height();
         v[QStringLiteral("frameMapping")] = QStringLiteral(
-            "frames.csv 的 camFrameIdx 列 = 该雷达帧对应 video 中的帧序号");
+            "video_timestamps.csv 的 frameIdx = video.avi 的帧序；"
+            "sync.csv 给出每个对齐单元对应的视频帧号与对齐误差");
         root[QStringLiteral("video")] = v;
+    }
+
+    if (framesSaved_ > 0) {
+        QJsonObject h;
+        h[QStringLiteral("file")] = QStringLiteral("huawei.dat");
+        h[QStringLiteral("index")] = QStringLiteral("huawei_timestamps.csv");
+        h[QStringLiteral("frames")] = framesSaved_;
+        h[QStringLiteral("format")] = QStringLiteral(
+            "整帧串口字节，帧边界对齐；第 i 帧 = 从 huawei_timestamps.csv 第 i 行的 "
+            "byteOffset 起 bytes 个字节");
+        root[QStringLiteral("huaweiRadar")] = h;
     }
 
     QFile metaFile(QDir(dirPath_).filePath(QStringLiteral("metadata.json")));
@@ -690,7 +768,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
         return false;
     }
     if (!options.saveVideo && !options.saveRadar) {
-        // 两个都不存就只剩一个空的 frames.csv，没有意义，直接拒绝
+        // 两个都不存就只剩一个空的时间戳表，没有意义，直接拒绝
         emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频或保存雷达数据"));
         return false;
     }
@@ -703,6 +781,17 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     metaNotes_ = metaNotes;
     options_ = options;
     savePoints_ = options.savePoints;
+
+    // 录制窗口起点（四路共同时基 t0）必须在写线程开文件之前定下来：四份
+    // *_timestamps.csv 与 sync.csv 的 offsetMs 都以它为基准，写线程一启动就可能
+    // 开始写第一帧，事后再补 t0 会让开头几行的偏移算错。
+    // 代价是建目录/开文件那几十毫秒也被算进采集时长 —— 这段时间里还没有任何
+    // 数据落盘（accepting_ 在下面才置位），比"窗口起点晚于实际开始"更保守。
+    durationSec_ = durationSec;
+    startedAt_ = QDateTime::currentDateTime();
+    windowStartMs_ = startedAt_.toMSecsSinceEpoch();
+    expireAt_ = startedAt_.addSecs(durationSec);
+    const qint64 t0Ms = windowStartMs_;
 
     // 写线程
     writer_ = new RecordingWriter();
@@ -734,13 +823,18 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     // 与解析、RD、TI 那三条链路完全分开（磁盘慢只影响落盘，不影响采集）
     writerThread_.setObjectName(QStringLiteral("record-writer"));
     writerThread_.start();
-    // 跨线程调用 start（写线程事件循环已启动，阻塞等待返回值）
+    // 跨线程调用 start（写线程事件循环已启动，阻塞等待返回值）。
+    // 用 functor 而不是按名字 invokeMethod：要顺带把 t0 与帧索引收集器传进去，
+    // 后者是普通 C++ 指针，按字符串签名传参容易踩元类型的坑。
     bool writerOk = false;
-    QMetaObject::invokeMethod(writer_, "start", Qt::BlockingQueuedConnection,
-                              Q_RETURN_ARG(bool, writerOk),
-                              Q_ARG(QString, dirPath_), Q_ARG(bool, options_.savePoints),
-                              Q_ARG(bool, options_.saveVideo), Q_ARG(bool, options_.saveRadar),
-                              Q_ARG(bool, options_.videoFromCameraFrames));
+    QMetaObject::invokeMethod(
+        writer_,
+        [this, &writerOk, t0Ms]() {
+            writerOk = writer_->start(dirPath_, options_.savePoints, options_.saveVideo,
+                                      options_.saveRadar, options_.videoFromCameraFrames,
+                                      t0Ms, syncCollector_);
+        },
+        Qt::BlockingQueuedConnection);
     if (!writerOk) {
         // start 在主线程直接调（写线程还没喂过事件，无竞争）；
         // 失败则不进入采集状态
@@ -757,12 +851,6 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     bundlesSent_ = 0;
     rawStarted_.store(false, std::memory_order_relaxed);
     firstFrameSavedMs_ = 0;
-    durationSec_ = durationSec;
-    // startedAt_ 取写线程就绪之后的时刻：上面建目录/开文件是阻塞调用（慢盘上
-    // 可达几十毫秒），用它当起点会把这段算进"采集时长"，到点收尾就会早关一点。
-    startedAt_ = QDateTime::currentDateTime();
-    expireAt_ = startedAt_.addSecs(durationSec);
-    windowStartMs_ = startedAt_.toMSecsSinceEpoch();
     droppedBeforeWindow_ = 0;
     firstBundleChecked_ = false;
     droppedStraddle_ = 0;
@@ -856,7 +944,7 @@ bool RecordingManager::firstFrameStraddles(int chirps, int samples, qint64 frame
     }
 
     // 录制起点几乎必然落在某一帧的传输中途：这一帧的前半段字节在窗口开始之前
-    // 就已经进了串口，不会被写进 raw_serial.dat。真机上实测（22:09:26 那次）：
+    // 就已经进了串口，不会被写进 huawei.dat。真机上实测（22:09:26 那次）：
     // 首行 camOffsetMs=+13 ms 看着完全正常，但它在 raw 里只找到 828/3072 个
     // chirp —— 拿 csv 的第 0 行去 raw 里取数据是取不到的，回放会比 csv 少一帧。
     // 它的数据本来就不完整，留着只会误导下游，直接丢。
@@ -1036,54 +1124,59 @@ void RecordingManager::finalize()
         }
     }
     meta[QStringLiteral("rawSerialBytes")] = rawBytes_.load(std::memory_order_relaxed);
-    meta[QStringLiteral("rawSerialFile")] = QStringLiteral("raw_serial.dat");
-    // 窗口起点之前收齐的帧（点击瞬间还在串口管线里的那一帧）不计入 frames.csv，
+    meta[QStringLiteral("rawSerialFile")] = QStringLiteral("huawei.dat");
+    // 窗口起点之前收齐的帧（点击瞬间还在串口管线里的那一帧）不计入时间戳表，
     // 否则首行就是"采集窗口之外"的数据，且必然配不到视频
     if (droppedBeforeWindow_ > 0) {
         meta[QStringLiteral("droppedBeforeWindow")] = droppedBeforeWindow_;
     }
-    // 录制起点落在某帧传输中途 → 那一帧的字节不全在 raw_serial.dat 里，已丢弃。
+    // 录制起点落在某帧传输中途 → 那一帧的字节不全在 huawei.dat 里，已丢弃。
     // 正常情况下每次采集都是 1（录制起点不可能正好落在帧边界上）。
     if (droppedStraddle_ > 0) {
         meta[QStringLiteral("droppedStraddleFrame")] = droppedStraddle_;
     }
     QStringList notes = metaNotes_;
-    notes.append(QStringLiteral("frames.csv: camOffsetMs=视频帧时间-雷达帧时间(ms)，"
-                                "camFrameIdx=该帧在 camera.avi 中的帧序号（空=无视频）"));
-    notes.append(QStringLiteral("frames.csv: 对齐偏差上界=半个相机帧周期（30fps≈17ms），"
-                                "超出则判为无匹配（该行视频列为空）"));
+    notes.append(QStringLiteral("四路各存一个数据文件 + 一份自己的时间戳表："
+                                "video.avi/video_timestamps.csv、depth.raw/depth_timestamps.csv、"
+                                "huawei.dat/huawei_timestamps.csv、ti.bin/ti_timestamps.csv"));
+    notes.append(QStringLiteral("每份时间戳表的 frameIdx = 该数据文件里的帧序，"
+                                "offsetMs = tsMs - session.json 的 t0Ms（四路同一基准）"));
+    notes.append(QStringLiteral("sync.csv 是帧同步表：一行 = 一个对齐单元，给出四路各自的"
+                                "原始帧号（*Idx）、相对 t0 的偏移（*OffsetMs）与对齐误差（*ErrMs，"
+                                "正=该路比基准晚）；maxAbsErrMs 是最坏误差，flag=warn 表示"
+                                "该路这一刻没有真正对齐的帧（掉帧/断流）"));
     if (options_.saveRadar) {
-        notes.append(QStringLiteral("raw_serial.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
+        notes.append(QStringLiteral("huawei.dat 只含完整帧：帧首/帧尾落在录制窗口之外的残帧"
                                     "已在落盘前剔除，剔除量见 rawTrimmedBytes / rawTrimmedFrames；"
                                     "文件从帧边界开始、到帧边界结束"));
-        notes.append(QStringLiteral("写线程按帧配对：raw 里没有对应完整帧的结果不写 csv（丢弃数见"
-                                    " droppedBundlesWithoutRawFrame），收尾时截掉没有 csv 行的整帧，"
-                                    "保证 rawSerialFrames == frames.csv 行数"));
-        notes.append(QStringLiteral("frames.csv 与 raw_serial.dat 逐帧对应：录制起点所在的那一帧"
-                                    "（串口字节不全在窗口内，凑不齐 3072 chirp）不计入，"
-                                    "丢弃数见 droppedStraddleFrame；rawSerialFrames 应等于 csv 行数"));
+        notes.append(QStringLiteral("写线程按帧配对：dat 里没有对应完整帧的结果不写时间戳表"
+                                    "（丢弃数见 droppedBundlesWithoutRawFrame），收尾时截掉没有"
+                                    "表行的整帧，保证 huaweiFrames == huawei_timestamps.csv 行数"));
+        notes.append(QStringLiteral("录制起点所在的那一帧（串口字节不全在窗口内，凑不齐 3072 chirp）"
+                                    "不计入，丢弃数见 droppedStraddleFrame"));
     }
     if (options_.saveDepth) {
-        notes.append(QStringLiteral("depth_u16.raw 为 RealSense 原始深度序列："
+        notes.append(QStringLiteral("depth.raw 为 RealSense 原始深度序列："
                                     "uint16 小端、行主序、逐帧连续追加，米 = 像素值 × depthScale；"
-                                    "depth_frames.csv 的 frameIdx 等于 camera.avi 帧序号，"
-                                    "byteOffset 是该帧在 raw 中的起始字节"));
+                                    "depth_timestamps.csv 的 frameIdx = depth.raw 的帧序，"
+                                    "byteOffset 是该帧在 raw 中的起始字节，"
+                                    "rgbFrameIdx 是同刻的视频帧号"));
         notes.append(QStringLiteral("RGB 与深度取自同一次 pipeline frameset，"
-                                    "但两路 sensor 曝光独立，depthOffsetMs 记的是两者时间戳差"));
+                                    "但两路 sensor 曝光独立，rgbDeltaMs 记的是两者时间戳差"));
     }
     if (savePoints_) {
         notes.append(QStringLiteral("points.jsonl 一行对应一帧点云；"
-                                    "camera.avi 为摄像头原始分辨率的 MJPEG 视频"));
+                                    "video.avi 为摄像头原始分辨率的 MJPEG 视频"));
     } else {
         QStringList kept;
         if (options_.saveVideo) {
-            kept.append(QStringLiteral("camera.avi"));
+            kept.append(QStringLiteral("video.avi + video_timestamps.csv"));
         }
         if (options_.saveRadar) {
-            kept.append(QStringLiteral("raw_serial.dat"));
+            kept.append(QStringLiteral("huawei.dat + huawei_timestamps.csv"));
         }
         if (options_.saveDepth) {
-            kept.append(QStringLiteral("depth_u16.raw + depth_frames.csv"));
+            kept.append(QStringLiteral("depth.raw + depth_timestamps.csv"));
         }
         notes.append(QStringLiteral("本次未开启点云：无 points.jsonl，只保留 %1")
                          .arg(kept.join(QStringLiteral(" 与 "))));

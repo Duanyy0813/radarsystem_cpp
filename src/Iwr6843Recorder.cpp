@@ -19,12 +19,14 @@ QString stamp()
 // 写线程
 // ---------------------------------------------------------------------------
 bool Iwr6843Writer::openFiles(const QString &dirPath, const Iwr6843Params &params,
-                             bool saveRaw, qint64 sessionStartMs)
+                             bool saveRaw, qint64 sessionStartMs,
+                             SessionSyncCollector *sync)
 {
     dirPath_ = dirPath;
     params_ = params;
     saveRaw_ = saveRaw;
     sessionStartMs_ = sessionStartMs;
+    sync_ = sync;
     frames_ = 0;
     bytes_ = 0;
     gapFrames_ = 0;
@@ -37,21 +39,21 @@ bool Iwr6843Writer::openFiles(const QString &dirPath, const Iwr6843Params &param
         return false;
     }
 
-    csv_.setFileName(dir.filePath(QStringLiteral("iwr6843_frames.csv")));
+    // 帧号 = ti.bin 里的帧序（0 起、连续），offsetMs = tsMs - t0（四路共同时基）。
+    // byteOffset 是该帧在 bin 里的起始字节，用来「按第 i 行直接定位第 i 帧」。
+    csv_.setFileName(dir.filePath(QStringLiteral("ti_timestamps.csv")));
     if (!csv_.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-        emit ioError(QStringLiteral("打不开 iwr6843_frames.csv：%1").arg(csv_.errorString()));
+        emit ioError(QStringLiteral("打不开 ti_timestamps.csv：%1").arg(csv_.errorString()));
         return false;
     }
-    // sessionOffsetMs = tsMs - 采集 t0（session.json 里的 t0Ms）。四路的时间戳都是
-    // 主机墙钟，减同一个 t0 就能直接与 frames.csv / depth_frames.csv 对齐。
     QTextStream out(&csv_);
-    out << "frameIdx,tsMs,sessionOffsetMs,byteOffset,bytes,dcaPackets,gapFilled\n";
+    out << "frameIdx,tsMs,offsetMs,byteOffset,bytes,dcaPackets,gapFilled\n";
     out.flush();
 
     if (saveRaw_) {
-        raw_.setFileName(dir.filePath(QStringLiteral("iwr6843_adc.bin")));
+        raw_.setFileName(dir.filePath(QStringLiteral("ti.bin")));
         if (!raw_.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            emit ioError(QStringLiteral("打不开 iwr6843_adc.bin：%1").arg(raw_.errorString()));
+            emit ioError(QStringLiteral("打不开 ti.bin：%1").arg(raw_.errorString()));
             csv_.close();
             return false;
         }
@@ -69,7 +71,7 @@ void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packets
     if (saveRaw_ && raw_.isOpen()) {
         const qint64 w = raw_.write(frame);
         if (w != frame.size()) {
-            emit ioError(QStringLiteral("写 iwr6843_adc.bin 失败：%1").arg(raw_.errorString()));
+            emit ioError(QStringLiteral("写 ti.bin 失败：%1").arg(raw_.errorString()));
         }
     }
     {
@@ -79,6 +81,9 @@ void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packets
         out << frames_ << ',' << tsMs << ','
             << (sessionStartMs_ > 0 ? tsMs - sessionStartMs_ : 0) << ',' << offset << ','
             << frame.size() << ',' << packetsInFrame << ',' << (gapFilled ? 1 : 0) << '\n';
+    }
+    if (sync_) {
+        sync_->note(SessionSyncCollector::Ti, frames_, tsMs);
     }
     ++frames_;
     if (frames_ == 1) {
@@ -123,8 +128,8 @@ void Iwr6843Writer::closeFiles(const QJsonObject &meta)
     m["lastTsMs"] = double(lastTsMs_);
     if (sessionStartMs_ > 0) {
         m["sessionStartMs"] = double(sessionStartMs_);
-        m["firstSessionOffsetMs"] = double(firstTsMs_ - sessionStartMs_);
-        m["lastSessionOffsetMs"] = double(lastTsMs_ - sessionStartMs_);
+        m["firstOffsetMs"] = double(firstTsMs_ - sessionStartMs_);
+        m["lastOffsetMs"] = double(lastTsMs_ - sessionStartMs_);
     }
     // durationSec / measuredFps 按首末帧时间戳算：中间夹着对齐、收尾（RECORD_STOP）
     // 的耗时，用「开录→关文件」会把帧率算低（实测 20 fps 的流报成 17.7）
@@ -136,14 +141,14 @@ void Iwr6843Writer::closeFiles(const QJsonObject &meta)
         m["measuredFps"] = double(frames_ - 1) * 1000.0 / double(spanMs);
     }
     m["rawLayout"] = QStringLiteral(
-        "iwr6843_adc.bin 每帧 %1 字节；每复采样点 4 B（I/Q int16 小端），"
+        "ti.bin 每帧 %1 字节；每复采样点 4 B（I/Q int16 小端），"
         "8 B 一组 = I0 I1 Q0 Q1；样本排列 chirp -> RX -> sample；"
         "做距离谱时虚部需取反（硬件 Q 符号相反）。"
-        "iwr6843_frames.csv 的 sessionOffsetMs = tsMs - session.json 的 t0Ms，"
+        "ti_timestamps.csv 的 offsetMs = tsMs - session.json 的 t0Ms，"
         "gapFilled=1 的行是丢包补零的坏帧，离线处理请跳过")
                            .arg(params_.frameBytes());
 
-    QFile metaFile(QDir(dirPath_).filePath(QStringLiteral("metadata.json")));
+    QFile metaFile(QDir(dirPath_).filePath(QStringLiteral("ti_metadata.json")));
     if (metaFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         metaFile.write(QJsonDocument(m).toJson(QJsonDocument::Indented));
         metaFile.close();
@@ -215,7 +220,9 @@ bool Iwr6843Recorder::startIn(const QString &dirPath, qint64 sessionStartMs,
     // 这里用阻塞连接拿结果，失败要能立刻告诉用户
     QMetaObject::invokeMethod(
         writer_,
-        [&]() { ok = writer_->openFiles(dirPath, params, saveRaw, sessionStartMs); },
+        [&]() {
+            ok = writer_->openFiles(dirPath, params, saveRaw, sessionStartMs, syncCollector_);
+        },
         Qt::BlockingQueuedConnection);
     if (!ok) {
         if (error) {

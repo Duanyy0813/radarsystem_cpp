@@ -15,7 +15,7 @@
 改变 RD 谱本身的形状。
 
 用法：
-    python tools/rd_reference.py captures/iwr6843_20261116_113632 [--frame 0]
+    python tools/rd_reference.py captures/capture_2026-11-16_15-00-38 [--frame 0]
     python tools/rd_reference.py <dir> --frames 5        # 看前 5 帧峰值随时间的走向
 """
 
@@ -29,10 +29,28 @@ import numpy as np
 FRAME_BYTES = 393216
 
 
-def load_meta(d):
-    p = os.path.join(d, "metadata.json")
-    with open(p, "r", encoding="utf-8") as f:
-        return json.load(f)
+def resolve_session(d):
+    """定位会话里的 ADC 文件与元数据，返回 (bin 路径, meta dict)。
+
+    同时兼容两种目录结构：
+      新：<会话>/ti.bin + ti_metadata.json（四路各存一个文件，四路同级）
+      旧：<会话>/iwr6843_adc.bin + metadata.json（可能还在 iwr6843/ 子目录下）
+    早期采集的数据没有重录，分析脚本得能直接读，否则每次都要先转一遍。
+    """
+    for base, binname, metaname in (
+            (d, "ti.bin", "ti_metadata.json"),
+            (d, "iwr6843_adc.bin", "metadata.json"),
+            (os.path.join(d, "iwr6843"), "iwr6843_adc.bin", "metadata.json")):
+        path = os.path.join(base, binname)
+        if not os.path.exists(path):
+            continue
+        meta = {}
+        mpath = os.path.join(base, metaname)
+        if os.path.exists(mpath):
+            with open(mpath, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        return path, meta
+    raise FileNotFoundError("在 %s 下找不到 ti.bin（或旧的 iwr6843_adc.bin）" % d)
 
 
 def read_frame(fp, frame_index, n, rx, chirps):
@@ -115,15 +133,15 @@ def main():
                     help="不做脉冲维均值 MTI（程序默认做，只在对照时用）")
     args = ap.parse_args()
 
-    meta = load_meta(args.session)
+    try:
+        path, meta = resolve_session(args.session)
+    except FileNotFoundError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     n = int(meta["numAdcSamples"])
     rx = int(meta["numRx"])
     tx = int(meta["numTx"])
     loops = int(meta["numLoops"])
-    path = os.path.join(args.session, "iwr6843_adc.bin")
-    if not os.path.exists(path):
-        print("找不到 %s" % path, file=sys.stderr)
-        return 1
     total = os.path.getsize(path) // FRAME_BYTES
     print("会话 %s  帧数 %d  n=%d rx=%d tx=%d loops=%d"
           % (os.path.basename(args.session), total, n, rx, tx, loops))

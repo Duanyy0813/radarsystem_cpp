@@ -407,12 +407,12 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
             }
         }
 
-        // 两路都必须到齐才发：RGB 帧号是 camera.avi 的帧号，深度序列按这个
+        // 两路都必须到齐才发：RGB 帧号是 video.avi 的帧号，深度序列按这个
         // 帧号对齐，缺一路会让后面所有行错开一格。
         if (colorData && depthData) {
             // 深度帧可能是旧的：USB 带宽被抢光时深度流会先停，SDK 仍把上一次
             // 的深度帧塞进 frameset。这种"深度比 RGB 晚几十秒"的配对写进
-            // depth_frames.csv 只会得到一条错位记录，所以只发 RGB、丢掉深度。
+            // depth_timestamps.csv 只会得到一条错位记录，所以只发 RGB、丢掉深度。
             const double skewMs = depthTs - colorTs;
             const bool staleDepth = std::fabs(skewMs) > kMaxDepthSkewMs;
 

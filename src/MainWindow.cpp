@@ -498,7 +498,7 @@ void MainWindow::buildUi()
     cfarCheck_->setToolTip(QStringLiteral(
         "勾选：做 CFAR 检测 + DOA 测角 + 3D 点云，并随采集保存 points.jsonl。\n"
         "不勾选（默认）：只算到 RD 谱图，界面只显示摄像头画面与 RD Map，\n"
-        "采集只保存 camera.avi 与 raw_serial.dat —— 低配机器建议不勾。"));
+        "采集只保存 video.avi 与 huawei.dat —— 低配机器建议不勾。"));
     connect(cfarCheck_, &QCheckBox::toggled, this, &MainWindow::onCfarToggled);
     rateLayout->addWidget(rxRateLabel_);
     rateLayout->addWidget(processRateLabel_);
@@ -1094,7 +1094,7 @@ void MainWindow::onFrameParsed(const RadarFrame &frame)
         return;
     }
     // 低配模式隔帧处理：每 2 帧只处理 1 帧，DSP 负载直接减半。
-    // 录制期间必须全帧，否则 points.jsonl / frames.csv 会缺帧，所以
+    // 录制期间必须全帧，否则 points.jsonl / huawei_timestamps.csv 会缺帧，所以
     // 这里以 isRecording() 为准自动恢复全量处理。
     if (lowSpecMode_ && !(recorder_ && recorder_->isRecording())) {
         if ((frameSkipCounter_++ & 1) != 0) {
@@ -1205,9 +1205,9 @@ void MainWindow::onStartRecordClicked()
     }
     // CFAR 关闭时采集里不会有 points.jsonl，写进元信息避免下游误判"数据缺失"
     notes.append(cfarEnabled_
-                     ? QStringLiteral("点云: 已开启（points.jsonl 每行一帧；camera.avi 为原始分辨率 MJPEG）")
+                     ? QStringLiteral("点云: 已开启（points.jsonl 每行一帧；video.avi 为原始分辨率 MJPEG）")
                      : QStringLiteral("点云: 已关闭（未做 CFAR/DOA，本次无 points.jsonl；"
-                                      "frames.csv 的 pointCount 恒为 0）"));
+                                      "huawei_timestamps.csv 的 pointCount 恒为 0）"));
 
     pendingCaptureSec_ = captureSecondsSpin_->value();
     pendingCaptureNotes_ = notes;
