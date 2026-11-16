@@ -49,7 +49,8 @@ public:
     qint64 skippedGapFrames() const { return skippedGapFrames_.load(std::memory_order_relaxed); }
 
 signals:
-    // N（距离）× 2×loops（多普勒）RGB32；零速在中间行（第 loops 行）。
+    // 与华为 RD 同向：横向 x = 距离 bin（宽 N），纵向 y = 速度行（高 2×loops），
+    // 零速在中间行（第 loops 行）。RGB32。
     void rdImageReady(const QImage &image, qint64 frameTsMs);
     // 本帧最强的那个单元（距离像素 x、显示行 y）与相对噪声中值的 dB。
     // 不做任何区域排除：最强点在哪就报哪，零速行也不例外（MTI 之后零速行只剩

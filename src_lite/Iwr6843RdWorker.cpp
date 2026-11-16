@@ -276,21 +276,28 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
     const double noise = std::max(samples.at(samples.size() / 2), 1e-12);
 
+    // 显示坐标与华为 RD 对齐：横向 x = 距离 bin，纵向 y = 速度行。
+    // power 在内存里按 [距离][速度] 排（power[rb*dbins + k]），着色时必须
+    // 用速度行 k 选 scanLine(y)、用距离 rb 选行内像素 x。原来写成外层 rb
+    // 当 y、内层 k 当 x，等于把谱图转置了：横向变成速度、纵向变成距离，
+    // 和华为那张图放在一起看方向正好是反的。
+    // 注意：这里只改 QImage 的像素落点，power、IWR_RD_RAW 的 [rb][k] 矩阵
+    // 以及峰值坐标（bestX=距离、bestY=速度行）都不变。
     QImage img(n, dbins, QImage::Format_RGB32);
     img.fill(Qt::black);
     double bestLinear = -1.0;
     int bestX = -1;
     int bestY = -1;
-    for (int rb = 0; rb < n; ++rb) {
-        const double *row = power.data() + size_t(rb) * size_t(dbins);
-        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(rb));
-        for (int k = 0; k < dbins; ++k) {
-            const float v = static_cast<float>(std::clamp(row[k] / maxVal, 0.0, 1.0));
-            dst[k] = jet(v);
+    for (int k = 0; k < dbins; ++k) {
+        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(k));
+        for (int rb = 0; rb < n; ++rb) {
+            const double val = power.data()[size_t(rb) * size_t(dbins) + size_t(k)];
+            const float v = static_cast<float>(std::clamp(val / maxVal, 0.0, 1.0));
+            dst[rb] = jet(v);
             // 单调函数：线性最大值就是 dB 最大值。原来每格一次 log10
             // （16384 次/帧）纯属浪费，笔记本上这块能省下可观的 CPU。
-            if (row[k] > bestLinear) {
-                bestLinear = row[k];
+            if (val > bestLinear) {
+                bestLinear = val;
                 bestX = rb;
                 bestY = k;
             }

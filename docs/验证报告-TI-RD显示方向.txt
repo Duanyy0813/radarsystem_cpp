@@ -1,0 +1,55 @@
+TI RD 显示方向修正验证报告
+================================
+
+一、问题
+用户要求 TI 的 RD 显示方向与华为一致：横坐标是距离，纵坐标是速度。
+
+核对两处着色代码：
+  src_lite/RdWorker.cpp            华为：QImage(距离, 多普勒)，scanLine(速度行)，
+                                   行内像素 x = 距离 bin  -> 横距离、纵速度
+  src_lite/Iwr6843RdWorker.cpp     TI 原代码：外层 rb 调 scanLine(rb)、内层 k
+                                   写 dst[k] -> 横速度、纵距离，正好转置
+
+二、修改
+只改 QImage 的像素落点：
+  for k（速度行）: dst = img.scanLine(k)
+      for rb（距离）: dst[rb] = jet(power[rb*dbins + k])
+
+没有改的内容：
+  · power 矩阵布局仍是 [距离][速度]
+  · IWR_RD_RAW 导出的 float32 dB 矩阵仍是 [n][dbins]，供 rd_reference.py 逐格比对
+  · 峰值坐标 bestX=距离、bestY=速度行 的语义不变
+  · FFT / MTI / 加窗 / 配色 / 检出门限 / 落盘数据 全部不变
+  · 头文件 rdImageReady() 注释改为「宽=距离 bin、高=速度行、零速第 64 行」
+  · 使用说明新增「显示方向」小节
+
+三、验证
+1) 合成亮点，像素级确认方向
+   fake_dca.py --rb 60 --db 6 --fps 20
+   IWR_EXPECT_PEAK=60,76 IWR_RD_RAW=rd_axis.raw IWR_RD_DUMP=rd_axis.png
+   RadarSystemLiteCore.exe --iwr-listen 5
+
+   峰值校验：expect=(60,76) actual=(60,76) delta=(0,0)  PASS
+   原始 dB 矩阵峰值：(距离 rb=60, 速度行 k=76)，82.3 dB
+   把同一帧 dB 矩阵按 C++ jet() 着色后生成两张候选图，与实际 PNG 逐像素比较：
+     新方向（横距离 x=rb，纵速度 y=k）：16384/16384 像素完全一致，最大差 0
+     旧方向（横速度 x=k，纵距离 y=rb）：16338/16384 一致，46 像素不同，
+                                         最大通道差 539 —— 亮点位置就在差异里
+   结论：界面 PNG 现在是横距离、纵速度。
+
+2) 数值未变
+   python tools/rd_reference.py captures/iwr6843_20261116_202405 --frame 0
+       --compare Temp/rd_axis.raw
+   结果：形状 128×128，最大差 0.0014 dB，平均 0.00005 dB，
+         >0.1 dB 的格子 0/16384。显示映射调整没有碰 RD 计算。
+
+3) 说明
+   合成自测末尾的「帧数达标=0」是因为合成源只发 9 秒、只听窗口 5 秒，
+   实际收 62 帧（期望约 100）；亮点方向、丢包 0、逐格比对均已单独通过，
+   与本问题无关。
+
+四、坐标口径（与状态栏一致）
+   图上横坐标 x = 距离 bin，rb 0 在左、127 在右（每格 0.1498 m，最大 19.18 m）
+   图上纵坐标 y = 速度行，零速在第 64 行，每格 0.147 m/s
+   状态栏「峰值 R60/D76」：R=60 对应横向第 60 列，D=76 对应纵向第 76 行，
+   速度 v = (76 - 64) × 0.147 ≈ +1.76 m/s。
