@@ -111,6 +111,7 @@ struct Iwr6843Stats
     qint64 lost = 0;        // 按序号推断出的丢失包数
     qint64 bytes = 0;       // 收到的负载字节数
     qint64 gapFrames = 0;   // 组装时补过零的坏帧数（丢包被填平的那几帧）
+    qint64 foreignPackets = 0; // 非 DCA 源地址的包数（真机模式直接丢弃，不参与组帧）
     double fps = 0.0;       // 最近一个统计窗口的帧率
     double mbps = 0.0;      // 最近一个统计窗口的负载数据率（MB/s）
     int offsetSamples = -1; // 流起点对齐偏移（样本数），-1 = 尚未锁定
@@ -129,9 +130,11 @@ public:
     explicit Iwr6843UdpReceiver(QObject *parent = nullptr);
 
 public slots:
-    // bindIp 形如 192.168.33.30；收到一帧就发 frameReady
+    // bindIp 形如 192.168.33.30；收到一帧就发 frameReady。
+    // allowedSourceIp 非空时只接收该源地址（真机 = DCA1000 的 192.168.33.180），
+    // 留空则接收任意源（只听模式，给 fake_dca.py / replay_dca.py 用）。
     void run(const QString &bindIp, int port, qint64 frameBytes,
-             int numSamples, int numRx);
+             int numSamples, int numRx, const QString &allowedSourceIp);
     void requestStop() { stop_.store(true, std::memory_order_release); }
 
 signals:
@@ -140,7 +143,7 @@ signals:
     void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void aligned(int dropSamples, double sharpness);
     void statsChanged(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                      double fps, double mbps, qint64 gapFrames);
+                      double fps, double mbps, qint64 gapFrames, qint64 foreignPackets);
     void errorOccurred(const QString &text);
     void finished();
 
@@ -194,7 +197,7 @@ private slots:
     void onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
                          bool gapFilled);
     void onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                         double fps, double mbps, qint64 gapFrames);
+                         double fps, double mbps, qint64 gapFrames, qint64 foreignPackets);
     void onAligned(int dropSamples, double sharpness);
 
 private:

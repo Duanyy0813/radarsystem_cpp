@@ -357,9 +357,16 @@ Iwr6843UdpReceiver::Iwr6843UdpReceiver(QObject *parent)
 }
 
 void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
-                             int numSamples, int numRx)
+                             int numSamples, int numRx, const QString &allowedSourceIp)
 {
     stop_.store(false, std::memory_order_relaxed);
+
+    // 真机模式只允许 DCA1000（192.168.33.180）发包。否则残留的 fake_dca.py
+    // 或任何本机进程都能往 4098 灌合成 ADC，和真实流一起参与序号/字节计数，
+    // 最终在 RD 上混出一个看似"运动目标"的亮点。只听模式下留空，合成/回放
+    // 工具从本机 192.168.33.30 发包仍要走同一条链路。
+    const bool filterSource = !allowedSourceIp.isEmpty();
+    qint64 foreignPackets = 0;
 
     QUdpSocket sock;
     if (!sock.bind(QHostAddress(bindIp), quint16(port),
@@ -419,9 +426,23 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
         } else {
             int budget = 1024; // 一轮最多排空 1024 个包，避免统计窗口被饿死
             while (budget-- > 0 && sock.hasPendingDatagrams()) {
-                const qint64 n = sock.readDatagram(dgram.data(), dgram.size());
+                QHostAddress sender;
+                const qint64 n = sock.readDatagram(dgram.data(), dgram.size(), &sender);
                 if (n <= kUdpHeader) {
                     continue;
+                }
+                if (filterSource) {
+                    QString src = sender.toString();
+                    if (src.startsWith(QLatin1String("::ffff:"))
+                        && sender.toIPv4Address() != 0) {
+                        src = QHostAddress(sender.toIPv4Address()).toString();
+                    }
+                    if (src != allowedSourceIp) {
+                        // 不更新 packets/lost/expectedByte：外来流必须对这个
+                        // 收包器完全不可见，否则一样会把真实帧的字节位置带偏。
+                        ++foreignPackets;
+                        continue;
+                    }
                 }
                 const uchar *p = reinterpret_cast<const uchar *>(dgram.constData());
                 const quint32 seq = qFromLittleEndian<quint32>(p);
@@ -567,14 +588,15 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
         if (span >= 1000) {
             const double fps = double(winFrames) * 1000.0 / double(span);
             const double mbps = double(winBytes) / (double(span) / 1000.0) / 1e6;
-            emit statsChanged(frames, packets, lost, bytes, fps, mbps, gapFrames);
+            emit statsChanged(frames, packets, lost, bytes, fps, mbps, gapFrames,
+                              foreignPackets);
             winStart = now;
             winFrames = 0;
             winBytes = 0;
         }
     }
 
-    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0, gapFrames);
+    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0, gapFrames, foreignPackets);
     emit finished();
 }
 
@@ -826,11 +848,15 @@ bool Iwr6843Radar::startListenOnly(const QString &configPath, const QString &bin
     if (!udpThread_.isRunning()) {
         udpThread_.start();
     }
+    // 只听模式：fake_dca.py / replay_dca.py 从本机 192.168.33.30 发包，
+    // 不限制源地址，否则合成/回放回归全部失效。
+    const QString allowedSource;
     QMetaObject::invokeMethod(receiver_, "run", Qt::QueuedConnection,
                               Q_ARG(QString, bindIp_), Q_ARG(int, dataPort_),
                               Q_ARG(qint64, params_.frameBytes()),
                               Q_ARG(int, params_.numAdcSamples),
-                              Q_ARG(int, params_.numRx));
+                              Q_ARG(int, params_.numRx),
+                              Q_ARG(QString, allowedSource));
     return true;
 }
 
@@ -1050,11 +1076,14 @@ void Iwr6843Radar::finishStartup()
     if (!udpThread_.isRunning()) {
         udpThread_.start();
     }
+    // 真机模式：只收 DCA1000（192.168.33.180）的数据包，残留的合成/回放进程
+    // 即便还在往 4098 发，也不会混进这份采集。
     QMetaObject::invokeMethod(receiver_, "run", Qt::QueuedConnection,
                               Q_ARG(QString, bindIp_), Q_ARG(int, dataPort_),
                               Q_ARG(qint64, params_.frameBytes()),
                               Q_ARG(int, params_.numAdcSamples),
-                              Q_ARG(int, params_.numRx));
+                              Q_ARG(int, params_.numRx),
+                              Q_ARG(QString, dcaIp_));
 }
 
 void Iwr6843Radar::onCliData(const QByteArray &data, const QVector<ArrivalMark> &marks)
@@ -1133,7 +1162,8 @@ void Iwr6843Radar::onReceiverFrame(const QByteArray &frame, qint64 tsMs, int pac
 }
 
 void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                                   double fps, double mbps, qint64 gapFrames)
+                                   double fps, double mbps, qint64 gapFrames,
+                                   qint64 foreignPackets)
 {
     stats_.frames = frames;
     stats_.packets = packets;
@@ -1142,6 +1172,7 @@ void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, q
     stats_.fps = fps;
     stats_.mbps = mbps;
     stats_.gapFrames = gapFrames;
+    stats_.foreignPackets = foreignPackets;
     emit statsTextChanged(statsText());
 }
 
@@ -1163,11 +1194,17 @@ QString Iwr6843Radar::statsText() const
     const double lossPct = (stats_.packets + stats_.lost) > 0
                                ? 100.0 * double(stats_.lost) / double(stats_.packets + stats_.lost)
                                : 0.0;
-    return QStringLiteral("IWR6843: %1 fps · %2 MB/s · 丢包 %3% · 帧 %4 · 坏帧 %5 · 对齐 %6")
-        .arg(stats_.fps, 0, 'f', 1)
-        .arg(stats_.mbps, 0, 'f', 2)
-        .arg(lossPct, 0, 'f', 2)
-        .arg(stats_.frames)
-        .arg(stats_.gapFrames)
-        .arg(stats_.aligned ? QString::number(stats_.offsetSamples) : QStringLiteral("未锁定"));
+    QString text =
+        QStringLiteral("IWR6843: %1 fps · %2 MB/s · 丢包 %3% · 帧 %4 · 坏帧 %5 · 对齐 %6")
+            .arg(stats_.fps, 0, 'f', 1)
+            .arg(stats_.mbps, 0, 'f', 2)
+            .arg(lossPct, 0, 'f', 2)
+            .arg(stats_.frames)
+            .arg(stats_.gapFrames)
+            .arg(stats_.aligned ? QString::number(stats_.offsetSamples)
+                                : QStringLiteral("未锁定"));
+    if (stats_.foreignPackets > 0) {
+        text += QStringLiteral(" · 外来包 %1").arg(stats_.foreignPackets);
+    }
+    return text;
 }
