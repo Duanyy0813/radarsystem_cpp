@@ -130,10 +130,10 @@ def main():
     print(f"已发送 {frames} 帧 / {seq} 包（{frames * FRAME_BYTES / 1e6:.1f} MB）"
           + (f"，故意丢了 {dropped} 包" if dropped else ""))
     # 上位机把 Q 取反摆正之后，距离就在第 rb 列（正值方向），多普勒在慢时间
-    # FFT 的第 db 个 bin；显示时 64 个 bin 插值成 128 行、零速居中，
-    # 所以行号 = (2*db + LOOPS) % (2*LOOPS)。
+    # FFT 的第 db 个 bin；显示时做 fftshift，零速居中（第 LOOPS/2 行），
+    # 所以行号 = (db + LOOPS/2) % LOOPS。IWR_EXPECT_PEAK 直接照这个填。
     print(f"预期 RD 亮点：距离像素 {args.rb}，"
-          f"多普勒行 {(2 * args.db + LOOPS) % (2 * LOOPS)}")
+          f"多普勒行 {(args.db + LOOPS // 2) % LOOPS}（零速在第 {LOOPS // 2} 行）")
     return 0
 
 

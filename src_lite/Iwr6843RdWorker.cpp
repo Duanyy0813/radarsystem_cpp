@@ -1,6 +1,7 @@
 #include "Iwr6843RdWorker.h"
 
 #include <QMutexLocker>
+#include <QFile>
 #include <QtEndian>
 
 #include <algorithm>
@@ -8,8 +9,12 @@
 
 namespace
 {
-constexpr int kGuardBins = 6;   // 距离两端各 6 个单元置黑（隐藏近距泄漏与边界）
-constexpr double kDisplayMaxDb = 20.0;
+// 配色标尺：以本帧噪声中值为 0 dB，天花板 60 dB。
+//
+// 以前写 20 dB 是为了把 MTI 之后的残差挤到可见范围；现在链路里没有 MTI，
+// 强静止反射（0 距离附近的收发泄漏、2.25 m 处那个 56 dB 的回波）是真实读数，
+// 动态范围本来就有 60 dB 以上，20 dB 的天花板会让半个画面饱和成红色。
+constexpr double kDisplayMaxDb = 60.0;
 
 // 从 8 字节一组（I0 I1 Q0 Q1）里取第 s 个复采样点
 inline void readComplex(const char *frame, qint64 sampleIndex, float *re, float *im)
@@ -60,9 +65,9 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
 {
     QMutexLocker lock(&mutex_);
     params_ = params;
-    dopplerBins_ = 128;
     rangeFft_.reset(params_.numAdcSamples);
     dopplerFft_.reset(params_.numLoops);
+    // Hann：快时间 N 点、慢时间 loops 点，各自在自己的维度上用
     hannFast_.resize(size_t(params_.numAdcSamples));
     for (int i = 0; i < params_.numAdcSamples; ++i) {
         hannFast_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numAdcSamples));
@@ -72,15 +77,6 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
         hannSlow_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numLoops));
     }
     queue_.clear();
-}
-
-void Iwr6843RdWorker::setMtiEnabled(bool on)
-{
-    mtiEnabled_.store(on, std::memory_order_relaxed);
-    {
-        QMutexLocker lock(&mutex_);
-        queue_.clear();   // 换算法了，压着的旧帧没意义
-    }
 }
 
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
@@ -152,13 +148,11 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     Iwr6843Params p;
     std::vector<float> hf;
     std::vector<float> hs;
-    bool mti = true;
     {
         QMutexLocker lock(const_cast<QMutex *>(&mutex_));
         p = params_;
         hf = hannFast_;
         hs = hannSlow_;
-        mti = mtiEnabled_.load(std::memory_order_relaxed);
     }
     if (!rangeFft_.valid() || !dopplerFft_.valid()) {
         return QImage();
@@ -172,34 +166,25 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         return QImage();
     }
 
-    // ---- 快时间：per (chirp, RX) Q 取反 → 去直流 → Hann → FFT ----
+    // ---- 1/2. 快时间：Hann → N 点 rangeFFT ----
     //
     // Q 取反必须做在**输入样本**上（x = I - jQ），不是在 FFT 输出上：对频谱的
     // 虚部取反只是把相位共轭，幅度谱一点不变（距离维不会镜像），却把慢时间的
     // 相位走向翻了过来 —— 结果就是距离不镜像、多普勒镜像，两个维度的符号约定
     // 打架。交接文档 4.3 说的是硬件 ADC 的 Q 与上位机约定相反，所以要在样本上修。
+    //
+    // 这一步只加窗和 FFT：不去直流、不减去均值。静止目标本来就该停在零速，
+    // 减去快时间均值只会把近距的强反射摊到整个距离谱上。
     std::vector<std::complex<float>> cube(size_t(chirps) * rx * n);
     std::vector<std::complex<float>> buf(static_cast<size_t>(std::max(n, loops)));
     for (int c = 0; c < chirps; ++c) {
         for (int r = 0; r < rx; ++r) {
             const qint64 base = qint64(c * rx + r) * n;
-            float meanRe = 0.0f;
-            float meanIm = 0.0f;
             for (int k = 0; k < n; ++k) {
                 float re = 0.0f;
                 float im = 0.0f;
                 readComplex(frame.constData(), base + k, &re, &im);
-                im = -im;   // 硬件 Q 符号相反
-                buf[size_t(k)] = std::complex<float>(re, im);
-                meanRe += re;
-                meanIm += im;
-            }
-            meanRe /= n;
-            meanIm /= n;
-            for (int k = 0; k < n; ++k) {
-                std::complex<float> v = buf[size_t(k)] - std::complex<float>(meanRe, meanIm);
-                v *= hf[size_t(k)];
-                buf[size_t(k)] = v;
+                buf[size_t(k)] = std::complex<float>(re, -im) * hf[size_t(k)];
             }
             rangeFft_.forward(buf.data());
             std::complex<float> *dst = cube.data() + size_t(base);
@@ -209,115 +194,86 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         }
     }
 
-    // ---- 慢时间：per (TX, RX, 距离单元) 复域减均值 → Hann → FFT ----
-    std::vector<double> power(size_t(n) * size_t(dopplerBins_), 0.0);
-    std::vector<double> slowPow(static_cast<size_t>(loops));
+    // ---- 3/4/5/6. 慢时间：Hann → loops 点 dopplerFFT → fftshift → 通道非相干累加 ----
+    //
+    // TDM MIMO 下 TX 轮流发，每个 TX 各自是一条慢时间序列（chirp 序 c = k*tx+t），
+    // 所以按 TX 分别做多普勒 FFT，再把 numTx×numRx 个虚拟通道的功率直接相加。
+    //
+    // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + loops/2) % loops 行，
+    // 零速正好在中间行（loops/2）。不做 shift 的话零速在第 0 行，卷到图的上下
+    // 两侧，看起来就像"总有一个速度不为 0 的亮点"。
+    std::vector<double> power(size_t(n) * size_t(loops), 0.0);
     for (int t = 0; t < tx; ++t) {
         for (int r = 0; r < rx; ++r) {
             for (int rb = 0; rb < n; ++rb) {
-                float meanRe = 0.0f;
-                float meanIm = 0.0f;
                 for (int k = 0; k < loops; ++k) {
                     const int c = k * tx + t;
-                    const std::complex<float> v =
-                        cube[size_t((qint64(c) * rx + r) * n + rb)];
-                    buf[size_t(k)] = v;
-                    meanRe += v.real();
-                    meanIm += v.imag();
-                }
-                meanRe /= loops;
-                meanIm /= loops;
-                for (int k = 0; k < loops; ++k) {
-                    std::complex<float> v = buf[size_t(k)] - std::complex<float>(meanRe, meanIm);
-                    if (!mti) {
-                        v = buf[size_t(k)];   // 关掉 MTI：保留零速，静止目标留在中间行
-                    }
-                    v *= hs[size_t(k)];
-                    buf[size_t(k)] = v;
+                    buf[size_t(k)] = cube[size_t((qint64(c) * rx + r) * n + rb)] * hs[size_t(k)];
                 }
                 dopplerFft_.forward(buf.data());
+                double *dst = power.data() + size_t(rb) * size_t(loops);
                 for (int k = 0; k < loops; ++k) {
-                    slowPow[size_t(k)] = double(std::norm(buf[size_t(k)]));
-                }
-                // 多普勒维线性插值到 dopplerBins_（功率域插值，只为显示比例）
-                double *dst = power.data() + size_t(rb) * size_t(dopplerBins_);
-                for (int k = 0; k < dopplerBins_; ++k) {
-                    const double src = double(k) * double(loops) / double(dopplerBins_);
-                    const int i0 = std::min(int(src), loops - 1);
-                    const int i1 = std::min(i0 + 1, loops - 1);
-                    const double frac = src - double(i0);
-                    dst[k] += slowPow[size_t(i0)] * (1.0 - frac) + slowPow[size_t(i1)] * frac;
+                    const int row = (k + loops / 2) % loops;
+                    dst[row] += double(std::norm(buf[size_t(k)]));
                 }
             }
         }
     }
 
-    // ---- 归一化 + 伪彩 ----
-    // 噪声底取所有非 guard 单元的中值：MTI 之后峰值/噪声通常只有 11~14 dB，
-    // 用绝对功率显示会被噪声填满（交接文档 6）
-    std::vector<double> samples;
-    samples.reserve(power.size());
-    for (int rb = kGuardBins; rb < n - kGuardBins; ++rb) {
-        const double *row = power.data() + size_t(rb) * size_t(dopplerBins_);
-        samples.insert(samples.end(), row, row + dopplerBins_);
-    }
-    if (samples.empty()) {
-        return QImage();
-    }
+    // ---- 显示 ----
+    // 这里只做配色，不碰数据：0 dB = 本帧所有单元的中值（噪声底），
+    // 上限 kDisplayMaxDb。中值只用来定颜色标尺和「算不算检出」的门槛，
+    // 不参与上面的 FFT 链路，也不改变任何一格的功率值。
+    std::vector<double> samples(power);
     std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
     const double noise = std::max(samples.at(samples.size() / 2), 1e-12);
 
-    QImage img(n, dopplerBins_, QImage::Format_RGB32);
+    QImage img(n, loops, QImage::Format_RGB32);
     img.fill(Qt::black);
-    // 上屏就是这一帧的实测 dB，不做时域平滑。
-    //
-    // 之前这里做过 0.55/0.45 的指数遗忘，那是为了掩盖「补零坏帧」造成的整幅跳变；
-    // 现在坏帧在 enqueueFrame 里直接不出图，剩下的逐帧起伏是传感器的真实噪声，
-    // 抹平它等于把数据改了：静止目标的功率、缓慢移动目标的多普勒都会被人为压低，
-    // 而且读数永远落后真实值半个时间常数。画面要稳就靠把读取做稳（不丢包、
-    // 不补零、不排队），不靠滤波。
     double bestDb = -1e9;
     int bestX = -1;
     int bestY = -1;
     for (int rb = 0; rb < n; ++rb) {
-        const double *row = power.data() + size_t(rb) * size_t(dopplerBins_);
-        for (int k = 0; k < dopplerBins_; ++k) {
-            if (rb < kGuardBins || rb >= n - kGuardBins) {
-                continue; // 留黑
-            }
+        const double *row = power.data() + size_t(rb) * size_t(loops);
+        for (int k = 0; k < loops; ++k) {
             const double db = 10.0 * std::log10(std::max(row[k], 1e-12) / noise);
-            const double v = std::clamp(db / kDisplayMaxDb, 0.0, 1.0);
-            const int y = (k + dopplerBins_ / 2) % dopplerBins_;
-            img.setPixel(rb, y, jet(v));
-            // 峰值判定与上屏分开：图照画（那是真实读数），但「哪里是目标」要
-            // 排除 MTI 的零速泄漏带 —— 否则静止场景下报出来的永远是零速旁边
-            // 那一两行残留，看上去就像「总有一个速度不为 0 的目标」。
-            //
-            // 判据要按**插值前的 64 点 bin** 算：显示行 k 是由 i0/i1 两个 64 点
-            // bin 线性插出来的，只要有一个落在泄漏带里，这一行就带着 MTI 残留
-            // 的能量（实测按显示行数排除 6 不够，插值点会把 |k64|=3 的能量
-            // 原样带出来，静止场景仍报 31 dB）。
-            if (mti) {
-                const double src = double(k) * double(loops) / double(dopplerBins_);
-                const int i0 = std::min(int(src), loops - 1);
-                const int i1 = std::min(i0 + 1, loops - 1);
-                auto inLeak = [loops](int b) {
-                    const int s = (b <= loops / 2) ? b : b - loops;
-                    return std::abs(s) <= kZeroLeakBins;
-                };
-                if (inLeak(i0) || inLeak(i1)) {
-                    continue;
-                }
-            }
+            img.setPixel(rb, k, jet(std::clamp(db / kDisplayMaxDb, 0.0, 1.0)));
             if (db > bestDb) {
                 bestDb = db;
                 bestX = rb;
-                bestY = y;
+                bestY = k;
             }
         }
     }
-    const double detThresh = mti ? kDetectSnrDb : kDetectSnrDbMtiOff;
-    const bool det = bestX >= 0 && bestDb >= detThresh;
+    const bool det = bestX >= 0 && bestDb >= kDetectSnrDb;
+
+    // IWR_RD_RAW=<路径>：把本帧的 dB 矩阵按 float32 原样落一份，供
+    // tools/rd_reference.py 逐格比对（PNG 是有损的伪彩，验不了算法）。
+    // 只写第一帧，避免每帧覆盖同一个文件。
+    static std::atomic<bool> rawDumped{false};
+    if (!rawDumped.load(std::memory_order_relaxed)) {
+        const QByteArray rawPath = qgetenv("IWR_RD_RAW");
+        if (!rawPath.isEmpty()) {
+            QFile f(QString::fromLocal8Bit(rawPath));
+            if (f.open(QIODevice::WriteOnly)) {
+                qint32 head[2] = {n, loops};
+                f.write(reinterpret_cast<const char *>(head), sizeof(head));
+                std::vector<float> db(size_t(n) * size_t(loops));
+                for (int rb = 0; rb < n; ++rb) {
+                    const double *row = power.data() + size_t(rb) * size_t(loops);
+                    for (int k = 0; k < loops; ++k) {
+                        db[size_t(rb) * size_t(loops) + size_t(k)] =
+                            float(10.0 * std::log10(std::max(row[k], 1e-12) / noise));
+                    }
+                }
+                f.write(reinterpret_cast<const char *>(db.data()),
+                        qint64(db.size()) * qint64(sizeof(float)));
+                f.close();
+                rawDumped.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
     if (peakX) {
         *peakX = bestX;
     }

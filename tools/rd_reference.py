@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""IWR6843 RD 谱的标准链路参考实现（与 src_lite/Iwr6843RdWorker.cpp 逐格对照）。
+
+链路（除此之外不做任何处理）：
+
+  1. 快时间（ADC 采样）维度加 Hann 窗
+  2. 快时间维 rangeFFT
+  3. 脉冲（chirp）维度加 Hann 窗
+  4. 慢时间维 dopplerFFT
+  5. 多普勒维 fftshift（零速移到中间）
+  6. 所有虚拟通道（TX×RX）的功率非相干累加
+
+不做去直流、不做 MTI、不做多普勒插值、不置 guard、不做噪声归一 —— 这些都会
+改变 RD 谱本身的形状。
+
+用法：
+    python tools/rd_reference.py captures/iwr6843_20261116_113632 [--frame 0]
+    python tools/rd_reference.py <dir> --frames 5        # 看前 5 帧峰值随时间的走向
+"""
+
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+
+FRAME_BYTES = 393216
+
+
+def load_meta(d):
+    p = os.path.join(d, "metadata.json")
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_frame(fp, frame_index, n, rx, chirps):
+    """读一帧，返回 (chirps, rx, n) 复数组，Q 已取反。"""
+    fp.seek(frame_index * FRAME_BYTES)
+    raw = np.fromfile(fp, dtype="<i2", count=FRAME_BYTES // 2)
+    # 8 B 一组 = I0 I1 Q0 Q1；两组拼成一个 4 通道条带
+    g = raw.reshape(-1, 4)              # (N/4, 4) = (I0 I1 Q0 Q1)
+    iq = np.empty((g.shape[0], 2), dtype=np.complex64)
+    iq[:, 0] = g[:, 0] + 1j * (-g[:, 2])   # 硬件 Q 符号相反
+    iq[:, 1] = g[:, 1] + 1j * (-g[:, 3])
+    cube = iq.reshape(chirps, rx, n)       # 样本排列：chirp -> RX -> sample
+    return cube
+
+
+def hann(n):
+    """周期 Hann：0.5 - 0.5·cos(2πi/N)。
+
+    和 np.hanning(N) 不是同一个东西（那是对称窗 0.5-0.5·cos(2πi/(N-1))）。
+    FFT 场景要用周期窗，且必须与 Iwr6843RdWorker 里的窗完全一致，否则
+    近距强泄漏的裙边会差到 20 dB 以上，逐格比对就对不上了（实测）。
+    """
+    return (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n) / n)).astype(np.float32)
+
+
+def rd_of_frame(cube, loops, tx):
+    """按标准链路算 (range, doppler) 功率图，返回 (n, loops)。"""
+    chirps, rx, n = cube.shape
+    wf = hann(n)                                   # 1. 快时间窗
+    x = cube * wf[None, None, :]
+    x = np.fft.fft(x, axis=2)                      # 2. rangeFFT
+
+    ws = hann(loops)                               # 3. 脉冲维窗
+    # 每个 TX 各自一条慢时间序列：chirp 序 c = k*tx + t
+    acc = np.zeros((n, loops), dtype=np.float64)
+    for t in range(tx):
+        slow = x[t::tx, :, :][:loops]              # (loops, rx, n)
+        slow = slow * ws[:, None, None]
+        dop = np.fft.fft(slow, axis=0)             # 4. dopplerFFT
+        dop = np.fft.fftshift(dop, axes=0)         # 5. fftshift
+        acc += np.sum(np.abs(dop) ** 2, axis=1).T   # 6. 通道非相干累加 → (range, doppler)
+    return acc
+
+
+def peak_of(acc):
+    idx = int(np.argmax(acc))
+    rb, db = np.unravel_index(idx, acc.shape)
+    floor = float(np.median(acc))
+    snr = 10.0 * np.log10(max(acc[rb, db], 1e-30) / max(floor, 1e-30))
+    return int(rb), int(db), float(snr)
+
+
+def compare(path, acc):
+    """把 C++ 导出的 dB 矩阵与本脚本的 dB 矩阵逐格比对。"""
+    with open(path, "rb") as f:
+        head = np.fromfile(f, dtype="<i4", count=2)
+        n, loops = int(head[0]), int(head[1])
+        got = np.fromfile(f, dtype="<f4", count=n * loops).reshape(n, loops)
+    ref = 10.0 * np.log10(acc / max(float(np.median(acc)), 1e-30))
+    if got.shape != ref.shape:
+        print("  比对失败：形状 %s vs %s" % (got.shape, ref.shape))
+        return
+    diff = np.abs(got - ref)
+    print("  逐格比对 %s：形状 %s  最大差 %.4f dB  平均差 %.5f dB  >0.1dB 的格子 %d/%d"
+          % (path, got.shape, diff.max(), diff.mean(),
+             int((diff > 0.1).sum()), diff.size))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("session")
+    ap.add_argument("--frame", type=int, default=0)
+    ap.add_argument("--frames", type=int, default=1)
+    ap.add_argument("--dump", default="", help="把这一帧的功率图存成 .npy 便于与 C++ 对照")
+    ap.add_argument("--compare", default="",
+                    help="与 C++ 导出的 IWR_RD_RAW 文件逐格比对（float32, 头部 n,loops）")
+    args = ap.parse_args()
+
+    meta = load_meta(args.session)
+    n = int(meta["numAdcSamples"])
+    rx = int(meta["numRx"])
+    tx = int(meta["numTx"])
+    loops = int(meta["numLoops"])
+    path = os.path.join(args.session, "iwr6843_adc.bin")
+    if not os.path.exists(path):
+        print("找不到 %s" % path, file=sys.stderr)
+        return 1
+    total = os.path.getsize(path) // FRAME_BYTES
+    print("会话 %s  帧数 %d  n=%d rx=%d tx=%d loops=%d"
+          % (os.path.basename(args.session), total, n, rx, tx, loops))
+
+    with open(path, "rb") as fp:
+        for k in range(args.frame, min(args.frame + args.frames, total)):
+            cube = read_frame(fp, k, n, rx, loops * tx)
+            acc = rd_of_frame(cube, loops, tx)
+            rb, db, snr = peak_of(acc)
+            v = (db - loops // 2) * (2.0 * float(meta["maxVelocityMps"]) / loops)
+            print("帧 %3d  峰值 range=%3d  doppler=%2d (零速=%d)  v=%+6.2f m/s  SNR=%5.1f dB"
+                  % (k, rb, db, loops // 2, v, snr))
+            if args.dump and k == args.frame:
+                np.save(args.dump, acc.astype(np.float32))
+                print("  功率图已存 %s" % args.dump)
+            if args.compare and k == args.frame:
+                compare(args.compare, acc)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
