@@ -36,6 +36,8 @@ public:
 public slots:
     void enqueueFrame(const RadarFrame &frame);
     void processPending();
+    // 断开串口/切换数据源时清空还没处理的帧，避免清屏后残留帧又把旧谱图画回来
+    void clear();
     // 采集期间为 true：队列里积压的帧一帧都不丢（数据完整性优先）。
     // 平时为 false：只保留最新一帧，处理慢时自动丢旧帧，界面永远不会滞后。
     void setKeepAllFrames(bool on);

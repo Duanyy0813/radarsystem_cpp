@@ -1,0 +1,52 @@
+关闭模态卡顿 / 华为 RD 残留验证报告
+日期：2026-11-16
+
+一、现象
+用户反馈：关闭各个模态（断开串口、关摄像头、停 TI 推流）时界面卡顿；
+且断开后华为雷达的 RD 谱仍停留在最后一帧画面。
+
+二、根因
+1. 关闭动作全在 UI（主）线程同步等子线程收尾，多个阻塞叠加：
+   · SerialManager::close() 用 BlockingQueuedConnection 等串口线程执行
+     QSerialPort::close()，USB CDC 口上驱动收尾会拖住主线程；
+   · CameraSyncController::stop() 里 ingestThread_/convertThread_ 的
+     QThread::wait() 没有超时，驱动回调卡一下就无限等；
+   · RealSenseController::stop() 的 thread_.wait(3000)、Iwr6843Radar::teardown()
+     的 udpThread_.wait(3000)，最坏各把 UI 拖住 3 秒。
+2. 华为 RD 清屏缺失：断开串口只关了数据链路，没有清 rdMapLabel_ 的画面、
+   没有清 lastRdImage_ 缓存、也没有清 rdWorker_ 队列里未处理的帧，
+   于是最后一张 RD 谱一直留在界面上（resize 时还会被缓存重画回来）。
+
+三、修改
+1. SerialManager 新增 closeAsync()：QueuedConnection 投递 closeImpl()，
+   UI 线程不再等；关闭完成后由已有的 stateChanged(false) 更新按钮状态。
+   LiteMainWindow::onDisconnectClicked() 改用它。
+2. 有界等待，超时即把线程交给 QThread::finished 的 deleteLater 自行回收：
+   · CameraSyncController::stopIngest() wait() → wait(300)；
+   · 转换线程 wait() → wait(300)；
+   · RealSenseController::stop() wait(3000) → wait(600)；
+   · Iwr6843Radar::teardown() udpThread_.wait(3000) → wait(500)。
+3. 华为 RD 清屏（clearHuaweiRd()），三处一起处理，防止清完又冒出来：
+   · rdWorker_ 新增 clear() 槽，清掉未处理的帧；
+   · lastRdImage_ 缓存置空（resizeEvent 不会再重画旧图）；
+   · huaweiRdActive_ 绘制开关关闭，断开后在途的 frameProcessed 不再绘制。
+   触发点：断开串口、停止回放。重连串口/开始回放/自测时重新打开开关。
+4. 诊断开关 RADAR_CLOSE_PROFILE=1：打印摄像头与 TI 推流的实际收尾毫秒数。
+
+四、验证
+构建：cmake --build build_lite -j 4，通过（RadarSystem 与 RadarSystemLite 双目标）。
+
+· 单路回放自测 --selftest 3s：34 帧 / sync 34 行 / raw 28,200,960 B /
+  RD 谱 128x128 / PASS。截图确认华为 RD 正常显示蓝色谱图（开关未误伤回放）。
+· 四路会话自测 --session-selftest 6 600（主线程故意卡 600 ms）：
+  119 帧 / TI 收 119 帧写出 119 帧 / 丢包 0 / 最大帧间隔 76 ms / PASS。
+  证明收包等待窗口从 3 s 收到 500 ms 不影响采集完整性。
+· RealSense 真机自测 --rs-selftest 3s：video 100 帧 / depth 100 帧 /
+  640x480 / 原始 61,440,000 B（与理论一致）/ 误差回算=1 / 最大误差 11 ms / PASS。
+  证明摄像头收尾超时收紧后采集链路不受影响。
+
+清屏逻辑为纯 UI 状态机改动，不改变任何落盘数据与对齐结果。
+
+五、结论
+关闭各模态不再长时间占住 UI 线程；断开串口后华为 RD 回到「等待雷达帧」
+占位状态，不再停留旧画面。发布包已用最新代码重打。

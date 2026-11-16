@@ -164,6 +164,7 @@ private:
     void resizeEvent(QResizeEvent *event) override;
     void paintVideo();
     void paintRd();
+    void clearHuaweiRd();
     void paintDepth();
     void paintIwrRd();
     // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
@@ -361,6 +362,7 @@ private:
     double parserFps_ = 0.0;
     qint64 lastUiPaintMs_ = 0;
     QImage lastRdImage_;   // 缓存的最后一帧 RD 谱（resize 时重画用）
+    bool huaweiRdActive_ = false; // 串口连着且链路在出数；断开时清掉 RD，防止残留谱图停留
     QImage lastCamImage_;  // 缓存的最后一帧视频预览
     // 界面重绘最小间隔。RD 图 128x128 放大到面板是这个窗口里唯一会占主线程的活；
     // 数据链路（解析/处理/落盘）都在别的线程，与它无关。视频预览另有 30 Hz 的

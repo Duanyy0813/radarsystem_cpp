@@ -782,8 +782,11 @@ void RealSenseController::stop()
     // 返回后结束事件循环；反过来会白等满 3 s。wait_for_frames 有 1 s 超时，
     // 所以正常 1 s 内就能收干净。
     thread_.quit();
-    if (!thread_.wait(3000)) {
-        emit errorOccurred(QStringLiteral("RealSense 采集线程未在 3 秒内退出"));
+    // 等待收紧到 600 ms：wait_for_frames 有 1 s 超时，但 stopRequested_ 一置位
+    // 轮询就会立刻醒来，正常几十毫秒退出。3 s 上限会让「关闭摄像头」在
+    // 驱动刚好卡在取帧时把 UI 线程拖住三秒。
+    if (!thread_.wait(600)) {
+        emit errorOccurred(QStringLiteral("RealSense 采集线程未在 600 ms 内退出"));
         // 线程还在跑时不能删它的对象；宁可留一个待回收对象，也不能 UAF。
         worker_ = nullptr;
         formatText_.clear();

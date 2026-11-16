@@ -893,7 +893,10 @@ void Iwr6843Radar::teardown(const QString &reason)
         sendRecordStop();
         receiver_->requestStop();
         udpThread_.quit();
-        udpThread_.wait(3000);
+        // 收包循环每 20 ms 检查一次停止标志，正常一个周期就退出；
+        // 保留 500 ms 兜底，避免 UI 线程在「停止推流」上干等最多 3 秒。
+        // 超时也不会 UAF：接收器由 QThread::finished 的 deleteLater 回收。
+        udpThread_.wait(500);
     }
     // 关键：**不要关 CLI 串口**。交接文档第 7 节写明 XDS110 的 CDC 在运行中
     // 关闭/重开后可能直接卡死，只有雷达断电才能恢复（今天就踩到一次：

@@ -354,7 +354,12 @@ void CameraSyncController::stopIngest()
 {
     if (ingestThread_.isRunning()) {
         ingestThread_.quit();
-        ingestThread_.wait();
+        // 有界等待：正常一个事件循环就退出；若相机驱动回调卡住，最多等
+        // 300 ms 就返回 UI，线程退出后由 QThread::finished 的 deleteLater 回收。
+        if (!ingestThread_.wait(300)) {
+            ingest_ = nullptr;
+            return;
+        }
     }
     ingest_ = nullptr; // 由 QThread::finished 的 deleteLater 回收
 }
@@ -406,7 +411,8 @@ void CameraSyncController::stop()
     stopIngest();
     if (convertThread_.isRunning()) {
         convertThread_.quit();
-        convertThread_.wait();
+        // 同上：转换线程只做 JPEG 解码/缩放，没有硬件等待，300 ms 足够收尾
+        convertThread_.wait(300);
     }
     delete sink_;
     sink_ = nullptr;

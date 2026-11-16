@@ -34,6 +34,9 @@ public:
 
     bool open(const QString &portName, qint32 baudRate, QString *errorMessage = nullptr);
     void close();
+    // 与 close() 等价，但不阻塞调用方：UI 线程点「断开」时用这个，
+    // closeImpl() 排到串口线程队列里执行，stateChanged(false) 会回来更新界面。
+    void closeAsync();
     bool isOpen() const;
     bool sendLine(const QString &line, QString *errorMessage = nullptr);
     bool sendBytes(const QByteArray &data, QString *errorMessage = nullptr);

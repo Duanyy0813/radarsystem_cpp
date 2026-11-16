@@ -49,6 +49,19 @@ void SerialManager::close()
     }, Qt::BlockingQueuedConnection);
 }
 
+void SerialManager::closeAsync()
+{
+    if (QThread::currentThread() == thread()) {
+        closeImpl();
+        return;
+    }
+    // 不阻塞 UI：QSerialPort::close() 在 USB CDC 口上可能等驱动收尾，
+    // 不能让「断开」按钮把主线程一起拖住。关完由 stateChanged(false) 更新界面。
+    QMetaObject::invokeMethod(this, [this]() {
+        closeImpl();
+    }, Qt::QueuedConnection);
+}
+
 bool SerialManager::isOpen() const
 {
     // 原子标志：主线程随时可查，不跨线程调 QSerialPort

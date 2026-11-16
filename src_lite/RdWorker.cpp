@@ -205,6 +205,14 @@ void RdWorker::enqueueFrame(const RadarFrame &frame)
     }
 }
 
+void RdWorker::clear()
+{
+    QMutexLocker locker(&mutex_);
+    // scheduled_ 保持 true：processPending 下一次进来发现空队列会自己复位；
+    // 只清队列即可，不必打断可能正在进行的那一帧计算。
+    queue_.clear();
+}
+
 void RdWorker::processPending()
 {
     // 一次调度把队列里能算的都算完，避免每帧一次跨线程往返

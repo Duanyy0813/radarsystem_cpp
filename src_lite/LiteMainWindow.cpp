@@ -18,6 +18,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -1006,6 +1007,7 @@ void LiteMainWindow::onConnectClicked()
     }
     logMessage(QStringLiteral("[Serial] 已打开 %1 @ %2")
                    .arg(portCombo_->currentText(), baudCombo_->currentText()));
+    huaweiRdActive_ = true;
     setStatusText(cfgStatusLabel_, QStringLiteral("串口: %1 @ %2")
                                  .arg(portCombo_->currentText(), baudCombo_->currentText()));
     // 换了雷达/换了配置，之前缓冲里的半帧一律作废
@@ -1016,7 +1018,11 @@ void LiteMainWindow::onDisconnectClicked()
 {
     commandSequencer_.abort();
     setSerialLowLatency(false);
-    serialManager_->close();
+    // 异步关闭：QSerialPort::close() 在 USB CDC 口上要等驱动收尾，不能让
+    // 「断开」把 UI 线程一起拖住。关完由 stateChanged(false) 更新按钮。
+    serialManager_->closeAsync();
+    // RD 不再停留在断流前的最后一帧
+    clearHuaweiRd();
     logMessage(QStringLiteral("[Serial] 已关闭"));
 }
 
@@ -1232,6 +1238,7 @@ void LiteMainWindow::loadDataFile()
 {
     if (dataFeedTimer_.isActive()) {
         dataFeedTimer_.stop();
+        clearHuaweiRd();
         loadDataButton_->setText(QStringLiteral("回放录制文件..."));
         logMessage(QStringLiteral("[回放] 已停止"));
         return;
@@ -1259,6 +1266,7 @@ void LiteMainWindow::loadDataFile()
         serialManager_->close();
         logMessage(QStringLiteral("[回放] 已断开串口（回放时不用真实设备）"));
     }
+    huaweiRdActive_ = true; // 回放没有串口，但 RD 要照常画
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
     loadPos_ = 0;
     // 20 ms 一批 200 KB ≈ 10 MB/s，接近真机推流速率，界面表现与现场一致
@@ -1319,6 +1327,7 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
     selfTest_ = true;
     selfTestRawBytes_ = 0;
     loadPos_ = 0;
+    huaweiRdActive_ = true; // 自测回放也要画华为 RD
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
     // 20 ms 一批 200 KB ≈ 10 MB/s，与真机推流速率同量级
     dataFeedTimer_.start(20);
@@ -1460,6 +1469,7 @@ void LiteMainWindow::startAlignSelfTest(const QString &datPath, int captureSecon
     selfTestRawBytes_ = 0;
     loadPos_ = 0;
     headless_ = true;
+    huaweiRdActive_ = true; // 四路联合自测也要画华为 RD
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
     dataFeedTimer_.start(20);
 
@@ -1965,6 +1975,7 @@ void LiteMainWindow::startLoadSelfTest(const QString &datPath, int seconds)
                 loadedData_.size() / (1024.0 * 1024.0), seconds);
     std::fflush(stdout);
 
+    huaweiRdActive_ = true; // rs-load 自测也回放华为数据，照常画 RD
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
     loadPos_ = 0;
     dataFeedTimer_.start(20);
@@ -2218,11 +2229,20 @@ bool LiteMainWindow::startRealSense()
 
 void LiteMainWindow::stopVideoSource()
 {
+    QElapsedTimer closeTimer;
+    closeTimer.start();
     if (realSense_) {
         realSense_->stop();
     }
     if (cameraSync_) {
         cameraSync_->stop();
+    }
+    // 关闭摄像头是最容易卡 UI 的动作：相机/深度两条采集线程都要收尾。
+    // 打开开关后打印实际耗时，现场可直接确认是否还在秒级卡顿。
+    if (!qgetenv("RADAR_CLOSE_PROFILE").isEmpty()) {
+        std::printf("[CLOSE] 摄像头+深度收尾 %lld ms\n",
+                    static_cast<long long>(closeTimer.elapsed()));
+        std::fflush(stdout);
     }
     realSenseMode_ = false;
     depthQueue_.clear();
@@ -2613,9 +2633,27 @@ void LiteMainWindow::deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
     }
 }
 
+// 断开串口/切换数据源时把华为 RD 清回占位状态。
+// 有三处会把它画回来，必须一起处理，否则清完又冒出来：
+//   1) rdWorker_ 队列里还没算完的帧 → clear() 清队列；
+//   2) lastRdImage_ 缓存（resizeEvent 会拿它重画）→ 置空；
+//   3) onFrameProcessed 的定时绘制 → huaweiRdActive_ 关掉。
+void LiteMainWindow::clearHuaweiRd()
+{
+    huaweiRdActive_ = false;
+    lastRdImage_ = QImage();
+    if (rdWorker_) {
+        QMetaObject::invokeMethod(rdWorker_, "clear", Qt::QueuedConnection);
+    }
+    if (rdMapLabel_) {
+        rdMapLabel_->setPixmap(QPixmap());
+        rdMapLabel_->setText(QStringLiteral("华为雷达 RD 谱（等待雷达帧）"));
+    }
+}
+
 void LiteMainWindow::paintRd()
 {
-    if (lastRdImage_.isNull() || !rdMapLabel_) {
+    if (!huaweiRdActive_ || lastRdImage_.isNull() || !rdMapLabel_) {
         return;
     }
     // RD 谱本身只有 128x128，放大用平滑插值观感更好（80 ms 一次，代价可忽略）
@@ -2860,6 +2898,8 @@ void LiteMainWindow::onIwrStartClicked()
 
 void LiteMainWindow::onIwrStopClicked()
 {
+    QElapsedTimer closeTimer;
+    closeTimer.start();
     iwr_->stop();
     if (iwrRecorder_->isRecording()) {
         // 采集还没停就先把推流掐了：这次会话的 TI 数据只覆盖到这一步，明确告警，
@@ -2869,6 +2909,11 @@ void LiteMainWindow::onIwrStopClicked()
         QJsonObject meta = iwr_->params().toJson();
         meta["stopReason"] = QStringLiteral("manual");
         iwrRecorder_->finish(meta);
+    }
+    if (!qgetenv("RADAR_CLOSE_PROFILE").isEmpty()) {
+        std::printf("[CLOSE] TI 推流收尾 %lld ms\n",
+                    static_cast<long long>(closeTimer.elapsed()));
+        std::fflush(stdout);
     }
 }
 
