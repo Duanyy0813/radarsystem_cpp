@@ -7,6 +7,8 @@
 #include <QString>
 #include <QThread>
 
+#include <atomic>
+
 #include "Iwr6843Radar.h"
 
 class QTimer;
@@ -80,6 +82,9 @@ public:
     // 采集窗口起点，逐帧记进 csv 的 sessionOffsetMs，事后按同一 t0 对齐
     bool startIn(const QString &dirPath, qint64 sessionStartMs, const Iwr6843Params &params,
                  bool saveRaw, QString *error);
+    // 整帧落盘。**任意线程可调**：UDP 收包线程直接调用它（见 LiteMainWindow
+    // 里的直连）—— 只做一次原子判断 + 一次事件投递，393 KB × 20 fps 的帧
+    // 不经过 UI 线程，界面卡顿不会让 ADC 落盘的时间轴错位。
     void saveFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     // 收尾：关文件、写 metadata.json，完成后发 finished
     void finish(const QJsonObject &meta);
@@ -95,7 +100,8 @@ signals:
 private:
     QThread thread_;
     Iwr6843Writer *writer_ = nullptr;
-    bool recording_ = false;
+    // UDP 收包线程会直接读它（saveFrame），主线程负责改
+    std::atomic<bool> recording_{false};
     QString dirPath_;
     int framesSaved_ = 0;
     qint64 bytesSaved_ = 0;

@@ -139,16 +139,21 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     // 串口线程只是读+转发，占用很低，抬到高优先级不会饿死界面，
     // 但能避免 GUI 一次缩放（十几毫秒）把驱动缓冲堵到溢出丢字节。
     serialThread_ = new QThread(this);
+    serialThread_->setObjectName(QStringLiteral("radar-serial"));
     serialManager_ = new SerialManager();
     serialManager_->moveToThread(serialThread_);
     connect(serialThread_, &QThread::finished, serialManager_, &QObject::deleteLater);
     serialThread_->start(QThread::HighPriority);
 
-    // 字节直达解析线程（不经主线程中转）；主线程只收一份用于统计与落盘转发
+    // 字节直达解析线程（不经主线程中转）；主线程只收一份用于统计
     connect(serialManager_, &SerialManager::dataReceived,
             parseWorker_, &ParseWorker::enqueueData, Qt::QueuedConnection);
     connect(serialManager_, &SerialManager::dataReceived,
             this, &LiteMainWindow::onSerialData, Qt::QueuedConnection);
+    // 采集落盘同样不走主线程：串口线程直接判断 + 投递到写线程。
+    // 主线程只留统计（每秒几十个事件），界面卡顿不再把原始字节堵在事件队列里。
+    connect(serialManager_, &SerialManager::dataReceived,
+            recorder_, &RecordingManager::onRawSerial, Qt::DirectConnection);
     connect(serialManager_, &SerialManager::serialError, this, [this](const QString &text) {
         logMessage(QStringLiteral("[Serial] 错误: %1").arg(text));
     });
@@ -313,9 +318,14 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     });
     connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
     connect(iwr_, &Iwr6843Radar::aligned, this, &LiteMainWindow::onIwrAligned);
-    connect(iwr_, &Iwr6843Radar::frameReady, this, &LiteMainWindow::onIwrFrame);
+    // 落盘同样不走主线程：UDP 收包线程直接调记录器（DirectConnection），
+    // 记录器只做一次原子判断 + 投递到自己的写线程。
+    // （以前是 frameReady -> 主线程 onIwrFrame -> 记录器，UI 一卡就把 20 帧/秒
+    //   的 393 KB 全堆在事件队列里，落盘时间轴跟着抖。）
+    connect(iwr_, &Iwr6843Radar::frameReady, iwrRecorder_, &Iwr6843Recorder::saveFrame,
+            Qt::DirectConnection);
     // RD 直接从收包线程送进 RD 线程：不经过主线程，少一次 393 KB 拷贝和一次
-    // 事件循环中转。主线程只在 onIwrFrame 里把帧转给落盘线程。
+    // 事件循环中转。
     connect(iwr_, &Iwr6843Radar::frameReady, iwrRdWorker_,
             [w = iwrRdWorker_](const QByteArray &frame, qint64 tsMs, int, bool gapFilled) {
                 w->enqueueFrame(frame, tsMs, gapFilled);
@@ -355,6 +365,12 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     refreshCameras();
 
     logMessage(QStringLiteral("[启动] RadarSystem Lite —— 只做参数配置 / 数据解析 / 视频与 RD 谱采集"));
+    // 三路传感器各走自己的线程链，主线程只做界面与采集调度。把这张表打出来，
+    // 现场怀疑"谁拖了谁"时能直接对着任务管理器的线程名核对，不用猜。
+    logMessage(QStringLiteral("[线程] 摄像头 camera-capture(采集) → camera-convert(转码) → record-writer"));
+    logMessage(QStringLiteral("[线程] 华为雷达 radar-serial(读口) → radar-parse(组帧) → radar-rd(谱) → record-writer"));
+    logMessage(QStringLiteral("[线程] TI 雷达 iwr6843-cli(配置) · iwr6843-udp(收帧) → iwr6843-rd(谱) · iwr6843-writer(落盘)"));
+    logMessage(QStringLiteral("[线程] 主线程只做界面刷新与采集开关；三路的数据与落盘都不经过它"));
     if (LogManager::instance().isOpen()) {
         logMessage(QStringLiteral("[启动] 运行日志: %1").arg(LogManager::instance().filePath()));
     }
@@ -676,8 +692,6 @@ void LiteMainWindow::buildDataPipeline()
     parseWorker_ = new ParseWorker();
     parseWorker_->moveToThread(&parseThread_);
     connect(&parseThread_, &QThread::finished, parseWorker_, &QObject::deleteLater);
-    connect(parseWorker_, &ParseWorker::frameParsed, this, &LiteMainWindow::onFrameParsed,
-            Qt::QueuedConnection);
     connect(parseWorker_, &ParseWorker::parserSpeedUpdated, this, [this](double fps) {
         parserFps_ = fps;
     }, Qt::QueuedConnection);
@@ -691,6 +705,7 @@ void LiteMainWindow::buildDataPipeline()
         logMessage(QStringLiteral("[Parser] 统计 %1").arg(text));
     }, Qt::QueuedConnection);
     // 帧凑不齐就是数据丢失，解析线程不能排在界面后面
+    parseThread_.setObjectName(QStringLiteral("radar-parse"));
     parseThread_.start(QThread::HighPriority);
 
     // ---- 处理线程（只算 RD 谱）----
@@ -702,6 +717,12 @@ void LiteMainWindow::buildDataPipeline()
     connect(&rdThread_, &QThread::finished, rdWorker_, &QObject::deleteLater);
     connect(rdWorker_, &RdWorker::frameProcessed, this, &LiteMainWindow::onFrameProcessed,
             Qt::QueuedConnection);
+    // 解析线程 -> RD 线程：直接连，主线程不插在中间。
+    // 压缩版原来走「解析线程 -> 主线程 onFrameParsed -> 再 invokeMethod 给 RD 线程」，
+    // 白白多一次跨线程投递，而且 UI 卡顿时雷达帧的解析结果会排在界面事件后面。
+    connect(parseWorker_, &ParseWorker::frameParsed, rdWorker_, &RdWorker::enqueueFrame,
+            Qt::QueuedConnection);
+    rdThread_.setObjectName(QStringLiteral("radar-rd"));
     rdThread_.start(QThread::HighPriority);
 
     // ---- 采集（自带写线程）----
@@ -880,11 +901,9 @@ void LiteMainWindow::onDisconnectClicked()
 
 void LiteMainWindow::onSerialData(const QByteArray &data)
 {
+    // 只做统计：落盘那条路已经在串口线程里直接交给写线程了（见构造函数），
+    // 主线程不再经手原始字节，界面卡顿也不会让采集时间轴抖。
     rxBytesThisSecond_ += data.size();
-    // 采集：原始字节直接转给采集管理器（它只计数并投递到写线程，不在此处落盘）
-    if (recorder_ && recorder_->isRecording()) {
-        recorder_->onRawSerial(data);
-    }
     // 先让命令序列挑走 ACK 帧；数据帧（ICLH）不会被识别为响应
     commandSequencer_.onBytesReceived(data);
 }
@@ -1983,15 +2002,6 @@ void LiteMainWindow::onCaptureCountdown(int remainingSec, int totalSec)
 // ---------------------------------------------------------------------------
 // 数据链路
 // ---------------------------------------------------------------------------
-void LiteMainWindow::onFrameParsed(const RadarFrame &frame)
-{
-    if (!rdWorker_) {
-        return;
-    }
-    // 精简版不做隔帧：RD 谱单帧几毫秒，帧间隔几十毫秒，没有省的必要
-    QMetaObject::invokeMethod(rdWorker_, "enqueueFrame", Qt::QueuedConnection,
-                              Q_ARG(RadarFrame, frame));
-}
 
 void LiteMainWindow::onFrameProcessed(const QImage &rdImage, qint64 frameTimestampMs,
                                       int chirpCount, int sampleCount)
@@ -2337,16 +2347,6 @@ void LiteMainWindow::onIwrStopClicked()
     }
 }
 
-void LiteMainWindow::onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
-                                bool gapFilled)
-{
-    if (iwrRecorder_->isRecording()) {
-        iwrRecorder_->saveFrame(frame, tsMs, packetsInFrame, gapFilled);
-    }
-    // RD 图由构造函数里那条 radar -> worker 的直连负责（不经主线程），
-    // 这里只管落盘；gapFilled 的帧 worker 会自己跳过（也不出图）。
-}
-
 void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
 {
     Q_UNUSED(tsMs)
@@ -2577,11 +2577,13 @@ void LiteMainWindow::startIwrListenSelfTest(int seconds)
 // 的办法：用 tools/fake_dca.py 往 4098 灌合成 ADC，走一遍
 // 「出帧 → 开始采集 → TI 落进会话目录 → 到时自动收尾 → 核对 csv 的 t0 基准」。
 // ---------------------------------------------------------------------------
-void LiteMainWindow::startSessionSelfTest(int seconds)
+void LiteMainWindow::startSessionSelfTest(int seconds, int stallMs)
 {
     sessionSelfTest_ = true;
     sessionSelfTestStarted_ = false;
     sessionSelfTestSeconds_ = seconds > 0 ? seconds : 6;
+    sessionSelfTestStallMs_ = qMax(0, stallMs);
+    sessionSelfTestStallDone_ = false;
     sessionSelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
     sessionSelfTestTimer_.setInterval(200);
     sessionSelfTestTimer_.start();
@@ -2652,6 +2654,20 @@ void LiteMainWindow::tickSessionSelfTest()
         sessionSelfTestStarted_ = true;
         std::printf("SESSION-SELFTEST: 会话已开 %d 秒，目录 %s\n", sessionSelfTestSeconds_,
                     recorder_->dirPath().toLocal8Bit().constData());
+        std::fflush(stdout);
+        return;
+    }
+    // 采集中途故意把主线程卡住一段时间：模拟现场"弹了个框/拖了一下窗口/切了
+    // 分辨率"。三路采集都在自己的线程里，这段时间里 TI 的帧应当照收照落，
+    // csv 的帧间隔不该出现空洞 —— 这就是"独立稳定"的判据。
+    if (sessionSelfTestStallMs_ > 0 && !sessionSelfTestStallDone_
+        && now - sessionSelfTestStartMs_ > sessionSelfTestSeconds_ * 1000LL / 3) {
+        sessionSelfTestStallDone_ = true;
+        std::printf("SESSION-SELFTEST: 故意卡住主线程 %d ms（模拟界面卡顿）\n",
+                    sessionSelfTestStallMs_);
+        std::fflush(stdout);
+        QThread::msleep(static_cast<unsigned long>(sessionSelfTestStallMs_));
+        std::printf("SESSION-SELFTEST: 主线程恢复\n");
         std::fflush(stdout);
         return;
     }
@@ -2746,6 +2762,19 @@ void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames
         }
     }
     check(offsetOk, "每行 sessionOffsetMs = tsMs - t0（与另外三路同一基准）");
+    // 帧间隔：一路采样是否被"别的线程/界面"拖慢，看这一项最直接。
+    // 正常 20 fps 是 50 ms 一格；主线程卡顿若影响到采集，就一定会出现
+    // 成倍的空洞（卡 400 ms ≈ 少 8 帧）。
+    qint64 maxGap = 0;
+    for (int i = 1; i < ts.size(); ++i) {
+        maxGap = qMax(maxGap, ts.at(i) - ts.at(i - 1));
+    }
+    if (!ts.isEmpty()) {
+        std::printf("  最大帧间隔 %lld ms（20 fps 应为 50 ms 左右）%s\n",
+                    static_cast<long long>(maxGap),
+                    sessionSelfTestStallMs_ > 0 ? " ← 期间主线程被卡住过" : "");
+    }
+    check(ts.size() < 2 || maxGap < 200, "帧间隔没有成倍空洞（主线程卡顿不影响采集）");
     if (!offsets.isEmpty()) {
         std::printf("  首帧相对 t0 %+lld ms，末帧 %+lld ms，坏帧 %d 行\n",
                     static_cast<long long>(offsets.first()),

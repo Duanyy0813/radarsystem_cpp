@@ -730,8 +730,10 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
         emit statusChanged(QStringLiteral("[采集] 写入错误: %1").arg(text));
     });
     connect(&writerThread_, &QThread::finished, writer_, &QObject::deleteLater);
+    // 华为帧索引 / 原始字节 / 视频 / 深度都串行在这一个写线程里，
+    // 与解析、RD、TI 那三条链路完全分开（磁盘慢只影响落盘，不影响采集）
+    writerThread_.setObjectName(QStringLiteral("record-writer"));
     writerThread_.start();
-
     // 跨线程调用 start（写线程事件循环已启动，阻塞等待返回值）
     bool writerOk = false;
     QMetaObject::invokeMethod(writer_, "start", Qt::BlockingQueuedConnection,
@@ -753,7 +755,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
 
     pendingCloudByTs_.clear();
     bundlesSent_ = 0;
-    rawStarted_ = false;
+    rawStarted_.store(false, std::memory_order_relaxed);
     firstFrameSavedMs_ = 0;
     durationSec_ = durationSec;
     // startedAt_ 取写线程就绪之后的时刻：上面建目录/开文件是阻塞调用（慢盘上
@@ -765,6 +767,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     firstBundleChecked_ = false;
     droppedStraddle_ = 0;
     recording_ = true;
+    accepting_.store(true, std::memory_order_release);
 
     expireTimer_.start(qMax(1, durationSec) * 1000);
     ticker_.start();
@@ -790,15 +793,20 @@ void RecordingManager::stop()
 
 void RecordingManager::onRawSerial(const QByteArray &data)
 {
-    if (!recording_ || data.isEmpty()) {
+    // 串口线程直接调用本函数（见头文件里的说明）：除了这两个原子量，
+    // 这里不碰任何主线程状态，也不做文件 IO。
+    if (data.isEmpty() || !accepting_.load(std::memory_order_acquire)) {
         return;
     }
     // 第一条原始字节到达 = 串口链路在录制窗口内确实在推数据（与帧落盘相互印证）
-    if (!rawStarted_) {
-        rawStarted_ = true;
-        emit statusChanged(QStringLiteral("[采集][时序] 收到首条原始数据 %1 字节，距开录 %2 ms")
-                               .arg(data.size())
-                               .arg(startedAt_.msecsTo(QDateTime::currentDateTime())));
+    bool expected = false;
+    if (rawStarted_.compare_exchange_strong(expected, true)) {
+        // 这里已经跨线程，不能用 startedAt_（QDateTime，主线程在写）；
+        // 用开始就定好、之后只读的 windowStartMs_ 算偏移
+        emit statusChanged(
+            QStringLiteral("[采集][时序] 收到首条原始数据 %1 字节，距开录 %2 ms")
+                .arg(data.size())
+                .arg(QDateTime::currentMSecsSinceEpoch() - windowStartMs_));
     }
     // 只累加计数并转交写线程：这里原来直接 QFile::write，数据一上 8 MB/s
     // 主线程每秒就要做上千次写系统调用，界面立刻发顿。
@@ -999,6 +1007,9 @@ void RecordingManager::finalize()
         return;
     }
     recording_ = false;
+    // 先关门再收尾：串口线程可能正在这一瞬间投递，accepting_ 关掉后
+    // 它就不再往里塞（已经投出去的那几条仍会被写线程按 FIFO 写完）
+    accepting_.store(false, std::memory_order_release);
     expireTimer_.stop();
     ticker_.stop();
 

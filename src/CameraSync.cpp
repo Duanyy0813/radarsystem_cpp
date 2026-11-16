@@ -56,6 +56,74 @@ void CameraFrameConverter::process(qint64 tsMs, const QImage &img)
     emit converted(tsMs, lastPreview_, jpeg, img.size());
 }
 
+// ---------- CameraIngestWorker ----------
+
+CameraIngestWorker::CameraIngestWorker(std::atomic<int> *pending,
+                                       std::atomic<qint64> *dropped, QObject *parent)
+    : QObject(parent)
+    , pending_(pending)
+    , dropped_(dropped)
+{
+}
+
+bool CameraIngestWorker::admit()
+{
+    // 积压控制：转换线程还在忙就丢帧。宁可少存一帧，也不能让视频
+    // 相对打戳时间产生系统性滞后（对齐精度取决于时间戳语义的纯净）。
+    if (pending_->load(std::memory_order_relaxed) >= kMaxPending) {
+        const qint64 total = dropped_->fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((total % 300) == 1) {
+            emit info(QStringLiteral("转换积压，已丢帧 %1（正常情况下应为 0；"
+                                     "持续增长说明 CPU 跟不上 30fps 转换）")
+                          .arg(total));
+        }
+        return false;
+    }
+    return true;
+}
+
+void CameraIngestWorker::onVideoFrame(const QVideoFrame &frame)
+{
+    if (!frame.isValid()) {
+        return;
+    }
+    if (!admit()) {
+        return;
+    }
+
+    // 帧到达即打戳 —— 时间戳必须与雷达帧同源（都是本机墙钟），
+    // 匹配才在"采集时刻轴"上成立。
+    //
+    // 但"到达时刻"本身带着 USB/驱动/调度的一整套抖动（实测 σ≈5 ms、极值近
+    // 40 ms），直接用它当采集时刻，最近邻偏差就会突破"半个帧周期"这个理论上限。
+    // WMF 后端在 QVideoFrame::startTime() 里给了帧自己的时间戳
+    // （IMFSample 的 100ns 时刻），那才是帧被产出的时刻；FrameClock 负责把它
+    // 换算到墙钟并吸收相机与系统时钟的速率差。
+    const qint64 arrivalMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 tsMs = frameClock_.toWallMs(qint64(frame.startTime()), arrivalMs);
+    pending_->fetch_add(1, std::memory_order_relaxed);
+    emit frameReady(frame, tsMs); // QVideoFrame 浅拷贝跨线程，开销可忽略
+
+    if (++framesSeen_ % kClockReportEvery == 0) {
+        emit clockUpdated(frameClock_.usingDeviceClock(), frameClock_.deviceFrames(),
+                          frameClock_.rateErrorPpm(), frameClock_.arrivalFrames());
+    }
+}
+
+void CameraIngestWorker::onExternalFrame(qint64 tsMs, const QImage &image)
+{
+    if (image.isNull()) {
+        return;
+    }
+    // RealSense 的帧时间戳由 SDK 直接给成 OS 墙钟，不需要 FrameClock 拟合，
+    // 但积压判据与 UVC 完全一样（排队延迟不能进时间轴）。
+    if (!admit()) {
+        return;
+    }
+    pending_->fetch_add(1, std::memory_order_relaxed);
+    emit imageReady(tsMs, image);
+}
+
 // ---------- CameraSyncController ----------
 
 CameraSyncController::CameraSyncController(QObject *parent)
@@ -164,9 +232,12 @@ bool CameraSyncController::start(int deviceIndex)
     }
 
     startConverter();
+    startIngest();
 
+    // 帧回调从相机后端线程排队到采集线程（不是主线程）：这里绑的是
+    // sink -> 采集线程，主线程完全不在帧路径上。
     connect(sink_, &QVideoSink::videoFrameChanged,
-            this, &CameraSyncController::onVideoFrame);
+            ingest_, &CameraIngestWorker::onVideoFrame, Qt::QueuedConnection);
     connect(camera_, &QCamera::errorOccurred, this,
             [this](QCamera::Error, const QString &errorString) {
                 emit cameraError(errorString);
@@ -179,7 +250,6 @@ bool CameraSyncController::start(int deviceIndex)
     }
     pending_ = 0;
     droppedByBacklog_ = 0;
-    frameClock_.reset();
 
     camera_->start();
     return true;
@@ -189,17 +259,59 @@ void CameraSyncController::startConverter()
 {
     converter_ = new CameraFrameConverter();
     converter_->moveToThread(&convertThread_);
-    connect(this, &CameraSyncController::convertRequested,
-            converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
-    connect(this, &CameraSyncController::encodeRequested,
-            converter_, &CameraFrameConverter::encode, Qt::QueuedConnection);
     connect(converter_, &CameraFrameConverter::converted,
             this, &CameraSyncController::onConverted, Qt::QueuedConnection);
     connect(&convertThread_, &QThread::finished,
             converter_, &QObject::deleteLater);
     // 图像转换是可丢可慢的辅助工作：优先级压到串口/解析线程之下，
     // 低配机上宁可掉几帧预览，也不能挤占接收与解析的时间片。
+    convertThread_.setObjectName(QStringLiteral("camera-convert"));
     convertThread_.start(QThread::LowPriority);
+}
+
+void CameraSyncController::startIngest()
+{
+    if (!ingestThread_.isRunning()) {
+        if (!converter_) {
+            // 采集线程要直投转换线程，两个线程必须成对存在（start/startExternal
+            // 都是先 startConverter 再 startIngest，这里只是防一手）
+            return;
+        }
+        ingest_ = new CameraIngestWorker(&pending_, &droppedByBacklog_);
+        ingest_->moveToThread(&ingestThread_);
+        // 采集线程只做打戳 + 一次判定 + 投递，工作量微秒级；抬到高优先级是为了
+        // 让「帧已在队列里等着处理」这段时间尽量短 —— 时间戳语义要求它不排队。
+        connect(&ingestThread_, &QThread::finished, ingest_, &QObject::deleteLater);
+        connect(ingest_, &CameraIngestWorker::frameReady,
+                converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
+        connect(ingest_, &CameraIngestWorker::imageReady,
+                converter_, &CameraFrameConverter::encode, Qt::QueuedConnection);
+        connect(ingest_, &CameraIngestWorker::info, this, &CameraSyncController::cameraInfo);
+        connect(ingest_, &CameraIngestWorker::clockUpdated, this,
+                [this](bool deviceClock, int deviceFrames, double ppm, int arrivalFrames) {
+                    clockDevice_ = deviceClock;
+                    clockDeviceFrames_ = deviceFrames;
+                    clockRatePpm_ = ppm;
+                    clockArrivalFrames_ = arrivalFrames;
+                }, Qt::QueuedConnection);
+        // 主线程 -> 采集线程（RealSense 等外部源）
+        connect(this, &CameraSyncController::externalFrameSubmitted,
+                ingest_, &CameraIngestWorker::onExternalFrame, Qt::QueuedConnection);
+        ingestThread_.setObjectName(QStringLiteral("camera-capture"));
+        ingestThread_.start(QThread::HighPriority);
+    }
+    // 重置帧时钟（在采集线程里做：它属于那个线程的状态，主线程不直接碰）
+    QMetaObject::invokeMethod(ingest_, [w = ingest_]() { w->resetClock(); },
+                              Qt::QueuedConnection);
+}
+
+void CameraSyncController::stopIngest()
+{
+    if (ingestThread_.isRunning()) {
+        ingestThread_.quit();
+        ingestThread_.wait();
+    }
+    ingest_ = nullptr; // 由 QThread::finished 的 deleteLater 回收
 }
 
 bool CameraSyncController::startExternal(const QString &formatText)
@@ -208,6 +320,7 @@ bool CameraSyncController::startExternal(const QString &formatText)
     externalMode_ = true;
     activeFormatText_ = formatText;
     startConverter();
+    startIngest();
     {
         QMutexLocker lock(&mutex_);
         buffer_.clear();
@@ -215,23 +328,16 @@ bool CameraSyncController::startExternal(const QString &formatText)
     }
     pending_ = 0;
     droppedByBacklog_ = 0;
-    frameClock_.reset();
     return true;
 }
 
 void CameraSyncController::submitExternalFrame(qint64 tsMs, const QImage &image)
 {
-    if (!externalMode_ || image.isNull() || !converter_) {
+    if (!externalMode_ || image.isNull() || !ingest_) {
         return;
     }
-    // 与 onVideoFrame 相同的积压判据：宁可少一帧，也不能让视频时间戳语义
-    // 掺进排队延迟。丢帧时上层会按 tsMs 找不到对应深度帧，自动跳过那条记录。
-    if (pending_.load(std::memory_order_relaxed) >= kMaxPending) {
-        ++droppedByBacklog_;
-        return;
-    }
-    pending_.fetch_add(1, std::memory_order_relaxed);
-    emit encodeRequested(tsMs, image);
+    // 投到采集线程去做积压判定与打戳派发，与 UVC 帧走同一条路。
+    emit externalFrameSubmitted(tsMs, image);
 }
 
 void CameraSyncController::stop()
@@ -243,7 +349,8 @@ void CameraSyncController::stop()
         session_->setVideoSink(nullptr);
         session_->setCamera(nullptr);
     }
-    // 先停采集再停转换线程，避免还有未完成的投递
+    // 先停采集（不再有帧投递），再停转换线程，避免还有未完成的投递
+    stopIngest();
     if (convertThread_.isRunning()) {
         convertThread_.quit();
         convertThread_.wait();
@@ -270,38 +377,6 @@ void CameraSyncController::setRecordMode(bool on)
     if (converter_) {
         converter_->setRecordMode(on);
     }
-}
-
-void CameraSyncController::onVideoFrame(const QVideoFrame &frame)
-{
-    if (!frame.isValid()) {
-        return;
-    }
-
-    // 积压控制：转换线程还在忙就丢帧。宁可少存一帧，也不能让视频
-    // 相对打戳时间产生系统性滞后（对齐精度取决于时间戳语义的纯净）。
-    if (pending_.load(std::memory_order_relaxed) >= kMaxPending) {
-        ++droppedByBacklog_;
-        if ((droppedByBacklog_ % 300) == 1) {
-            emit cameraInfo(QStringLiteral("转换积压，已丢帧 %1（正常情况下应为 0；"
-                                           "持续增长说明 CPU 跟不上 30fps 转换）")
-                                .arg(droppedByBacklog_));
-        }
-        return;
-    }
-
-    // 帧到达即打戳 —— 时间戳必须与雷达帧同源（都是本机墙钟），
-    // 匹配才在"采集时刻轴"上成立。
-    //
-    // 但"到达时刻"本身带着 USB/驱动/调度的一整套抖动（实测 σ≈5 ms、极值近
-    // 40 ms），直接用它当采集时刻，最近邻偏差就会突破"半个帧周期"这个理论上限。
-    // WMF 后端在 QVideoFrame::startTime() 里给了帧自己的时间戳
-    // （IMFSample 的 100ns 时刻），那才是帧被产出的时刻；FrameClock 负责把它
-    // 换算到墙钟并吸收相机与系统时钟的速率差。
-    const qint64 arrivalMs = QDateTime::currentMSecsSinceEpoch();
-    const qint64 tsMs = frameClock_.toWallMs(qint64(frame.startTime()), arrivalMs);
-    pending_.fetch_add(1, std::memory_order_relaxed);
-    emit convertRequested(frame, tsMs); // QVideoFrame 浅拷贝跨线程，开销可忽略
 }
 
 void CameraSyncController::onConverted(qint64 tsMs, const QImage &preview,
@@ -456,13 +531,15 @@ QString CameraSyncController::clockText() const
         return QStringLiteral("RealSense 帧时间戳（墙钟，实测帧周期 %1 ms）")
             .arg(frameIntervalMs());
     }
-    if (frameClock_.usingDeviceClock()) {
+    // 时钟拟合统计由采集线程周期性上报，这里只读缓存（clockText 每秒被状态栏
+    // 调一次，不能为了一个诊断字符串去跨线程等采集线程）
+    if (clockDevice_) {
         return QStringLiteral("设备时间戳（%1 帧，速率差 %2 ppm）")
-            .arg(frameClock_.deviceFrames())
-            .arg(frameClock_.rateErrorPpm(), 0, 'f', 0);
+            .arg(clockDeviceFrames_)
+            .arg(clockRatePpm_, 0, 'f', 0);
     }
     return QStringLiteral("到达时刻（后端未给设备时间戳，%1 帧）")
-        .arg(frameClock_.arrivalFrames());
+        .arg(clockArrivalFrames_);
 }
 
 QImage CameraSyncController::latestFrame(qint64 *tsMsOut)

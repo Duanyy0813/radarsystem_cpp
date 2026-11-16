@@ -37,12 +37,22 @@ class QImage;
 // 语音播报照旧保留：现场采集时人未必盯着屏幕，「开始采集 / 采集完成」
 // 这两句是判断采集有没有真正起停的主要依据。
 //
-// 线程布局：
-//   串口线程   SerialManager      读字节 + 批聚合（HighPriority）
-//   解析线程   ParseWorker        字节 -> RadarFrame（HighPriority）
-//   处理线程   RdWorker           RadarFrame -> 128x128 RD 图
-//   写线程     RecordingWriter    采集落盘（不用时也一直存在，占用可忽略）
-//   主线程     UI + 采集调度
+// 线程布局（每个传感器一条自己的采集线程，互不抢占）：
+//   摄像头   camera-capture  帧到达打戳 + 积压判定（HighPriority）
+//            camera-convert  解码 / 原始 JPEG / 预览缩放（LowPriority）
+//   华为雷达 radar-serial    SerialManager 读字节 + 批聚合（HighPriority）
+//            radar-parse     ParseWorker 字节 -> RadarFrame（HighPriority）
+//            radar-rd        RdWorker RadarFrame -> 128x128 RD 图
+//   TI 雷达  iwr6843-cli     配置命令（只在开始/停止推流时用）
+//            iwr6843-udp     收 UDP 整帧（HighPriority）
+//            iwr6843-rd      RD 谱（HighPriority）
+//            iwr6843-writer  整帧 ADC 落盘
+//   落盘     record-writer   华为帧索引 / 原始字节 / 视频 / 深度（共用：同一会话、
+//                            同一块盘，且视频帧号与深度帧号必须串行对齐）
+//   主线程   只有 UI + 采集开关
+//
+// 一条硬规矩：三路的数据（串口字节、UDP 整帧、相机帧）都不经过主线程，
+// 各自从采集线程直接投给下游。界面卡多久，都只影响画面刷新，不影响采集。
 class LiteMainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -80,7 +90,9 @@ public:
     // 「开始采集」，核对 TI 数据是否落进同一会话目录、csv 的 sessionOffsetMs
     // 是否以 session.json 的 t0 为基准。没有相机/华为雷达时这是唯一能跑的
     // 端到端验证。
-    void startSessionSelfTest(int seconds);
+    // stallMs > 0 时在采集中途故意把主线程卡住这么久（模拟弹框/重绘/切分辨率），
+    // 用来验证"界面卡顿不影响三路采集"——TI 那一路的帧间隔应当纹丝不动。
+    void startSessionSelfTest(int seconds, int stallMs = 0);
 
 private slots:
     void refreshPorts();
@@ -110,7 +122,6 @@ private slots:
 
     // 数据链路
     void onSerialData(const QByteArray &data);
-    void onFrameParsed(const RadarFrame &frame);
     void onFrameProcessed(const QImage &rdImage, qint64 frameTimestampMs,
                           int chirpCount, int sampleCount);
     void updateStatus();
@@ -119,7 +130,6 @@ private slots:
     void refreshIwrPorts();
     void onIwrStartClicked();
     void onIwrStopClicked();
-    void onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void onIwrRdImage(const QImage &image, qint64 tsMs);
     void onIwrRdPeak(int x, int y, double db, qint64 tsMs);
     void onIwrStatsText(const QString &text);
@@ -319,6 +329,8 @@ private:
     bool sessionSelfTest_ = false;
     bool sessionSelfTestStarted_ = false;   // 采集是否已经开起来
     int sessionSelfTestSeconds_ = 6;
+    int sessionSelfTestStallMs_ = 0;      // 采集中途故意卡主线程的时长（0=不卡）
+    bool sessionSelfTestStallDone_ = false;
     qint64 sessionSelfTestStartMs_ = 0;
     QTimer sessionSelfTestTimer_;
 

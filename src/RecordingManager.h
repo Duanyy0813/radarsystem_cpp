@@ -216,7 +216,12 @@ public slots:
     bool start(int durationSec, const QStringList &metaNotes, const RecordSaveOptions &options);
     void stop();
 
-    // 串口原始字节（MainWindow::onSerialDataReceived 顺路喂入）
+    // 串口原始字节（串口线程直接调用，不经过主线程）。
+    //
+    // 这条流是 10 MB/s 级的，主线程每转一次就要排一个事件；更糟的是主线程
+    // 一旦被界面卡住（弹框/重绘），字节就在事件队列里排队，落盘时间轴跟着抖。
+    // 现在由串口线程直接调这里：只做一次原子判断 + 一次投递，真正写盘在写线程。
+    // 因此本函数是**线程安全**的，且只允许在串口线程或主线程调用。
     void onRawSerial(const QByteArray &data);
     // 点云（先到，按时间戳暂存等处理结果）
     void onPointCloudReady(const PointCloudFrame &frame);
@@ -265,6 +270,9 @@ private:
     bool firstFrameStraddles(int chirps, int samples, qint64 frameTsMs);
 
     bool recording_ = false;
+    // onRawSerial 会被串口线程直接调用，判定与首条日志都走这些原子量
+    std::atomic<bool> accepting_{false};   // 是否处于采集窗口（跨线程可见的 recording_）
+    std::atomic<bool> rawStarted_{false};  // 首条原始字节是否已到达（只用于打一条时序日志）
     qint64 clickAtMs_ = 0;        // 点击「开始采集」的时刻（0=非按钮触发）
     qint64 firstFrameSavedMs_ = 0; // 首帧落盘时刻（ms，0=还没落盘）
     QTimer expireTimer_;    // 到时自动收尾
@@ -291,7 +299,6 @@ private:
     // 已转发的原始字节数（只在这里累加，真正写盘在写线程）。UI 与 metadata 只读。
     std::atomic<qint64> rawBytes_{0};
     int bundlesSent_ = 0;
-    bool rawStarted_ = false;       // 首条原始字节是否已到达（只用于打一条时序日志）
 
     // 时间戳 -> 点云帧，等 frameProcessed 到达后配对。
     // 多个 ProcessingWorker 可能乱序完成，hash 配对不受顺序影响。

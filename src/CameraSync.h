@@ -59,6 +59,54 @@ private:
     static constexpr qint64 kPreviewIntervalMs = 40; // 25 fps
 };
 
+// 采集线程工作对象：摄像头帧的「到达处理」独立成一个线程。
+//
+// 相机后端（WMF）把帧交给 QVideoSink 之后，原本的三件事 —— 打时间戳、
+// 积压判定、投递转换线程 —— 都在主线程做。界面一卡（弹框、大面积重绘、
+// 拖动改尺寸），这些帧就在主线程事件队列里排队：采集节拍被 UI 的忙碌程度
+// 绑架，另外两路（华为雷达 / TI 雷达）也会被同一段卡顿波及。
+//
+// 现在这三件事跑在 camera-ingest 线程里，两种视频源都汇到这里：
+//   · UVC 摄像头：QVideoSink::videoFrameChanged 排队过来
+//   · RealSense：由 submitExternal 排队过来（SDK 抓帧本来就另有线程）
+// 主线程只负责「把最新预览画出去」，卡顿不再影响采样的时间轴。
+class CameraIngestWorker : public QObject
+{
+    Q_OBJECT
+
+public:
+    // pending/dropped 由控制器持有：转换线程完成一帧会减 pending，
+    // 这里只读-判断-自增，跨线程用原子量，不加锁。
+    CameraIngestWorker(std::atomic<int> *pending, std::atomic<qint64> *dropped,
+                       QObject *parent = nullptr);
+
+    // 重置帧时钟（每次 start 都从"当前相机"重新拟合设备时钟与墙钟的换算）
+    void resetClock() { frameClock_.reset(); }
+
+public slots:
+    void onVideoFrame(const QVideoFrame &frame);
+    void onExternalFrame(qint64 tsMs, const QImage &image);
+
+signals:
+    // 直投转换线程（排队），不经过 UI
+    void frameReady(const QVideoFrame &frame, qint64 tsMs);
+    void imageReady(qint64 tsMs, const QImage &image);
+    void clockUpdated(bool deviceClock, int deviceFrames, double ppm, int arrivalFrames);
+    void info(const QString &text);
+
+private:
+    // 积压判定：转换线程还在忙就丢这一帧，宁可少一帧也不能让时间戳掺进排队延迟
+    bool admit();
+
+    std::atomic<int> *pending_;
+    std::atomic<qint64> *dropped_;
+    FrameClock frameClock_;
+    qint64 droppedSeen_ = 0;
+    int framesSeen_ = 0;
+    static constexpr int kMaxPending = 3;    // 30fps 下允许 ~100ms 的转换滞后
+    static constexpr int kClockReportEvery = 60;
+};
+
 // 摄像头采集 + 时间戳环形缓冲。
 //
 // 同步模型（与雷达帧对齐的核心）：
@@ -71,11 +119,12 @@ private:
 // - 频率失配（摄像头 30fps vs 雷达 ~10fps）由最近邻匹配吸收：最坏偏差是
 //   半个摄像头帧周期（~17ms），远小于雷达帧周期。
 //
-// 线程模型：
-// - onVideoFrame（主线程）只打戳 + 判积压，然后把 QVideoFrame 引用投递给
-//   独立线程的 CameraFrameConverter 做 toImage + 缩放；主线程零像素拷贝。
-// - 转换积压超过 kMaxPending 时丢帧（保时间戳语义，宁可少帧不可滞后——
-//   滞后的视频帧对齐到雷达帧会系统性偏移）。
+// 线程模型（每个传感器各自一条采集线程，互不抢占）：
+//   camera-capture  CameraIngestWorker   帧到达打戳、积压判定、分发（HighPriority）
+//   camera-convert  CameraFrameConverter toImage + 原始分辨率 JPEG + 预览缩放（Low）
+//   主线程          缓冲入库、最近邻配对、预览上屏
+// 采集线程只管"帧什么时候到、要不要收"，转换线程只管像素，主线程只管显示与落盘
+// 决策。任何一段卡住都不会让另一段停止收帧。
 class CameraSyncController : public QObject
 {
     Q_OBJECT
@@ -97,8 +146,7 @@ public:
     // 链路自动降速），确认后回填，状态栏与日志才是真的。
     void setExternalFormat(const QString &formatText) { activeFormatText_ = formatText; }
     // 外部源每帧调用一次（主线程）。tsMs 必须是墙钟毫秒，且已与雷达帧同源。
-    void submitExternalFrame(qint64 tsMs, const QImage &image);
-    bool externalMode() const { return externalMode_; }
+    void submitExternalFrame(qint64 tsMs, const QImage &image);    bool externalMode() const { return externalMode_; }
     void stop();
     bool isRunning() const;
 
@@ -164,17 +212,17 @@ signals:
     // 视频按这条流落盘才是忠实录像：30fps 的相机就存 30fps，
     // 播放时长与真实时间 1:1，不会因为雷达帧率低而被"抽帧变快"。
     void recordFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
-    // 内部：主线程 -> 转换线程
-    void convertRequested(const QVideoFrame &frame, qint64 tsMs);
-    void encodeRequested(qint64 tsMs, const QImage &image);
+    // 内部：主线程 -> 采集线程（RealSense 帧）
+    void externalFrameSubmitted(qint64 tsMs, const QImage &image);
 
 private slots:
-    void onVideoFrame(const QVideoFrame &frame);
     void onConverted(qint64 tsMs, const QImage &preview,
                      const QByteArray &jpeg, const QSize &imageSize);
 
 private:
     void startConverter();
+    void startIngest();
+    void stopIngest();
     void pruneLocked();
     qint64 frameIntervalLocked() const;
 
@@ -183,6 +231,9 @@ private:
     QVideoSink *sink_ = nullptr;
     QThread convertThread_;
     CameraFrameConverter *converter_ = nullptr;
+    // 采集线程：帧到达打戳 + 积压判定（见 CameraIngestWorker 的说明）
+    QThread ingestThread_;
+    CameraIngestWorker *ingest_ = nullptr;
 
     struct Entry
     {
@@ -191,16 +242,17 @@ private:
         QByteArray jpeg;     // 原始分辨率 JPEG（录制合成视频用；空=无）
         QSize jpegSize;
     };
-    // 共享给 UI 线程读取：onVideoFrame 与 UI 都在主线程，但加锁保险
+    // 采集线程写、主线程读，统一走 mutex_
     QVector<Entry> buffer_; // 时间升序
     mutable QMutex mutex_;
-    // 设备时间戳 -> 墙钟 的换算（只在主线程 onVideoFrame 里用，不需要加锁）。
-    // 详见 FrameClock.h：到达时刻抖动 ±10 ms 级，会让"半帧周期"这个理论上限
-    // 直接失效；设备时间戳是驱动产出的时刻，均匀得多。
-    FrameClock frameClock_;
     int framesStored_ = 0;       // 启动以来累计入库帧数（诊断）
     std::atomic<int> pending_{0}; // 已投递未完成转换的帧数（积压控制）
-    qint64 droppedByBacklog_ = 0; // 因积压丢弃的帧数
+    std::atomic<qint64> droppedByBacklog_{0}; // 因积压丢弃的帧数
+    // 采集线程每隔一阵报一次时钟拟合情况（clockText() 用），主线程只读缓存
+    bool clockDevice_ = false;
+    int clockDeviceFrames_ = 0;
+    int clockArrivalFrames_ = 0;
+    double clockRatePpm_ = 0.0;
     QString activeFormatText_;
     // 外部视频源模式（RealSense）：无 QCamera，但仍跑转换线程、仍用同一缓冲
     bool externalMode_ = false;
@@ -211,6 +263,4 @@ private:
     // 入库预览图缩放宽度：显示区域只有几百像素；全分辨率以 JPEG 形式存
     // 每帧约 200KB（5 s 仅 ~30MB），不占大头
     static constexpr int kStoreWidth = 640;
-    // 转换积压上限：超过即丢帧。30fps 下允许 ~100ms 的转换滞后
-    static constexpr int kMaxPending = 3;
 };
