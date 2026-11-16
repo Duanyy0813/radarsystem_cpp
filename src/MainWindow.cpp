@@ -1094,7 +1094,7 @@ void MainWindow::onFrameParsed(const RadarFrame &frame)
         return;
     }
     // 低配模式隔帧处理：每 2 帧只处理 1 帧，DSP 负载直接减半。
-    // 录制期间必须全帧，否则 points.jsonl / huawei_timestamps.csv 会缺帧，所以
+    // 录制期间必须全帧，否则 points.jsonl / huawei.dat 会缺帧，所以
     // 这里以 isRecording() 为准自动恢复全量处理。
     if (lowSpecMode_ && !(recorder_ && recorder_->isRecording())) {
         if ((frameSkipCounter_++ & 1) != 0) {
@@ -1207,7 +1207,7 @@ void MainWindow::onStartRecordClicked()
     notes.append(cfarEnabled_
                      ? QStringLiteral("点云: 已开启（points.jsonl 每行一帧；video.avi 为原始分辨率 MJPEG）")
                      : QStringLiteral("点云: 已关闭（未做 CFAR/DOA，本次无 points.jsonl；"
-                                      "huawei_timestamps.csv 的 pointCount 恒为 0）"));
+                                      "points.jsonl 里对应帧的点数为 0）"));
 
     pendingCaptureSec_ = captureSecondsSpin_->value();
     pendingCaptureNotes_ = notes;

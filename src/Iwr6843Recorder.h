@@ -8,36 +8,36 @@
 #include <QThread>
 
 #include <atomic>
+#include <functional>
 
 #include "Iwr6843Radar.h"
-#include "SessionSync.h"
 
 class QTimer;
 
 // IWR6843 原始 ADC 落盘。
 //
-// 参与四路同步采集时，它和其他三路同处一个会话目录，四路各存一个数据文件：
+// 两条路径，取决于它是否挂进了四路同步采集：
 //
-//   captures/capture_<时间戳>/
-//     session.json         四路共同时基（t0）与各流清单 —— 事后对齐的入口
-//     video.avi            ① RGB
-//     depth.raw            ② 深度
-//     huawei.dat           ③ 华为雷达
-//     ti.bin               ④ TI 雷达（本文件，整帧原始 ADC，已按流起点对齐）
-//     ti_timestamps.csv    ④ TI 每帧：帧号、墙钟、相对 t0 偏移、字节偏移、包数、是否补零
-//     ti_metadata.json     ④ 波形参数、派生指标、实测帧率/丢包、配置原文
+// ① 会话模式（点了「开始采集」且四路同采）—— 本类不持有任何文件。
+//    saveFrame 只把整帧转发给会话写线程（RecordingWriter），由那边和视频/
+//    深度/华为一起做对齐，只有四路都配上的帧才写进会话根目录的 ti.bin。
+//    这样四路的帧数严格相等，第 i 帧就是第 i 个对齐单元。
 //
-// 单独推流（不点「开始采集」，例如只做 RD 观察）时不落盘；自测模式仍可
-// 走 start() 自己建一个 captures/iwr6843_<时间戳>/ 目录。
+// ② 独立落盘（只推流、自测、单路调试）—— 自己建一个目录，自己写：
+//      captures/iwr6843_<时间戳>/ 或指定的会话目录
+//        ti.bin              整帧原始 ADC，逐帧连续追加
+//        ti_timestamps.csv   帧号/时刻/字节偏移/包数/补零（单路时没有对齐表可依）
+//        ti_metadata.json    波形参数、派生指标、实测帧率/丢包、配置原文
 //
 // 写盘在独立线程里做：7.9 MB/s 连续追加，放主线程会让 RD 预览和视频一起抖。
+// 会话模式下这条线程不参与（帧直接投给会话写线程）。
 class Iwr6843Writer : public QObject
 {
     Q_OBJECT
 
 public slots:
     bool openFiles(const QString &dirPath, const Iwr6843Params &params, bool saveRaw,
-                   qint64 sessionStartMs, SessionSyncCollector *sync);
+                   qint64 sessionStartMs);
     void writeFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void closeFiles(const QJsonObject &meta);
 
@@ -57,10 +57,9 @@ private:
     int gapFrames_ = 0;          // 补过零的坏帧（csv 里 gapFilled=1）
     int sinceFlush_ = 0;
     qint64 startedAtMs_ = 0;
-    qint64 sessionStartMs_ = 0;  // 本次采集的 t0（四路共同时基，0=独立落盘）
+    qint64 sessionStartMs_ = 0;  // 本次采集的 t0（0=独立落盘）
     qint64 firstTsMs_ = 0;       // 首帧/末帧时间戳：帧率按帧间隔算，别按「开录→关文件」
     qint64 lastTsMs_ = 0;
-    SessionSyncCollector *sync_ = nullptr; // 四路帧索引收集器（可为空）
 };
 
 class Iwr6843Recorder : public QObject
@@ -78,12 +77,17 @@ public:
 
     // 独立目录（自测 / 单路调试）：captures/iwr6843_<时间戳>/
     bool start(const Iwr6843Params &params, bool saveRaw, QString *error);
-    // 指定目录（四路同步采集）：直接写进会话根目录（ti.bin / ti_timestamps.csv），
-    // sessionStartMs 为采集窗口起点，逐帧记进 csv 的 offsetMs，事后按同一 t0 对齐
+    // 指定目录并自己写文件（单路调试）：ti.bin / ti_timestamps.csv / ti_metadata.json
     bool startIn(const QString &dirPath, qint64 sessionStartMs, const Iwr6843Params &params,
                  bool saveRaw, QString *error);
-    // 四路帧索引收集器（四路共用，由主线程创建）。必须在 startIn 之前设置。
-    void setSyncCollector(SessionSyncCollector *c) { syncCollector_ = c; }
+    // 会话模式：挂进四路同步采集。本类**不持有文件**，整帧原样转给会话写线程，
+    // 由它和另外三路一起对齐后再写 ti.bin。必须先 setSessionSink。
+    // 时钟与 ti_metadata.json 都由会话侧统一负责（四路共用一个 t0）。
+    using SessionSink = std::function<void(const QByteArray &frame, qint64 tsMs,
+                                           int packetsInFrame, bool gapFilled)>;
+    void setSessionSink(SessionSink sink) { sessionSink_ = std::move(sink); }
+    bool hasSessionSink() const { return bool(sessionSink_); }
+    bool startSession(const QString &dirPath, qint64 sessionStartMs, QString *error);
     // 整帧落盘。**任意线程可调**：UDP 收包线程直接调用它（见 LiteMainWindow
     // 里的直连）—— 只做一次原子判断 + 一次事件投递，393 KB × 20 fps 的帧
     // 不经过 UI 线程，界面卡顿不会让 ADC 落盘的时间轴错位。
@@ -107,5 +111,8 @@ private:
     QString dirPath_;
     int framesSaved_ = 0;
     qint64 bytesSaved_ = 0;
-    SessionSyncCollector *syncCollector_ = nullptr;
+    // 会话模式下的落盘通道（非空 = 不自己写文件）
+    SessionSink sessionSink_;
+    std::atomic<int> sessionFrames_{0};
+    std::atomic<qint64> sessionBytes_{0};
 };

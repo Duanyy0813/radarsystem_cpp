@@ -540,7 +540,7 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         if (colorData && depthData) {
             // 深度帧可能是旧的：USB 带宽被抢光时深度流会先停，SDK 仍把上一次
             // 的深度帧塞进 frameset。这种"深度比 RGB 晚几十秒"的配对写进
-            // depth_timestamps.csv 只会得到一条错位记录，所以只发 RGB、丢掉深度。
+            // 深度帧进了对齐队列也只会配出错位的组，所以只发 RGB、丢掉深度。
             const double skewMs = depthTs - colorTs;
             const bool staleDepth = std::fabs(skewMs) > kMaxDepthSkewMs;
 

@@ -42,8 +42,8 @@ add_executable(RadarSystem
     src/TcpPointCloudServer.cpp
     src/CameraSync.h
     src/CameraSync.cpp
-    src/SessionSync.h
-    src/SessionSync.cpp
+    src/SessionAlign.h
+    src/SessionAlign.cpp
     src/RecordingManager.h
     src/RecordingManager.cpp
     src/CountdownAnnouncer.h
@@ -104,8 +104,8 @@ add_executable(RadarSystemLite
     src/Iwr6843Recorder.h
     src/Iwr6843Recorder.cpp
     src/SimpleFft.h
-    src/SessionSync.h
-    src/SessionSync.cpp
+    src/SessionAlign.h
+    src/SessionAlign.cpp
     src/RecordingManager.h
     src/RecordingManager.cpp
     src/CountdownAnnouncer.h

@@ -12,7 +12,6 @@
 #include "RadarParser.h"
 #include "RealSenseController.h"
 #include "SerialManager.h"
-#include "SessionSync.h"
 
 class CameraSyncController;
 class CountdownAnnouncer;
@@ -63,12 +62,16 @@ public:
     ~LiteMainWindow() override;
 
     // 无人值守自测（--selftest <dat>）：把录制文件按真实速率回放，等数据流稳定
-    // 后自动开一次 3 秒采集，校验产物（帧数、huawei_timestamps.csv 行数、raw 字节数）后退出。
+    // 后自动开一次 3 秒采集，校验产物（帧数、sync.csv 行数、raw 字节数）后退出。
     // 返回码 0=通过。用于在没有雷达/摄像头的情况下验证「解析 -> RD 谱 -> 落盘」
     // 整条链路没有被精简改坏。
     void startSelfTest(const QString &datPath, int captureSeconds);
+    // 多模态在线对齐自测（--align-selftest <dat> <秒>）：RealSense 双流 +
+    // 华为回放 + TI 只听回放同时进一次会话，核对「只写对齐帧」的产物账：
+    // 四个数据文件帧数相等且等于 sync.csv 行数，误差/偏移能逐行回算。
+    void startAlignSelfTest(const QString &datPath, int captureSeconds);
     // 无人值守真机自测（--rs-selftest）：打开 RealSense、录一段 RGB+深度，
-    // 核对 video.avi 帧数、depth.raw 字节数、depth_timestamps.csv 索引后退出。
+    // 核对 video.avi 帧数、depth.raw 字节数、sync.csv 的偏移与误差后退出。
     void startRealSenseSelfTest(int captureSeconds);
     // 负载自测（--rs-load-selftest <dat> <秒>）：RealSense 双流 + 雷达数据
     // 回放（约 10 MB/s）同时跑，每秒打印双方吞吐。用于在没有雷达硬件时
@@ -163,20 +166,25 @@ private:
     QString resolveIwrConfigPath() const;
     void tickIwrSelfTest();
     void verifyIwrSelfTest(const QString &dirPath, int frames, qint64 bytes);
-    // 四路同步采集：IWR6843 跟着「开始采集 / 停止采集」起停，四路各存一个文件，
-    // 同处一个 captures/capture_<时间戳>/ 会话目录（video.avi / depth.raw /
-    // huawei.dat / ti.bin），各自的 *_timestamps.csv 与对齐表 sync.csv 也在这里。
+    // 四路同步采集：IWR6843 跟着「开始采集 / 停止采集」起停，四路只存对齐后的
+    // 结果，同处一个 captures/capture_<时间戳>/ 会话目录（video.avi / depth.raw /
+    // huawei.dat / ti.bin），时间记录只有一份 sync.csv。
     void startIwrSessionRecording();
     void finishIwrSessionRecording(const QString &reason);
     void writeSessionJson(const QString &dirPath, qint64 t0Ms, int durationSec);
-    // 两个写线程都收完之后写 sync.csv（四路对齐表）。会话目录记在 syncPendingDir_，
-    // 谁最后收尾谁触发 —— 先关的那一方只置位、不动文件。
-    void tryWriteSyncIndex();
+    // 本次采集会不会带上 TI 那一路（与 startIwrSessionRecording 的判断一致）。
+    // 必须在 recorder_->start() 之前就知道：对齐引擎按「启用哪几路」决定配对，
+    // 事后追加会让前面几组被当成"四路只配到三路"。
+    bool tiWillJoinSession() const;
+    QJsonObject tiParamsIfJoining() const;
     // 状态栏文字 = 统计行 + 本帧实测峰值（20 Hz 更新，读的是传感器当帧的数）
     void refreshIwrStatusLabel();
-    // 四路会话自测的采样阶段与校验
+    // 四路会话自测的采样阶段与校验（校验在 record-writer 收尾之后跑，
+    // 那时四路文件与 sync.csv 才都写完）
     void tickSessionSelfTest();
-    void verifySessionSelfTest(const QString &iwrDirPath, int frames, qint64 bytes);
+    void verifySessionSelfTest(const QString &sessionDir);
+    // 多模态联合自测的收尾校验（在写线程全部关文件之后跑）
+    void verifyAlignSelfTest(const QString &sessionDir);
 
     // ---- 串口与命令 ----
     SerialManager *serialManager_ = nullptr;
@@ -263,6 +271,7 @@ private:
     bool selfTest_ = false;
     qint64 selfTestRawBytes_ = 0;
     bool rsSelfTest_ = false; // --rs-selftest：收尾后自动校验并退出
+    bool alignSelfTest_ = false; // --align-selftest：多模态在线对齐产物校验
 
     // ---- 界面 ----
     QComboBox *portCombo_ = nullptr;
@@ -338,14 +347,6 @@ private:
     bool sessionSelfTestStallDone_ = false;
     qint64 sessionSelfTestStartMs_ = 0;
     QTimer sessionSelfTestTimer_;
-
-    // ---- 四路帧索引（写 sync.csv 用）----
-    // 两个写线程各自往里记自己那几路的帧号与时间戳，收尾后由主线程出表。
-    // 每次开始采集先 reset，避免上一次会话的帧号混进来。
-    SessionSyncCollector sessionSync_;
-    QString syncPendingDir_;       // 本次待写 sync.csv 的会话目录（空=没有）
-    bool syncAwaitIwr_ = false;    // 还在等 TI 写线程收尾
-    qint64 syncPendingT0Ms_ = 0;
 
     // ---- 统计与节流 ----
     QTimer rateTimer_;    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;

@@ -19,14 +19,12 @@ QString stamp()
 // 写线程
 // ---------------------------------------------------------------------------
 bool Iwr6843Writer::openFiles(const QString &dirPath, const Iwr6843Params &params,
-                             bool saveRaw, qint64 sessionStartMs,
-                             SessionSyncCollector *sync)
+                             bool saveRaw, qint64 sessionStartMs)
 {
     dirPath_ = dirPath;
     params_ = params;
     saveRaw_ = saveRaw;
     sessionStartMs_ = sessionStartMs;
-    sync_ = sync;
     frames_ = 0;
     bytes_ = 0;
     gapFrames_ = 0;
@@ -82,9 +80,7 @@ void Iwr6843Writer::writeFrame(const QByteArray &frame, qint64 tsMs, int packets
             << (sessionStartMs_ > 0 ? tsMs - sessionStartMs_ : 0) << ',' << offset << ','
             << frame.size() << ',' << packetsInFrame << ',' << (gapFilled ? 1 : 0) << '\n';
     }
-    if (sync_) {
-        sync_->note(SessionSyncCollector::Ti, frames_, tsMs);
-    }
+    // 独立落盘时这份 csv 就是这一路唯一的时间记录（会话模式不走这里）
     ++frames_;
     if (frames_ == 1) {
         firstTsMs_ = tsMs;
@@ -144,7 +140,6 @@ void Iwr6843Writer::closeFiles(const QJsonObject &meta)
         "ti.bin 每帧 %1 字节；每复采样点 4 B（I/Q int16 小端），"
         "8 B 一组 = I0 I1 Q0 Q1；样本排列 chirp -> RX -> sample；"
         "做距离谱时虚部需取反（硬件 Q 符号相反）。"
-        "ti_timestamps.csv 的 offsetMs = tsMs - session.json 的 t0Ms，"
         "gapFilled=1 的行是丢包补零的坏帧，离线处理请跳过")
                            .arg(params_.frameBytes());
 
@@ -205,6 +200,33 @@ bool Iwr6843Recorder::start(const Iwr6843Params &params, bool saveRaw, QString *
     return startIn(dir, 0, params, saveRaw, error);
 }
 
+bool Iwr6843Recorder::startSession(const QString &dirPath, qint64 sessionStartMs,
+                                   QString *error)
+{
+    if (recording_) {
+        if (error) {
+            *error = QStringLiteral("已经在采集中");
+        }
+        return false;
+    }
+    if (!sessionSink_) {
+        if (error) {
+            *error = QStringLiteral("未接上会话落盘通道");
+        }
+        return false;
+    }
+    Q_UNUSED(sessionStartMs);
+    // 会话模式下本类不建任何文件：ti.bin 由会话写线程在对齐后统一写，
+    // ti_metadata.json 也是那边按四路共同时基生成，这里只负责把帧递过去。
+    dirPath_ = dirPath;
+    sessionFrames_.store(0, std::memory_order_relaxed);
+    sessionBytes_.store(0, std::memory_order_relaxed);
+    framesSaved_ = 0;
+    bytesSaved_ = 0;
+    recording_ = true;
+    return true;
+}
+
 bool Iwr6843Recorder::startIn(const QString &dirPath, qint64 sessionStartMs,
                               const Iwr6843Params &params, bool saveRaw, QString *error)
 {
@@ -220,9 +242,7 @@ bool Iwr6843Recorder::startIn(const QString &dirPath, qint64 sessionStartMs,
     // 这里用阻塞连接拿结果，失败要能立刻告诉用户
     QMetaObject::invokeMethod(
         writer_,
-        [&]() {
-            ok = writer_->openFiles(dirPath, params, saveRaw, sessionStartMs, syncCollector_);
-        },
+        [&]() { ok = writer_->openFiles(dirPath, params, saveRaw, sessionStartMs); },
         Qt::BlockingQueuedConnection);
     if (!ok) {
         if (error) {
@@ -243,6 +263,14 @@ void Iwr6843Recorder::saveFrame(const QByteArray &frame, qint64 tsMs, int packet
     if (!recording_) {
         return;
     }
+    if (sessionSink_) {
+        // 会话模式：直接交给会话写线程去和另外三路配对。这一句跑在 UDP
+        // 收包线程里，所以 sink 只做一次投递，不做任何 IO。
+        sessionFrames_.fetch_add(1, std::memory_order_relaxed);
+        sessionBytes_.fetch_add(frame.size(), std::memory_order_relaxed);
+        sessionSink_(frame, tsMs, packetsInFrame, gapFilled);
+        return;
+    }
     emit writeFrameRequested(frame, tsMs, packetsInFrame, gapFilled);
 }
 
@@ -252,5 +280,13 @@ void Iwr6843Recorder::finish(const QJsonObject &meta)
         return;
     }
     recording_ = false;
+    if (sessionSink_) {
+        // 会话模式：文件由会话写线程持有，它会在自己的收尾里把剩余对齐单元
+        // 写完再关 ti.bin。这里回报的是「收到了多少帧」，不是「写成多少帧」——
+        // 写成多少看会话目录的 metadata.json（tiRadar.frames）。
+        emit finished(dirPath_, sessionFrames_.load(std::memory_order_relaxed),
+                      sessionBytes_.load(std::memory_order_relaxed));
+        return;
+    }
     emit closeRequested(meta);
 }

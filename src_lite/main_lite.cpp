@@ -69,12 +69,18 @@ int main(int argc, char *argv[])
     // 无人值守自测：--selftest <raw.dat> [采集秒数]
     // 不需要雷达和摄像头，用录制文件走完整链路并校验落盘结果
     const int selfTestIdx = args.indexOf(QStringLiteral("--selftest"));
-    if (selfTestIdx >= 0 && selfTestIdx + 1 < args.size()) {
+    // 多模态在线对齐自测：--align-selftest <raw.dat> [采集秒数]
+    // RealSense 双流 + 华为回放 + TI 只听回放同时录一次，校验「只写对齐帧」
+    const int alignIdx = args.indexOf(QStringLiteral("--align-selftest"));
+    if (alignIdx >= 0 && alignIdx + 1 < args.size()) {
+        const int seconds = (alignIdx + 2 < args.size()) ? args.at(alignIdx + 2).toInt() : 6;
+        window.startAlignSelfTest(args.at(alignIdx + 1), seconds > 0 ? seconds : 6);
+    } else if (selfTestIdx >= 0 && selfTestIdx + 1 < args.size()) {
         const int seconds = (selfTestIdx + 2 < args.size()) ? args.at(selfTestIdx + 2).toInt() : 3;
         window.startSelfTest(args.at(selfTestIdx + 1), seconds > 0 ? seconds : 3);
     } else {
         // 真机自测：--rs-selftest [秒数]，需要插着 RealSense，验证 RGB + 深度
-        // 两路出图、video.avi 帧号与 depth_timestamps.csv 严格一一对应。
+        // 两路出图，video.avi 帧号与 depth.raw 帧号、sync.csv 行号严格一一对应。
         const int rsIdx = args.indexOf(QStringLiteral("--rs-selftest"));
         if (rsIdx >= 0) {
             const int seconds = (rsIdx + 1 < args.size()) ? args.at(rsIdx + 1).toInt() : 3;

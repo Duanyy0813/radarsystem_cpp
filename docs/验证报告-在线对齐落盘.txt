@@ -1,0 +1,74 @@
+在线对齐后落盘改造 —— 验证报告
+日期：2026-11-16
+代码基线：src/SessionAlign.cpp（新增）+ src/RecordingManager.cpp + src/Iwr6843Recorder.cpp
+          + src_lite/LiteMainWindow.cpp/.h + src_lite/main_lite.cpp + CMakeLists.txt
+
+一、目标与实现
+  旧结构：四路全量落盘 + 四份 *_timestamps.csv + 事后 sync.csv 配对。
+  新结构：四路帧进入同一个写线程，由 SessionAligner 在线配对，只有所有启用
+          通道都配上的组才落盘；四份数据文件帧数严格相等，第 i 帧对应
+          sync.csv 第 i 行；不再产出任何逐模态时间戳表。
+  锚策略：按实测帧周期选最慢的启用通道；起采阶段强制重选，避免先到的快通道
+          把锚占住。误差 = 该路实际帧时刻 − 对齐单元时刻。
+
+二、验收标准逐条核对（全部基于真实设备/真实采集数据回放）
+  [通过] 1. 只写对齐后的帧
+         四路联合会话 6 秒写出 70 个对齐单元，video.avi / depth.raw /
+         huawei.dat / ti.bin 各 70 帧，与 sync.csv 的 70 行一一对应。
+         逐帧核对了 huawei.dat 的 ICLH 帧首、depth.raw 的定长帧和非零深度、
+         ti.bin 的定长字节数、video.avi 的帧数。
+  [通过] 2. 不再有单独的时间戳记录
+         会话目录只有 sync.csv 一份时间记录；视频/深度/华为/TI 四份
+         *_timestamps.csv 均不存在。
+  [通过] 3. sync.csv 是唯一的时间账
+         表头固定 13 列；pairIdx 从 0 连续；tsMs 严格递增；
+         offsetMs = tsMs − t0；每路 *ErrMs = *TsMs − tsMs；
+         maxAbsErrMs = 所有启用通道 |ErrMs| 的最大值；未启用通道两列留空。
+  [通过] 4. 锚按录制时帧率最低的一路动态决定
+         四路联合会话里华为 80 ms/帧最慢，metadata.align.anchor = huawei，
+         sync.csv 的 refModality 全行 = huawei，锚切换 0 次；
+         TI 单路会话锚 = ti。
+  [通过] 5. 抽稀账自洽
+         四路联合会话：video 源帧 70→写出 70（跟随雷达帧取相机帧）、
+         depth 179→70（抽稀 108）、huawei 70→70、ti 120→70（抽稀 49）。
+         metadata.align.sourceFrames / framesDecimated 与实测一致。
+
+三、测试矩阵
+  离线对齐引擎   build_lite/test_align.exe                    PASS
+                 91/91/38/60 帧 → 38 组，零丢组，最大误差 ≤ 26 ms
+  华为单路       --selftest <huawei.dat> 3                    PASS
+                 切出 35 帧、写出 34 帧，sync.csv 34 行，首尾残帧剔除 501760 B
+  RS 双路        --rs-selftest 3                              PASS
+                 video.avi 90 帧 = depth.raw 90 帧 = sync.csv 90 行，
+                 深度非零 445 个采样点，最大时差 10 ms，深度比例 0.001
+  TI 单路        --session-selftest 6                         PASS
+                 120 帧 → 120 行，t0 偏移首 49 / 末 5998 ms，锚 = ti
+  四路联合       --align-selftest <huawei.dat> 6              PASS
+                 视频 + 深度真机、华为 dat 回放、TI UDP 回放同时进一个会话，
+                 70 = 70 = 70 = 70 = 70（四文件帧数 = sync 行数），
+                 24 项产物检查全部 [ ok ]，无 [FAIL]
+  产物核查       tools/check_capture.py（新旧结构）           见脚本输出
+
+  四路联合产物目录：build_lite/captures/capture_2026-11-16_16-23-47
+
+四、落盘体积对比（同为 6 秒四路联合会话）
+  旧结构全量：深度 110.6 MB + 华为 58.1 MB + TI 47.2 MB + 视频约 7.4 MB ≈ 223 MB
+  新结构实测：depth.raw 41.0 MB + huawei.dat 55.4 MB + ti.bin 26.3 MB
+               + video.avi 3.4 MB = 126 MB（约 21 MB/s，下降约 43%）
+  主要收益来自按 12.5 fps 基准抽稀深度与 TI；USB 上的相机原始带宽不变。
+
+五、本轮附带修复
+  · 新增 --align-selftest <huawei.dat> <秒>：把三个单路自测拼成一个真实
+    四路会话并逐项核对产物账，是本次改造的端到端验收入口。
+  · session.json 的“各路是否启用”原先读 UI 勾选/设备连接状态，回放自测时
+    会把实际在写的 huawei.dat 标成“关”；现在改读 recorder 的实际保存选项
+    与 TI 接入状态（RecordingManager::options() / tiEnabled()）。
+  · 自测在 app.exec() 之前失败退出时原 exit() 不生效，已改为排到事件循环。
+  · tools/check_capture.py 升级为识别新结构，并保留旧目录兼容。
+
+六、已知边界
+  · 未配上的组整组丢弃，因此快通道帧数会少于原始帧数；丢弃量在 metadata
+    的 align.framesDecimated 中可查，这是设计行为，不是丢帧故障。
+  · 时间精度受各路帧率和配对容差约束（半帧量级），不能用于毫米级同步。
+  · 深度/视频的 USB 带宽未改变；降低的是落盘量。D435i 本机无 MJPEG 档，
+    彩色流仍是未压缩 RGB8。
