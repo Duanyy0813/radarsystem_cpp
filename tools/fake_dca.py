@@ -11,7 +11,7 @@ DCA1000 的线上格式往 192.168.33.30:4098 灌包，让上位机的
 包的格式（交接文档 4.2）：
 
     偏移 0   4 B  包序号 seq（uint32 小端）
-    偏移 4   6 B  字节计数
+    偏移 4   6 B  累计字节数（本包负载之前的 ADC 字节，uint48 小端）
     偏移 10  1456 B 原始 ADC 负载
     合计 1466 B
 
@@ -47,10 +47,9 @@ DCA_DATA = ("192.168.33.30", 4098)
 def build_frame(range_bin, doppler_bin, amplitude=12000.0, noise=40.0):
     """按 chirp -> RX -> sample 的顺序生成一帧原始 ADC 字节。
 
-    噪声必须加：上位机的流起点对齐用「峰值/中值」的锐度挑偏移，纯单音时
-    噪声底是 0（只有 Hann 泄漏的 1e-12），每个偏移的锐度都趋于无穷，
-    对齐等于瞎选 —— 一旦选到非 chirp 边界的偏移，块内跨了 chirp 相位跳变，
-    距离谱被抹开，亮点的位置就完全对不上。
+    噪声只影响 RD 的动态范围，不影响组帧：上位机靠 UDP 包头的累计字节数
+    直接定位帧边界，不再依赖锐度猜起点。加一点噪声让 RD 图更接近真机，
+    峰值/SNR 判定也有意义。
     """
     buf = bytearray(FRAME_BYTES)
     rnd = random.Random(12345)      # 固定种子：每次跑出来的图一致，便于比对
@@ -107,6 +106,7 @@ def main():
     assert len(frame) == FRAME_BYTES
 
     seq = 0
+    byte_count = 0   # 累计字节数：本包负载之前的 ADC 字节数（uint48 小端）
     dropped = 0
     period = 1.0 / args.fps
     start = time.time()
@@ -114,13 +114,18 @@ def main():
     frames = 0
     while time.time() - start < args.seconds:
         for off in range(0, FRAME_BYTES, PAYLOAD):
+            chunk = frame[off:off + PAYLOAD]
             if args.drop and seq % args.drop == 0:
-                seq = (seq + 1) & 0xFFFFFFFF   # 序号照跳，让接收端看到缺口
+                # 序号和字节计数都照跳：接收端从累计字节数的缺口算出丢了
+                # 多少字节并补零，跟真机丢包的行为一致
+                seq = (seq + 1) & 0xFFFFFFFF
+                byte_count += len(chunk)
                 dropped += 1
                 continue
-            chunk = frame[off:off + PAYLOAD]
-            header = struct.pack("<I", seq) + b"\x00" * 6
+            header = (struct.pack("<I", seq)
+                      + (byte_count & ((1 << 48) - 1)).to_bytes(6, "little"))
             sock.sendto(header + chunk, DCA_DATA)
+            byte_count += len(chunk)
             seq = (seq + 1) & 0xFFFFFFFF
         frames += 1
         next_at += period

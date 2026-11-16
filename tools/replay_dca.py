@@ -9,7 +9,7 @@
 
 包格式与 fake_dca.py 一致（交接文档 4.2）：
     偏移 0   4 B  包序号 seq（uint32 小端，全局递增）
-    偏移 4   6 B  字节计数（上位机不读，写 0）
+    偏移 4   6 B  累计字节数（本包负载之前已发出的 ADC 字节，小端）
     偏移 10  1456 B 原始 ADC 负载
 
 用法：
@@ -66,6 +66,10 @@ def main():
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
     seq = 0
     sent = 0
+    # DCA1000 包头第 4..9 字节是「本包负载之前的累计 ADC 字节数」（小端 6 B），
+    # 不是可随意写 0 的保留位 —— 上位机靠它定位帧边界、检测丢包。回放时按
+    # 已发出的负载字节数如实递增，真机链路才跑得跟录制时完全一致。
+    byte_count = 0
     t0 = time.time()
     try:
         while True:
@@ -75,11 +79,13 @@ def main():
                     if len(frame) < FRAME_BYTES:
                         break
                     t_frame = t0 + sent / args.fps
-                    # 一帧 = 270 个包（最后一个包只有 96 字节负载）
+                    # 一帧 = 271 个包（270 个满包 + 1 个 96 字节负载）
                     for off in range(0, FRAME_BYTES, PAYLOAD):
                         chunk = frame[off:off + PAYLOAD]
-                        sock.sendto(struct.pack("<I", seq & 0xFFFFFFFF) + b"\x00" * 6
-                                    + chunk, (args.host, args.port))
+                        header = (struct.pack("<I", seq & 0xFFFFFFFF)
+                                  + byte_count.to_bytes(6, "little"))
+                        sock.sendto(header + chunk, (args.host, args.port))
+                        byte_count += len(chunk)
                         seq += 1
                     sent += 1
                     if sent % 20 == 0:

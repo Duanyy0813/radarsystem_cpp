@@ -117,8 +117,10 @@ struct Iwr6843Stats
     bool aligned = false;
 };
 
-// UDP 接收 + 组帧 + 一次性起点对齐。跑在自己的线程里（阻塞 waitForReadyRead 循环），
+// UDP 接收 + 按包头累计字节数组帧。跑在自己的线程里（阻塞 waitForReadyRead 循环），
 // 与 RealSenseWorker 同一套「线程 start -> 槽里死循环」的做法。
+// 正常情况下帧边界由 DCA1000 包头的累计字节数直接给出（确定性）；只有遇到
+// 字节计数全 0 的老回放工具才退回距离谱锐度搜索。
 class Iwr6843UdpReceiver : public QObject
 {
     Q_OBJECT

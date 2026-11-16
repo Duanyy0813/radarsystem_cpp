@@ -36,6 +36,20 @@ constexpr quint16 kCmdRecordStop = 0x0006;
 // 每个 UDP 包固定 1466 B = 4 B 序号 + 6 B 字节计数 + 1456 B 负载
 constexpr int kUdpHeader = 10;
 
+// 字节计数字段（offset 4..9，小端 48 位）= **本包负载之前** FPGA 已发出的 ADC
+// 字节总数（DCA1000 用户手册 5.2 / TI E2E 明确确认）。序号只用来数丢了几个包，
+// 真正定位帧边界靠它：帧 k 的负载落在 [k*frameBytes, (k+1)*frameBytes)，
+// 累计字节计数跨过这个边界时就把包切开。这样从流中间接手（bind 晚于
+// RecordStart）也能直接落到帧边界，不需要靠距离谱锐度去猜起点。
+inline qint64 packetByteCount(const uchar *p)
+{
+    qint64 v = 0;
+    for (int i = 5; i >= 0; --i) {
+        v = (v << 8) | p[4 + i];
+    }
+    return v;
+}
+
 int popCount(quint32 v)
 {
     int n = 0;
@@ -363,6 +377,9 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
     sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16 * 1024 * 1024);
 
     SimpleFft fft(numSamples);
+
+    // buf 始终从某个帧边界开始：只有凑够完整 frameBytes 才切出一帧。
+    // 字节计数可用时，帧边界由累计字节数直接给出（确定性，不靠猜）。
     QByteArray buf;
     buf.reserve(int(std::min<qint64>(frameBytes * 2, 4 * 1024 * 1024)));
 
@@ -376,6 +393,16 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
     qint64 winFrames = 0;
     qint64 winBytes = 0;
     int packetsInFrame = 0;
+
+    // 按累计字节数组帧的核心状态：
+    //   expectedByte = 下一包负载应该出现的流绝对位置（本包字节计数应等于它）
+    //   buf 里已收的字节数 = expectedByte - frameStartByte
+    //   firstByteCount 用于判断字节计数字段是否有效（老工具全写 0）
+    qint64 expectedByte = -1;
+    qint64 frameStartByte = -1;
+    bool byteCountValid = false;
+    bool probeDone = false;    // 探测只做一次，失败就永久退回锐度
+    int byteCountProbe = 0;
 
     bool alignedOk = false;
     int dropBytes = 0;
@@ -398,6 +425,7 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                 }
                 const uchar *p = reinterpret_cast<const uchar *>(dgram.constData());
                 const quint32 seq = qFromLittleEndian<quint32>(p);
+                const qint64 byteCount = packetByteCount(p);
                 const int payload = int(n) - kUdpHeader;
 
                 ++packets;
@@ -408,29 +436,88 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                     expectedSeq = seq;
                 }
                 if (seq > expectedSeq) {
-                    const qint64 gap = qint64(seq) - expectedSeq;
-                    lost += gap;
-                    // 丢包只有一条路可走：补等长 0 把字节位置占住，否则后面所有
-                    // 帧都会整体错位（交接文档 4.4）。缺口大到超过一帧就当断流重来。
-                    if (gap > 0 && gap * payload <= frameBytes) {
-                        buf.append(QByteArray(int(gap) * payload, '\0'));
-                        gapFilledInFrame = true;
-                    } else {
-                        buf.clear();
-                        packetsInFrame = 0;
-                        gapFilledInFrame = false;
-                    }
+                    lost += qint64(seq) - expectedSeq;
                     expectedSeq = seq;
                 } else if (seq < quint32(expectedSeq)) {
                     continue; // 重复包（DCA 重传/网卡重复），丢弃
                 }
                 expectedSeq = qint64(seq) + 1;
 
-                buf.append(dgram.constData() + kUdpHeader, payload);
+                // 探测字节计数是否可信：首包拿它的计数作流基准，之后每包的
+                // 计数必须等于「基准 + 前面各包负载之和」。老工具全写 0，
+                // 第二包就对不上 —— 探测一次即判定失败，永久退回锐度，
+                // 且绝不 clear buf（否则锐度路径永远凑不齐一帧）。
+                if (!probeDone && byteCountProbe < 4) {
+                    if (expectedByte < 0) {
+                        expectedByte = byteCount;
+                        frameStartByte = byteCount;
+                        byteCountProbe = 1;
+                    } else if (byteCount == expectedByte) {
+                        ++byteCountProbe;
+                    } else {
+                        probeDone = true;      // 判定失败，不再重置
+                        byteCountValid = false;
+                    }
+                    if (byteCountProbe >= 3) {
+                        byteCountValid = true;
+                        probeDone = true;
+                        emit aligned(0, 0.0); // 按头部计数锁定，无需丢样本
+                    }
+                }
+                if (!probeDone && byteCountProbe >= 4) {
+                    probeDone = true;          // 兜底：探测超时按失败处理
+                    byteCountValid = false;
+                }
+
+                // 把本包负载粘到流的正确位置。
+                // 用 appendData/appendLen 收敛三条分支（正常 / 缺口补零 / 重叠裁剪）。
+                const char *appendData = dgram.constData() + kUdpHeader;
+                int appendLen = payload;
+
+                if (byteCountValid) {
+                    if (byteCount > expectedByte) {
+                        // 缺口：按字节数补零（比按包数精确，末包不足 1456 也对）
+                        const qint64 gap = byteCount - expectedByte;
+                        if (gap > frameBytes) {
+                            // 缺口超过一帧 = 断流重来，从本包字节计数重新开始
+                            buf.clear();
+                            frameStartByte = byteCount;
+                            packetsInFrame = 0;
+                            gapFilledInFrame = false;
+                        } else {
+                            buf.append(QByteArray(int(gap), '\0'));
+                            gapFilledInFrame = true;
+                        }
+                        expectedByte = byteCount;
+                    } else if (byteCount < expectedByte) {
+                        // 字节计数回退：重复/乱序到已收区间，按重叠裁掉
+                        const qint64 overlap = expectedByte - byteCount;
+                        if (overlap >= payload) {
+                            continue;
+                        }
+                        appendData += overlap;
+                        appendLen -= int(overlap);
+                    }
+                }
+                buf.append(appendData, appendLen);
+                expectedByte += appendLen;
                 ++packetsInFrame;
 
+                // 字节计数可用时，buf 起点就是帧边界：若起始落在帧中间
+                // （bind 晚），先丢掉不足一帧的前缀，从整帧处开始切。
+                if (byteCountValid && frameStartByte >= 0
+                    && frameStartByte % frameBytes != 0) {
+                    const int trim = int(frameBytes - frameStartByte % frameBytes);
+                    if (buf.size() < trim) {
+                        continue;
+                    }
+                    buf.remove(0, trim);
+                    frameStartByte += trim;
+                    packetsInFrame = 0;
+                }
+
                 while (buf.size() >= frameBytes) {
-                    if (!alignedOk) {
+                    if (!byteCountValid && !alignedOk) {
                         int off = 0;
                         double sharp = 0.0;
                         ++alignAttempts;
@@ -440,9 +527,8 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                             dropBytes = off * 4;
                             emit aligned(off, sharp);
                         } else {
-                            // 本帧定位失败：整帧丢掉重试，最多 10 次
                             if (alignAttempts >= 10) {
-                                alignedOk = true; // 放弃对齐，按 0 起点收（图会差，但至少能出）
+                                alignedOk = true;
                                 dropBytes = 0;
                                 emit aligned(-1, sharp);
                             } else {
@@ -451,19 +537,17 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                                 continue;
                             }
                         }
-                        // 对齐帧本身是从错误起点切的，不发；丢掉偏移量再往下走
                         if (dropBytes > 0) {
                             const int d = int(std::min<qint64>(dropBytes, buf.size()));
                             buf.remove(0, d);
                             dropBytes -= d;
+                            frameStartByte += d;
                         }
                         continue;
                     }
-                    if (buf.size() < frameBytes) {
-                        break;
-                    }
                     const QByteArray frame = buf.left(int(frameBytes));
                     buf.remove(0, int(frameBytes));
+                    frameStartByte += frameBytes;
                     ++frames;
                     ++winFrames;
                     const int inFrame = packetsInFrame;
