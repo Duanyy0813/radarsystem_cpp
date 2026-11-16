@@ -99,6 +99,9 @@ add_executable(RadarSystemLite
     src/RealSenseApi.h
     src/RealSenseController.h
     src/RealSenseController.cpp
+    src/IrCameraApi.h
+    src/IrCameraController.h
+    src/IrCameraController.cpp
     src/Iwr6843Radar.h
     src/Iwr6843Radar.cpp
     src/Iwr6843Recorder.h
@@ -117,7 +120,8 @@ target_include_directories(RadarSystemLite PRIVATE src src_lite)
 
 # IWR6843 的 CLI 口靠 HKLM\SYSTEM\...\Enum 里的 PortName 反查 MI_00/MI_03
 if(WIN32)
-    target_link_libraries(RadarSystemLite PRIVATE advapi32)
+    # advapi32：IWR6843 的注册表反查；setupapi：红外热像模组设备在线枚举
+    target_link_libraries(RadarSystemLite PRIVATE advapi32 setupapi)
 endif()
 
 # Qt6::Network 是 IWR6843 这条链路要的：DCA1000 走 UDP（4096 命令 / 4098 数据）

@@ -1,0 +1,79 @@
+红外热像模组（GUIDE mini212 / Mars）接入验证报告
+==================================================
+
+一、需求
+用户提供了 ir_camera_handover.md（红外热像使用方法），要求在本采集程序中增加该传感器。
+现有程序是四模态在线对齐落盘系统（video/depth/huawei/ti）；红外作为第五路融入同一套
+「配对-抽稀-只写对齐帧」模型。
+
+二、SDK 真机探针（先把风险隔离在独立进程）
+tools/ir_probe.cpp 动态加载 GuideUSB2LiveStream.dll，实测结果：
+  initial=1  getserialdata=0  cmd(shutter/raw/query)=0/0/0
+  openstream=0  status=1  3 秒 92 帧（≈31 fps）
+  first=256×192  srcLen=49152（元素数）  src min=3575 max=3702
+  closestream=0  exit=0  进程正常退出（无崩溃）
+结论：函数签名（回调 __stdcall、sendcommand 完整 x64 指针签名）、命令时序、
+数据结构（frame_src_data_length 是元素数非字节数）全部与交接文档一致。
+
+三、实现
+1. 动态加载层 src/IrCameraApi.h（仿 RealSenseApi.h）
+   - 只加载 DLL 中真实存在的导出；不调用头文件声明但 DLL 里没有的 get_devcount。
+   - SetupAPI 枚举 USB\VID_04B4&PID_F7F7 判断设备在线（没设备不开流，避开 SDK 崩溃）。
+   - LoadLibraryEx + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR，让 libusb0.dll 从 SDK 同目录加载。
+   - findLibrary 搜索顺序：RADAR_IR_DLL 环境变量 -> 程序目录 -> 上级 IRC/ -> PATH。
+2. 采集控制器 src/IrCameraController.h/.cpp
+   - QThread worker：加载 SDK -> 注册 serial 回调 -> 快门补偿/RAW/查询命令 ->
+     openstream -> 30 fps 限流取最新帧 -> closestream -> 等 250 ms -> exit -> 卸载。
+   - 回调线程只做 memcpy + 打墙钟戳（绝不碰 UI/不做重活）；伪彩在 worker 里做。
+   - AGC：行倒序（第 0 行是画面底部）+ 1%/99% 百分位拉伸 + 灰度/铁红/jet 三套伪彩。
+   - CMake 加 setupapi 链接（设备枚举）与三个新源文件。
+3. 对齐与写盘
+   - SessionAligner 枚举加 Infrared=4、ChannelCount=5；默认周期 32 ms；通道名
+     "infrared"；sync.csv 表头增 infraredTsMs/infraredErrMs 两列（13->15 列）。
+   - RecordingManager 加 saveInfrared 选项、infrared.raw（int16 小端 98304 B/帧）、
+     onInfraredFrame 槽与写线程转发；落盘只写对齐选中的帧。
+4. UI（src_lite/LiteMainWindow）
+   - 新增「红外热像（Mars）」分组（打开/关闭按钮 + 状态标签）、第五路画面标签、
+     「保存红外」勾选框；第五路画面接入 SquareViewRow（改为按 view 数自适应尺寸）。
+   - 析构/采集接线/notes/日志同步；命令行 --ir-selftest <秒>。
+   - 三处内置自测的表头校验同步为 15 列（maxErr 改读最后一列，兼容旧布局）。
+5. 部署与校验
+   - deploy_lite.py 加 --infrared-dir，把 GuideUSB2LiveStream.dll + libusb0.dll
+     一起复制到 bin/（动态加载，导入表扫描拿不到，必须显式复制）。
+   - check_capture.py 的 SYNC_NEW_HEADER 扩到 15 列、NEW_MODS 加 infrared、
+     新增 infrared.raw 字节数/原始动态校验。
+   - 使用说明同步五路、红外专章、 --ir-selftest 用法。
+
+四、验证（真机 + 回归）
+1) 红外真机单路自测 --ir-selftest 3/4（Mars 实机）：
+   - 已开流 256×192 RAW，红外原始首帧 int16 min≈3540 max≈3697（偏置≈3600，动态>20）
+   - 84/113 个对齐单元，infrared.raw = 帧数 × 98304 B（定长帧）
+   - sync.csv 15 列表头正确、行数=帧数、infrared 列非空、误差自洽
+   - 伪彩图 256×192 已生成（行倒序 + AGC）
+   - IR-SELFTEST: PASS；check_capture.py 对该目录「结果：全部正常」
+
+2) 回归（表头 13->15 未破坏既有链路）：
+   - 华为单路 --selftest <dat> 2：22 帧，SELFTEST: PASS
+   - 四路联合 --align-selftest <dat> 5：25 单元，video/depth/huawei 齐全，
+     15 列表头校验 PASS，check_capture.py「结果：全部正常」
+     （本次 TI 未参与：本机网卡未配 192.168.33.30，fake_dca 无法绑定 —— 环境问题，
+     非代码问题；自测对「TI 未参与不建 ti.bin」的兼容路径也验证通过）
+   - check_capture.py 对旧结构采集目录仍可读取（兼容分支未动）。
+
+3) 编译：build_lite 全量编译通过；python -m py_compile check_capture.py /
+   deploy_lite.py 通过。
+
+五、交付
+- 源码：src/IrCameraApi.h、src/IrCameraController.h/.cpp（新增）；
+  SessionAlign.h/.cpp、RecordingManager.h/.cpp、LiteMainWindow.h/.cpp、
+  main_lite.cpp、CMakeLists.txt、tools/{ir_probe.cpp,check_capture.py,deploy_lite.py}
+  （修改）。
+- 文档：docs/验证报告-红外热像接入.txt（本文）、docs/使用说明-Lite.txt。
+- 发布包：package/RadarSystemLite-win64.zip 重打，bin/ 内含
+  GuideUSB2LiveStream.dll + libusb0.dll。
+
+六、使用注意
+- 必须 64 位程序；驱动 libusb-win32（服务名 libusb0mars），设备 VID_04B4&PID_F7F7。
+- 发布包已带 SDK 两个 DLL；换机调试可用 RADAR_IR_DLL 指定 DLL 路径。
+- 红外帧可能晚到：前一次异常退出后 SDK 线程未收尾，紧接着重开偶发「等不到首帧」，
+  重试即恢复（关流后留了 250 ms 等待，正常运行不会遇到）。

@@ -4,9 +4,9 @@
 
 namespace
 {
-// 各路帧间隔的经验初值（ms）：视频/深度 30 fps、华为 12.5 fps、TI 20 fps。
-// 只用来决定「一开始谁当锚」，跑到几帧后就被实测中位数取代。
-const double kDefaultPeriodMs[] = {33.0, 33.0, 80.0, 50.0};
+// 各路帧间隔的经验初值（ms）：视频/深度 30 fps、华为 12.5 fps、TI 20 fps、
+// 红外 31 fps。只用来决定「一开始谁当锚」，跑到几帧后就被实测中位数取代。
+const double kDefaultPeriodMs[] = {33.0, 33.0, 80.0, 50.0, 32.0};
 } // namespace
 
 void SessionAligner::reset(qint64 t0Ms)
@@ -58,6 +58,8 @@ const char *SessionAligner::channelName(Channel ch)
         return "huawei";
     case Ti:
         return "ti";
+    case Infrared:
+        return "infrared";
     default:
         return "?";
     }

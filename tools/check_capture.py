@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""采集产物核查：把四路数据文件与 sync.csv 对一遍账。
+"""采集产物核查：把各路数据文件与 sync.csv 对一遍账。
 
 用法:
     python tools/check_capture.py captures/capture_2026-11-16_16-23-47
@@ -9,15 +9,16 @@
 只读，不改任何文件。按 sync.csv 表头自动识别两种结构：
 
 【新结构（优先）】在线对齐后只写对齐帧，sync.csv 是唯一的时间记录：
-    video.avi / depth.raw / huawei.dat / ti.bin（按启用情况）
-    sync.csv   13 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
-               depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,maxAbsErrMs
+    video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw（按启用情况）
+    sync.csv   15 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
+               depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
+               infraredTsMs,infraredErrMs,maxAbsErrMs
     目录里只有上述数据文件 + sync.csv，不再有 metadata.json / session.json /
     ti_metadata.json 或任何 *_timestamps.csv（出现即 WARN）。
-    四个数据文件帧数严格相等，第 i 帧 = sync.csv 第 i 行；未启用通道两列留空。
+    各数据文件帧数严格相等，第 i 帧 = sync.csv 第 i 行；未启用通道两列留空。
     检查项：无说明文件；表头/pairIdx/tsMs/offsetMs/*ErrMs/maxAbsErrMs 逐项回算；
-    未启用列同时留空；t0 由 tsMs - offsetMs 反推；四路帧数=行数、字节数从文件
-    本身核对；AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样照常检查。
+    未启用列同时留空；t0 由 tsMs - offsetMs 反推；各路帧数=行数、字节数从文件
+    本身核对；AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样、红外原始动态照常检查。
 
 【旧结构（兼容）】四路各一个数据文件 + 一份自己的时间戳表：
 
@@ -67,15 +68,16 @@ CHIRP_TAIL = 4
 
 OK, WARN = "  ok  ", " WARN "
 
-# 新结构（在线对齐后只写对齐帧）：sync.csv 固定 13 列，一行 = 一个对齐单元
+# 新结构（在线对齐后只写对齐帧）：sync.csv 固定 15 列，一行 = 一个对齐单元
 SYNC_NEW_HEADER = [
     "pairIdx", "refModality", "tsMs", "offsetMs",
     "videoTsMs", "videoErrMs", "depthTsMs", "depthErrMs",
-    "huaweiTsMs", "huaweiErrMs", "tiTsMs", "tiErrMs", "maxAbsErrMs",
+    "huaweiTsMs", "huaweiErrMs", "tiTsMs", "tiErrMs",
+    "infraredTsMs", "infraredErrMs", "maxAbsErrMs",
 ]
-NEW_MODS = ("video", "depth", "huawei", "ti")
+NEW_MODS = ("video", "depth", "huawei", "ti", "infrared")
 TS_TABLES = ("video_timestamps.csv", "depth_timestamps.csv",
-             "huawei_timestamps.csv", "ti_timestamps.csv")
+             "huawei_timestamps.csv", "ti_timestamps.csv", "infrared_timestamps.csv")
 
 
 def sync_header(path):
@@ -547,7 +549,7 @@ def check_new(report, dirpath):
         header = next(reader, [])
         raw_rows = list(reader)
     report(OK if header == SYNC_NEW_HEADER else WARN,
-           "表头为固定 13 列（pairIdx..maxAbsErrMs）" if header == SYNC_NEW_HEADER
+           "表头为固定 15 列（pairIdx..maxAbsErrMs）" if header == SYNC_NEW_HEADER
            else f"表头不符：期望 {SYNC_NEW_HEADER}，实际 {header}")
     rows = [dict(zip(header, r)) for r in raw_rows if any(x.strip() for x in r)]
     if not rows:
@@ -677,6 +679,26 @@ def check_new(report, dirpath):
             print(f"  ti.bin: {size} B（{n} 帧，每帧 {fb} B）")
             report(OK if fb > 0 and size == n * fb else WARN,
                    "ti.bin 字节数 = sync 行数 × 每帧字节（定长帧）")
+
+    if "infrared" in enabled:
+        ir = pick(dirpath, "infrared.raw")
+        fb = 256 * 192 * 2   # 98304 B/帧，int16 小端 256×192
+        if not ir:
+            report(WARN, "infrared 已启用但缺少 infrared.raw")
+        else:
+            size = os.path.getsize(ir)
+            frames = size // fb if fb else 0
+            print(f"  infrared.raw: {size} B（{frames} 帧，每帧 {fb} B）")
+            report(OK if fb > 0 and size == n * fb else WARN,
+                   "infrared.raw 字节数 = sync 行数 × 98304（定长帧）")
+            with open(ir, "rb") as f:
+                first = f.read(fb)
+            if len(first) == fb:
+                vals = struct.unpack_from("<%dH" % (256 * 192), first)
+                # 原始 A/D 偏置约 3600，有效动态 > 20 counts（非全平）
+                dyn = max(vals) - min(vals)
+                report(OK if dyn > 20 else WARN,
+                       f"红外原始值有动态（首帧 max-min={dyn} counts，非全平）")
 
 
 def check(dirpath):

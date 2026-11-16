@@ -201,6 +201,10 @@ def main():
                     help="realsense2.dll 路径；不传则自动探测 SDK 安装目录。"
                          "它是运行时 LoadLibrary 加载的，不出现在导入表里，"
                          "所以必须由本脚本显式复制；找不到就跳过（程序运行时仍会自行搜索）")
+    ap.add_argument("--infrared-dir", default=None,
+                    help="红外 SDK 目录（含 GuideUSB2LiveStream.dll 与 libusb0.dll）；"
+                         "不传则自动探测常见位置。两个 DLL 必须一起放到 bin/，"
+                         "因为 SDK 运行时 LoadLibrary 加载且依赖 libusb0.dll")
     ap.add_argument("--netsetup", default=None,
                     help="DCA1000 网口配置工具 exe；提供则复制到包根 "
                          "DcaNetworkSetup.exe")
@@ -275,6 +279,36 @@ def main():
         print("  RealSense DLL: %s (%.1f MB)" % (rs_src, rs_src.stat().st_size / 1048576.0))
     else:
         print("  RealSense DLL: 未找到，跳过（程序运行时仍会搜索 SDK 目录）")
+
+    # ---- 红外热像 SDK DLL（GuideUSB2LiveStream.dll + libusb0.dll）----
+    # 同样是运行时 LoadLibrary，导入表扫描拿不到；SDK 依赖同目录的 libusb0.dll，
+    # 两个必须一起放 bin/。探测顺序：显式目录 -> 环境变量 -> 常见安装位置。
+    import os as _os
+    ir_dirs = []
+    if args.infrared_dir:
+        ir_dirs.append(Path(args.infrared_dir))
+    if _os.environ.get("RADAR_IR_DLL"):
+        ir_dirs.append(Path(_os.environ["RADAR_IR_DLL"]).parent)
+    ir_dirs += [
+        Path("E:/IRC_HPE_System-v2/IRC_HPE_System-v2/IRC"),
+        Path("C:/Program Files/GUIDE/IRC/IRC"),
+    ]
+    ir_copied = False
+    for d in ir_dirs:
+        sdk = d / "GuideUSB2LiveStream.dll"
+        libusb = d / "libusb0.dll"
+        if sdk.is_file():
+            shutil.copy2(sdk, bin_dir / "GuideUSB2LiveStream.dll")
+            if libusb.is_file():
+                shutil.copy2(libusb, bin_dir / "libusb0.dll")
+                print("  红外 SDK: %s + libusb0.dll" % sdk)
+            else:
+                print("  红外 SDK: %s（同目录未找到 libusb0.dll，请确认驱动已装）" % sdk)
+            ir_copied = True
+            break
+    if not ir_copied:
+        print("  红外 SDK: 未找到 GuideUSB2LiveStream.dll，跳过"
+              "（程序运行时仍会按 RADAR_IR_DLL / 程序目录搜索）")
 
     roots = [bin_dir / exe.name, out / root_exe_name]
 

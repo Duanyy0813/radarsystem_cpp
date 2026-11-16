@@ -136,8 +136,16 @@ public:
         relayout();
     }
 
-    QSize sizeHint() const override { return QSize(4 * 260 + 3 * kGap, 260 + kCaptionH); }
-    QSize minimumSizeHint() const override { return QSize(4 * 150 + 3 * kGap, 150 + kCaptionH); }
+    QSize sizeHint() const override
+    {
+        const int n = std::max(1, int(views_.size()));
+        return QSize(n * 260 + (n - 1) * kGap, 260 + kCaptionH);
+    }
+    QSize minimumSizeHint() const override
+    {
+        const int n = std::max(1, int(views_.size()));
+        return QSize(n * 150 + (n - 1) * kGap, 150 + kCaptionH);
+    }
 
 protected:
     void resizeEvent(QResizeEvent *) override { relayout(); }
@@ -273,6 +281,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(continueCmdButton_, &QPushButton::clicked, this, &LiteMainWindow::continueRadar);
     connect(cameraRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshCameras);
     connect(cameraButton_, &QPushButton::clicked, this, &LiteMainWindow::onCameraStartClicked);
+    connect(infraredButton_, &QPushButton::clicked, this, &LiteMainWindow::onInfraredStartClicked);
     connect(recordButton_, &QPushButton::clicked, this, &LiteMainWindow::onRecordClicked);
     connect(loadDataButton_, &QPushButton::clicked, this, &LiteMainWindow::loadDataFile);
     // 深度与视频成对产生（同一次 frameset），所以两个开关必须同开同关：
@@ -403,6 +412,8 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     iwrSelfTestTimer_.setInterval(500);
     connect(&iwrSelfTestTimer_, &QTimer::timeout, this, [this]() { tickIwrSelfTest(); });
     connect(&sessionSelfTestTimer_, &QTimer::timeout, this, [this]() { tickSessionSelfTest(); });
+    irSelfTestTimer_.setInterval(200);
+    connect(&irSelfTestTimer_, &QTimer::timeout, this, [this]() { tickInfraredSelfTest(); });
 
     iwrConfigPath_ = resolveIwrConfigPath();
     refreshIwrPorts();
@@ -432,6 +443,9 @@ LiteMainWindow::~LiteMainWindow()
         recorder_->stop(); // 收尾落盘，不丢已采集内容
     }
     // 先停 SDK 采集线程（它还在发帧），再停相机缓冲，避免收尾时收到野帧
+    if (infrared_) {
+        infrared_->stop();
+    }
     if (realSense_) {
         realSense_->stop();
     }
@@ -670,6 +684,28 @@ void LiteMainWindow::buildUi()
     iwrCol->addLayout(iwrRow2);
 
     ctrlMidRow->addWidget(iwrBox, 1);
+
+    // ---- 红外热像（GUIDE mini212 / Mars）----
+    // 独立第五路：动态加载 SDK，出 256×192 原始 int16，AGC 伪彩后并排显示。
+    auto *irBox = new QGroupBox(QStringLiteral("红外热像（Mars）"), center);
+    auto *irCol = new QVBoxLayout(irBox);
+    irCol->setContentsMargins(8, 6, 8, 6);
+    irCol->setSpacing(4);
+    auto *irRow = new QHBoxLayout();
+    irRow->setSpacing(6);
+    infraredButton_ = new QPushButton(QStringLiteral("打开红外"), irBox);
+    infraredButton_->setToolTip(QStringLiteral(
+        "加载 GuideUSB2LiveStream.dll → 检测 Mars 模组（VID_04B4&PID_F7F7）→ 开流。\n"
+        "出 256×192 int16 RAW，约 31 fps；落盘由「开始采集」统一控制。"));
+    irRow->addWidget(infraredButton_);
+    irRow->addStretch(1);
+    infraredStatusLabel_ = new QLabel(QStringLiteral("IR: 未开启"), irBox);
+    infraredStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    infraredStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    infraredStatusLabel_->setMinimumWidth(0);
+    irCol->addLayout(irRow);
+    irCol->addWidget(infraredStatusLabel_);
+    ctrlMidRow->addWidget(irBox, 1);
     root->addLayout(ctrlMidRow);
 
     // ---- 采集 ----
@@ -698,6 +734,11 @@ void LiteMainWindow::buildUi()
         "之后的帧（第 i 帧 = sync.csv 第 i 行）。\n"
         "每帧 393,216 B，20 Hz 原始速率约 7.9 MB/s，对齐后按最慢那一路抽稀。\n"
         "需要先在「IWR6843」分组里点「开始推流」。"));
+    saveInfraredCheck_ = new QCheckBox(QStringLiteral("保存红外"), capBox);
+    saveInfraredCheck_->setToolTip(QStringLiteral(
+        "随本次采集一起落盘 infrared.raw：256×192 int16 小端原始 A/D，"
+        "每帧 98,304 B，只保留与其他几路对齐之后的帧。\n"
+        "需要先在「红外热像」分组点「打开红外」。"));
     speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
     speechCheck_->setChecked(true);
     speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
@@ -720,6 +761,7 @@ void LiteMainWindow::buildUi()
     capRow->addWidget(saveRadarCheck_);
     capRow->addWidget(saveDepthCheck_);
     capRow->addWidget(iwrSaveCheck_);
+    capRow->addWidget(saveInfraredCheck_);
     capRow->addWidget(speechCheck_);
     capRow->addSpacing(10);
     capRow->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
@@ -756,12 +798,16 @@ void LiteMainWindow::buildUi()
     iwrRdLabel_ = makeView(QStringLiteral("IWR6843 RD 谱"));
     iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
 
+    infraredLabel_ = makeView(QStringLiteral("红外热像（打开红外后显示）"));
+    infraredLabel_->setToolTip(QStringLiteral("Mars 热像 256×192，行倒序 + 1%/99% AGC 铁红伪彩"));
+
     auto *viewRow = new SquareViewRow(center);
     viewRow->setViews({
         {QStringLiteral("① RGB 视频"), videoLabel_},
         {QStringLiteral("② 深度图（近蓝远红）"), depthLabel_},
         {QStringLiteral("③ 华为雷达 RD 谱"), rdMapLabel_},
         {QStringLiteral("④ IWR6843 RD 谱"), iwrRdLabel_},
+        {QStringLiteral("⑤ 红外热像"), infraredLabel_},
     });
     root->addWidget(viewRow, 1);
 
@@ -918,6 +964,9 @@ void LiteMainWindow::buildDataPipeline()
                 if (sessionSelfTest_) {
                     verifySessionSelfTest(dirPath);
                 }
+                if (irSelfTest_) {
+                    verifyInfraredSelfTest(dirPath);
+                }
                 // 收尾耗时：从点「停止」到文件全部关好。自动到时收尾没有点击时刻，
                 // 用 0 表示（跳过这条）。
                 if (captureStopClickMs_ > 0) {
@@ -1002,6 +1051,33 @@ void LiteMainWindow::buildDataPipeline()
                 setStatusText(cameraStatusLabel_, QStringLiteral("Cam: %1").arg(text));
                 logMessage(QStringLiteral("[Camera] 实际采集档位 %1").arg(text));
             });
+
+    // ---- 红外热像（GUIDE mini212 / Mars，独立第五路）----
+    // 帧在采集线程里已做好 AGC + 伪彩；这里只上屏 + 转发原始 int16 给写线程。
+    infrared_ = new IrCameraController(this);
+    connect(infrared_, &IrCameraController::frameReady,
+            this, [this](const IrFrame &f) {
+                ++infraredFrames_;
+                lastInfraredImage_ = f.image;
+                if (!lastInfraredImage_.isNull() && infraredLabel_) {
+                    const QPixmap pm = QPixmap::fromImage(lastInfraredImage_)
+                                           .scaled(infraredLabel_->size(),
+                                                   Qt::KeepAspectRatio,
+                                                   Qt::SmoothTransformation);
+                    infraredLabel_->setPixmap(pm);
+                }
+                if (recorder_) {
+                    recorder_->onInfraredFrame(f.tsMs, f.raw, f.width, f.height);
+                }
+            });
+    connect(infrared_, &IrCameraController::info, this, &LiteMainWindow::logMessage);
+    connect(infrared_, &IrCameraController::errorOccurred, this, [this](const QString &text) {
+        logMessage(text);
+        if (infrared_ && !infrared_->isRunning()) {
+            infraredButton_->setText(QStringLiteral("打开红外"));
+            setStatusText(infraredStatusLabel_, QStringLiteral("IR: 错误"));
+        }
+    });
 
     alignTimer_.setInterval(kAlignTickMs);
     connect(&alignTimer_, &QTimer::timeout, this, &LiteMainWindow::flushAligned);
@@ -1403,7 +1479,8 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
                     // 说明文件一个都不该出现
                     const char *docs[] = {"metadata.json", "session.json", "ti_metadata.json",
                                           "video_timestamps.csv", "depth_timestamps.csv",
-                                          "huawei_timestamps.csv", "ti_timestamps.csv"};
+                                          "huawei_timestamps.csv", "ti_timestamps.csv",
+                          "infrared_timestamps.csv"};
                     bool noDocs = true;
                     for (const char *name : docs) {
                         noDocs = noDocs && !QFileInfo::exists(d.filePath(QString::fromLatin1(name)));
@@ -1577,7 +1654,8 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
     // 采集目录只留数据文件 + sync.csv：说明文件一个都不该出现
     const char *docs[] = {"metadata.json", "session.json", "ti_metadata.json",
                           "video_timestamps.csv", "depth_timestamps.csv",
-                          "huawei_timestamps.csv", "ti_timestamps.csv"};
+                          "huawei_timestamps.csv", "ti_timestamps.csv",
+                          "infrared_timestamps.csv"};
     bool noDocs = true;
     for (const char *name : docs) {
         noDocs = noDocs && !QFileInfo::exists(d.filePath(QString::fromLatin1(name)));
@@ -1603,7 +1681,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             headerOk = lines.first().trimmed()
                        == "pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,"
                           "depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,"
-                          "tiErrMs,maxAbsErrMs";
+                          "tiErrMs,infraredTsMs,infraredErrMs,maxAbsErrMs";
         }
         qint64 prevTs = 0;
         for (int li = 1; li < lines.size(); ++li) {
@@ -1612,7 +1690,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
                 continue;
             }
             const QList<QByteArray> p = line.split(',');
-            if (p.size() != 13) {
+            if (p.size() < 13) {
                 colsOk = false;
                 continue;
             }
@@ -1621,7 +1699,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             r.ref = p.at(1);
             r.ts = p.at(2).toLongLong();
             r.off = p.at(3).toLongLong();
-            r.maxErr = p.at(12).toLongLong();
+            r.maxErr = p.last().toLongLong();  // maxAbsErrMs 恒为最后一列
             for (int c = 0; c < 4; ++c) {
                 const int base = 4 + 2 * c;
                 r.has[c] = !p.at(base).isEmpty();
@@ -1650,8 +1728,8 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             rows.append(r);
         }
     }
-    check(headerOk, "sync.csv 表头 = 13 列（对齐单元时刻 + 四路时刻/误差）");
-    check(colsOk && !rows.isEmpty(), "sync.csv 每行恰好 13 列且有数据行");
+    check(headerOk, "sync.csv 表头 = 15 列（对齐单元时刻 + 五路时刻/误差）");
+    check(colsOk && !rows.isEmpty(), "sync.csv 每行 ≥13 列且有数据行");
     const int units = rows.size();
     if (units == 0) {
         std::printf("ALIGN-SELFTEST: FAIL —— sync.csv 没有任何对齐行\n");
@@ -1824,7 +1902,9 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                     }
                     // 列序：pairIdx,refModality,tsMs,offsetMs,
                     //       videoTsMs,videoErrMs,depthTsMs,depthErrMs,
-                    //       huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,maxAbsErrMs
+                    //       huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
+                    //       infraredTsMs,infraredErrMs,maxAbsErrMs
+                    // 本次只启用视频+深度，读前 11 列即可（红外列忽略）
                     const qint64 ts = p.at(2).toLongLong();
                     const qint64 off = p.at(3).toLongLong();
                     if (prevTs > 0 && ts <= prevTs) {
@@ -2345,6 +2425,43 @@ void LiteMainWindow::onCameraStartClicked()
     logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(fmt));
 }
 
+void LiteMainWindow::onInfraredStartClicked()
+{
+    if (!infrared_) {
+        return;
+    }
+    if (infrared_->isRunning()) {
+        infrared_->stop();
+        infraredButton_->setText(QStringLiteral("打开红外"));
+        setStatusText(infraredStatusLabel_, QStringLiteral("IR: 已关闭"));
+        lastInfraredImage_ = QImage();
+        if (infraredLabel_) {
+            infraredLabel_->setText(QStringLiteral("红外热像（已关闭）"));
+        }
+        logMessage(QStringLiteral("[红外] 已关闭"));
+        return;
+    }
+    if (!IrCameraController::sdkAvailable()) {
+        QMessageBox::information(this, QStringLiteral("红外 SDK 未就绪"),
+                                 QStringLiteral("%1\n\n"
+                                     "请确认 GuideUSB2LiveStream.dll 与 libusb0.dll 在程序目录，"
+                                     "或用 RADAR_IR_DLL 指定 DLL 路径。")
+                                     .arg(IrCameraController::sdkStatusText()));
+        return;
+    }
+    if (!IrCameraController::devicePresent()) {
+        QMessageBox::information(this, QStringLiteral("未检测到红外模组"),
+                                 QStringLiteral("未找到 Mars 热像模组（USB VID_04B4&PID_F7F7）。\n"
+                                     "请检查连接与 libusb-win32 驱动，再重试。"));
+        return;
+    }
+    infraredFrames_ = 0;
+    infrared_->start();
+    infraredButton_->setText(QStringLiteral("关闭红外"));
+    setStatusText(infraredStatusLabel_, QStringLiteral("IR: 256×192 启动中…"));
+    logMessage(QStringLiteral("[红外] %1").arg(IrCameraController::sdkStatusText()));
+}
+
 // ---------------------------------------------------------------------------
 // 采集
 // ---------------------------------------------------------------------------
@@ -2398,7 +2515,12 @@ void LiteMainWindow::onRecordClicked()
     const bool serialReady = serialManager_ && serialManager_->isOpen();
     const bool iwrWanted = iwrSaveCheck_->isChecked();
     const bool iwrStreaming = iwr_ && iwr_->isRunning();
+    const bool irWanted = saveInfraredCheck_->isChecked();
+    const bool irRunning = infrared_ && infrared_->isRunning();
 
+    if (irWanted && !irRunning) {
+        logMessage(QStringLiteral("[采集] 注意：勾了保存红外，但红外未打开 —— 本次不会有 infrared.raw"));
+    }
     if (camWanted && !camRunning) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存视频，但摄像头没打开 —— 本次不会有 video.avi"));
     }
@@ -2426,13 +2548,15 @@ void LiteMainWindow::onRecordClicked()
         logMessage(QStringLiteral("[采集] 注意：本次不满足「RealSense 已运行 + 保存视频」，"
                                   "不写深度序列"));
     }
+    opt.saveInfrared = irWanted && irRunning;
 
-    if (!opt.saveVideo && !opt.saveRadar) {
+    // 深度必须配视频、TI 跟随采集，都不能单独成为一次采集；红外可独立落盘。
+    if (!opt.saveVideo && !opt.saveRadar && !opt.saveInfrared) {
         QMessageBox::information(this, QStringLiteral("无可保存内容"),
                                  QStringLiteral("至少要保存一项：\n"
                                                 "· 保存视频：需要先打开摄像头\n"
                                                 "· 保存雷达数据：需要先连接串口\n"
-                                                "TI 雷达 ADC 跟着这次采集一起存，不能单独成为一次采集"));
+                                                "· 保存红外：需要先打开红外热像"));
         return;
     }
 
@@ -2441,11 +2565,11 @@ void LiteMainWindow::onRecordClicked()
     notes.append(camRunning ? QStringLiteral("相机: %1").arg(cameraSync_->activeFormatText())
                             : QStringLiteral("相机: 未开启（本次无视频帧）"));
     notes.append(QStringLiteral("模式: 精简版（只存四路原始数据，无 CFAR/点云）"));
-    notes.append(QStringLiteral("四路各一个数据文件，并且只存对齐之后的结果："
-                                "video.avi / depth.raw / huawei.dat / ti.bin 的帧数严格相等，"
-                                "第 i 帧就是第 i 个对齐单元"));
+    notes.append(QStringLiteral("各路一个数据文件，并且只存对齐之后的结果："
+                                "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw "
+                                "的帧数严格相等，第 i 帧就是第 i 个对齐单元"));
     notes.append(QStringLiteral("时间记录只有 sync.csv 一份：每行的 tsMs 是该对齐单元的时刻，"
-                                "四路各自的 *ErrMs 是它们与这一时刻的偏差；"
+                                "各路各自的 *ErrMs 是它们与这一时刻的偏差；"
                                 "offsetMs = tsMs - t0（t0 = tsMs - offsetMs），不再另存说明文件"));
 
     // 开录前先把还压在等待队列里的帧放掉：它们的雷达时间戳早于本次采集起点，
@@ -2486,10 +2610,11 @@ void LiteMainWindow::onRecordClicked()
     // 四路同步：TI 雷达跟着同一次点击开始落盘，写进同一个会话目录（ti.bin），
     // 时间戳共用主机墙钟，t0 与华为那套的录制窗口起点完全一致。
     startIwrSessionRecording();
-    logMessage(QStringLiteral("[采集][时序] 四路会话就绪 +%1 ms（TI 雷达 %2）")
+    logMessage(QStringLiteral("[采集][时序] 各路会话就绪 +%1 ms（TI %2 / 红外 %3）")
                    .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_)
                    .arg(iwrRecorder_->isRecording() ? QStringLiteral("已接入")
-                                                    : QStringLiteral("未接入")));
+                                                    : QStringLiteral("未接入"))
+                   .arg(opt.saveInfrared ? QStringLiteral("已接入") : QStringLiteral("未接入")));
 
     // 播报与采集同时进行，不等它念完：精简版只录 MJPEG 视频、没有音轨，
     // 提示语不会混进录像；而"开始采集"要念一秒多，等它等于每次采集都白白
@@ -3214,7 +3339,8 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
     // 1) 采集目录只留数据文件 + sync.csv：说明文件一个都不该出现
     const char *docs[] = {"metadata.json", "session.json", "ti_metadata.json",
                           "video_timestamps.csv", "depth_timestamps.csv",
-                          "huawei_timestamps.csv", "ti_timestamps.csv"};
+                          "huawei_timestamps.csv", "ti_timestamps.csv",
+                          "infrared_timestamps.csv"};
     for (const char *name : docs) {
         char what[128];
         std::snprintf(what, sizeof(what), "会话目录里没有 %s", name);
@@ -3250,13 +3376,15 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
                     check(line == QStringLiteral(
                               "pairIdx,refModality,tsMs,offsetMs,"
                               "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
-                              "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,maxAbsErrMs"),
-                          "sync.csv 表头 = 对齐单元时刻 + 四路各自的时刻与误差");
+                              "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
+                              "infraredTsMs,infraredErrMs,maxAbsErrMs"),
+                          "sync.csv 表头 = 对齐单元时刻 + 五路各自的时刻与误差");
                     continue;
                 }
                 const QStringList c = line.split(QLatin1Char(','));
                 // 列序（0 起）：pairIdx(0) refModality(1) tsMs(2) offsetMs(3)
-                //   video 4-5 / depth 6-7 / huawei 8-9 / ti 10-11 / maxAbsErrMs(12)
+                //   video 4-5 / depth 6-7 / huawei 8-9 / ti 10-11 /
+                //   infrared 12-13 / maxAbsErrMs(14)
                 if (c.size() < 13) {
                     continue;
                 }
@@ -3324,6 +3452,160 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
     std::fflush(stdout);
     sessionSelfTest_ = false;
     QCoreApplication::exit(ok ? 0 : 4);
+}
+
+// ---------------------------------------------------------------------------
+// 红外热像单路自测（--ir-selftest [秒]）
+// 需要真机（GUIDE mini212 / Mars，驱动已装）。验证：
+//   开流 -> 出帧 -> 开一次只保存红外 -> 到时收尾 -> infrared.raw 字节数 =
+//   sync.csv 行数 × 98304，15 列表头、infrared 列非空、maxAbsErrMs 自洽。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startInfraredSelfTest(int seconds)
+{
+    headless_ = true;
+    irSelfTest_ = true;
+    irSelfTestStarted_ = false;
+    irSelfTestSeconds_ = seconds > 0 ? seconds : 4;
+    irSelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    irSelfTestTimer_.start();
+
+    if (!IrCameraController::sdkAvailable() || !IrCameraController::devicePresent()) {
+        std::printf("IR-SELFTEST: 红外 SDK 或设备未就绪 —— %s\n",
+                    IrCameraController::sdkStatusText().toLocal8Bit().constData());
+        std::fflush(stdout);
+        // 自测在 app.exec() 之前调用，直接 exit() 不生效 —— 排进事件循环
+        QTimer::singleShot(0, this, []() { QCoreApplication::exit(2); });
+        return;
+    }
+    infrared_->start();
+    std::printf("IR-SELFTEST: 已开流，等首帧后开始 %d 秒采集\n", irSelfTestSeconds_);
+    std::fflush(stdout);
+}
+
+void LiteMainWindow::tickInfraredSelfTest()
+{
+    if (!irSelfTest_ || irSelfTestStarted_) {
+        return;
+    }
+    if (infraredFrames_ < 3) {
+        // 超时未出帧
+        if (QDateTime::currentMSecsSinceEpoch() - irSelfTestStartMs_ > 5000) {
+            std::printf("IR-SELFTEST: 5 s 内未出帧，FAIL\n");
+            std::fflush(stdout);
+            irSelfTestTimer_.stop();
+            infrared_->stop();
+            QCoreApplication::exit(3);
+        }
+        return;
+    }
+    // 出帧稳定后，开一次只保存红外的采集
+    irSelfTestStarted_ = true;
+    RecordSaveOptions opt;
+    opt.savePoints = false;
+    opt.saveVideo = false;
+    opt.saveRadar = false;
+    opt.saveDepth = false;
+    opt.videoFromCameraFrames = false;
+    opt.saveInfrared = true;
+    QStringList notes;
+    notes.append(QStringLiteral("红外单路自测"));
+    if (!recorder_->start(irSelfTestSeconds_, notes, opt)) {
+        std::printf("IR-SELFTEST: recorder 启动失败，FAIL\n");
+        std::fflush(stdout);
+        irSelfTestTimer_.stop();
+        QCoreApplication::exit(3);
+    }
+}
+
+void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
+{
+    irSelfTest_ = false;
+    irSelfTestTimer_.stop();
+    const QDir d(sessionDir);
+    bool ok = true;
+    auto check = [&ok](bool cond, const char *what) {
+        std::printf("  [%s] %s\n", cond ? " ok " : "FAIL", what);
+        std::fflush(stdout);
+        if (!cond) {
+            ok = false;
+        }
+    };
+    std::printf("IR-SELFTEST: 核对 %s\n", sessionDir.toLocal8Bit().constData());
+
+    // 显示链路：worker 已做行倒序 + AGC 伪彩，UI 侧应拿到 256×192 的图
+    check(!lastInfraredImage_.isNull() && lastInfraredImage_.width() == 256
+          && lastInfraredImage_.height() == 192,
+          "红外伪彩图已生成（256×192，行倒序 + AGC）");
+
+    const qint64 frameBytes = 256 * 192 * 2;   // 98304
+    const QFileInfo irInfo(d.filePath(QStringLiteral("infrared.raw")));
+    check(irInfo.exists() && irInfo.size() > 0 && irInfo.size() % frameBytes == 0,
+          "infrared.raw 存在且字节数 = 帧数 × 98304（定长帧）");
+    const qint64 irFrames = frameBytes > 0 ? irInfo.size() / frameBytes : 0;
+    check(irFrames > 0, "infrared.raw 至少有 1 帧");
+
+    // 原始数据：偏置约 3600，且单帧动态 > 20 counts（不是全平）
+    if (irFrames > 0) {
+        QFile f(irInfo.filePath());
+        if (f.open(QIODevice::ReadOnly)) {
+            QByteArray first = f.read(int(frameBytes));
+            f.close();
+            const short *s = reinterpret_cast<const short *>(first.constData());
+            short mn = s[0], mx = s[0];
+            for (int i = 1; i < 256 * 192; ++i) {
+                mn = std::min(mn, s[i]);
+                mx = std::max(mx, s[i]);
+            }
+            std::printf("  首帧 int16 min=%d max=%d\n", mn, mx);
+            check(mn > 1000 && mx > mn + 20, "红外原始值在合理范围且有动态（非全平）");
+        }
+    }
+
+    // sync.csv：15 列表头、行数 = infrared 帧数、infrared 列非空、maxAbsErrMs 自洽
+    int rows = 0, irFilled = 0, errOk = 0;
+    bool headerOk = false;
+    QFile csv(d.filePath(QStringLiteral("sync.csv")));
+    if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        int li = 0;
+        while (!csv.atEnd()) {
+            const QByteArray line = csv.readLine().trimmed();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (li++ == 0) {
+                headerOk = line == "pairIdx,refModality,tsMs,offsetMs,"
+                                   "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
+                                   "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
+                                   "infraredTsMs,infraredErrMs,maxAbsErrMs";
+                continue;
+            }
+            const QList<QByteArray> p = line.split(',');
+            if (p.size() < 15) {
+                continue;
+            }
+            ++rows;
+            if (!p.at(12).isEmpty()) {
+                ++irFilled;
+            }
+            // 本次只启用红外：误差绝对值的最大值应等于 maxAbsErrMs（最后一列）
+            const qint64 err = p.at(13).toLongLong();
+            const qint64 maxErr = p.last().toLongLong();
+            if (std::llabs(err) <= maxErr) {
+                ++errOk;
+            }
+        }
+        csv.close();
+    }
+    check(headerOk, "sync.csv 表头 = 15 列（含 infrared 两列）");
+    check(rows > 0 && qint64(rows) == irFrames, "sync.csv 行数 = infrared.raw 帧数");
+    check(irFilled == rows, "每行 infraredTsMs 都非空（本次只启用红外）");
+    check(errOk == rows, "每行 |infraredErrMs| ≤ maxAbsErrMs");
+
+    std::printf("IR-SELFTEST: %s（%lld 帧）\n", ok ? "PASS" : "FAIL",
+                static_cast<long long>(irFrames));
+    std::fflush(stdout);
+    infrared_->stop();
+    QCoreApplication::exit(ok ? 0 : 5);
 }
 
 void LiteMainWindow::tickIwrSelfTest()

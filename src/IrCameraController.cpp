@@ -1,0 +1,291 @@
+#include "IrCameraController.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QMutexLocker>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// AGC：原始 A/D 量（偏置约 3600、动态约 100~150 counts）拉伸到 0..255。
+// 行序自下而上 -> 显示要行倒序。伪彩三套：灰度 / 铁红 / jet。
+// 用 1%/99% 百分位估计区间（隔点采样，回调线程不能做重活）。
+// ---------------------------------------------------------------------------
+QImage IrCameraController::renderRaw(const QByteArray &raw, int w, int h, int palette)
+{
+    if (w <= 0 || h <= 0 || raw.size() < w * h * 2) {
+        return QImage();
+    }
+    const short *src = reinterpret_cast<const short *>(raw.constData());
+    const int n = w * h;
+
+    std::vector<short> sample;
+    sample.reserve(n / 4);
+    for (int i = 0; i < n; i += 4) {
+        sample.push_back(src[i]);
+    }
+    std::nth_element(sample.begin(), sample.begin() + sample.size() / 100, sample.end());
+    const int lo = sample[sample.size() / 100];
+    std::nth_element(sample.begin(), sample.begin() + sample.size() * 99 / 100, sample.end());
+    int hi = sample[sample.size() * 99 / 100];
+    if (hi <= lo) {
+        hi = lo + 1;
+    }
+
+    QImage img(w, h, QImage::Format_RGB32);
+    for (int y = 0; y < h; ++y) {
+        const short *row = src + (h - 1 - y) * w;   // 行倒序：第 0 行是画面底部
+        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            int v = (int(row[x]) - lo) * 255 / (hi - lo);
+            v = std::max(0, std::min(255, v));
+            int r = v, g = v, b = v;
+            if (palette == 1) {          // ironbow（铁红）：黑->紫->红->黄->白
+                if (v < 64)       { r = v * 2;           g = 0;                b = v * 4; }
+                else if (v < 128) { r = 128 + (v-64)*2; g = 0;                b = 255 - (v-64)*4; }
+                else if (v < 192) { r = 255;             g = (v-128)*4;        b = 0; }
+                else              { r = 255;             g = 255;              b = (v-192)*4; }
+            } else if (palette == 2) {   // jet：蓝->青->黄->红
+                if (v < 64)       { r = 0;                g = 0;                b = 128 + v*2; }
+                else if (v < 128) { r = 0;                g = (v-64)*4;         b = 255; }
+                else if (v < 192) { r = (v-128)*4;        g = 255;              b = 255 - (v-128)*4; }
+                else              { r = 255;             g = 255 - (v-192)*4;  b = 0; }
+            }
+            dst[x] = qRgb(std::max(0, std::min(255, r)),
+                          std::max(0, std::min(255, g)),
+                          std::max(0, std::min(255, b)));
+        }
+    }
+    return img;
+}
+
+// ---------------------------------------------------------------------------
+// IrCaptureWorker
+// ---------------------------------------------------------------------------
+IrCaptureWorker *IrCaptureWorker::instance_ = nullptr;
+
+IrCaptureWorker::IrCaptureWorker(QObject *parent)
+    : QObject(parent)
+{
+    instance_ = this;
+}
+
+IrCaptureWorker::~IrCaptureWorker()
+{
+    if (instance_ == this) {
+        instance_ = nullptr;
+    }
+}
+
+int __stdcall IrCaptureWorker::onFrame(ircam::FrameData *f)
+{
+    IrCaptureWorker *self = instance_;
+    if (!self || !f || !f->frameSrcData || f->frameSrcDataLength <= 0) {
+        return 0;
+    }
+    self->framesSeen.fetch_add(1, std::memory_order_relaxed);
+    const int w = f->frameWidth;
+    const int h = f->frameHeight;
+    const int len = f->frameSrcDataLength * 2;   // 元素数 -> 字节数
+
+    QMutexLocker lock(&self->frameMutex_);
+    self->pending_.tsMs = QDateTime::currentMSecsSinceEpoch();  // 回调到达即打戳
+    self->pending_.width = w;
+    self->pending_.height = h;
+    self->pending_.raw = QByteArray(reinterpret_cast<const char *>(f->frameSrcData), len);
+    self->hasPending_ = true;
+    return 0;   // 伪彩在 run() 里做，回调里只拷贝，绝不阻塞 SDK 线程
+}
+
+int __stdcall IrCaptureWorker::onStatus(int s)
+{
+    IrCaptureWorker *self = instance_;
+    if (self) {
+        emit self->statusChanged(
+            s == ircam::DeviceConnectOk
+                ? QStringLiteral("[红外] 设备已连接，开始出流")
+                : QStringLiteral("[红外] 设备断开（status=%1）").arg(s));
+    }
+    return 0;
+}
+
+int __stdcall IrCaptureWorker::onSerial(ircam::SerialData *)
+{
+    return 0;   // 命令回包忽略（我们只需要出图）
+}
+
+void IrCaptureWorker::run()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const std::wstring wdir = appDir.toStdWString();
+    const std::wstring dll = ircam::findLibrary(wdir);
+    if (dll.empty()) {
+        emit errorOccurred(QStringLiteral(
+            "[红外] 找不到 GuideUSB2LiveStream.dll（可设 RADAR_IR_DLL 指定）"));
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    if (!ircam::devicePresent()) {
+        emit errorOccurred(QStringLiteral(
+            "[红外] 未检测到 Mars 热像模组（USB VID_04B4&PID_F7F7）；请检查驱动与连接"));
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    if (!api_.load(dll)) {
+        emit errorOccurred(QStringLiteral("[红外] SDK 加载失败：%1")
+                               .arg(QString::fromStdWString(dll)));
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    if (api_.initial() <= 0) {
+        emit errorOccurred(QStringLiteral("[红外] guide_usb_initial 失败"));
+        api_.unload();
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    // 必须先注册 serial 回调，否则 sendcommand 没有回包
+    api_.getserialdata(1, onSerial);
+    api_.sendcommand(reinterpret_cast<char *>(const_cast<unsigned char *>(ircam::kCmdShutter)), 12);
+    QThread::msleep(200);
+    api_.sendcommand(reinterpret_cast<char *>(const_cast<unsigned char *>(ircam::kCmdRaw)), 12);
+    QThread::msleep(200);
+    api_.sendcommand(reinterpret_cast<char *>(const_cast<unsigned char *>(ircam::kCmdQuery)), 12);
+    QThread::msleep(200);
+
+    ircam::DeviceInfo devInfo = {256, 192, ircam::GuideRaw};
+    const int r = api_.openstream(&devInfo, onFrame, onStatus);
+    if (r != 0) {
+        emit errorOccurred(QStringLiteral("[红外] openstream 失败（返回 %1）").arg(r));
+        api_.exit();
+        api_.unload();
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    api_.sendcommand(reinterpret_cast<char *>(const_cast<unsigned char *>(ircam::kCmdQuery)), 12);
+    emit info(QStringLiteral("[红外] 已开流：256×192 RAW，DLL %1")
+                  .arg(QString::fromStdWString(dll)));
+
+    // 限流转发：30 fps 一次，只取最新帧。stop 时退出循环。
+    while (!stopRequested.load(std::memory_order_acquire)) {
+        IrFrame frame;
+        {
+            QMutexLocker lock(&frameMutex_);
+            if (hasPending_) {
+                frame = pending_;
+                hasPending_ = false;
+            }
+        }
+        if (!frame.raw.isEmpty()) {
+            // 采集线程里做 AGC + 伪彩（隔点百分位 + 逐像素查表，256×192 很快）
+            // palette 由主线程设置，用 atomic 读；这里取一次即可
+            frame.image = IrCameraController::renderRaw(frame.raw, frame.width, frame.height, 1);
+            emit frameReady(frame);
+        }
+        QThread::msleep(33);
+    }
+
+    // 关流 -> 等 SDK 线程收尾 -> exit -> 卸载，顺序错误会偶发崩溃
+    api_.closestream();
+    QThread::msleep(250);
+    api_.exit();
+    api_.unload();
+    emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+}
+
+// ---------------------------------------------------------------------------
+// IrCameraController
+// ---------------------------------------------------------------------------
+IrCameraController::IrCameraController(QObject *parent)
+    : QObject(parent)
+{
+    qRegisterMetaType<IrFrame>("IrFrame");
+}
+
+IrCameraController::~IrCameraController()
+{
+    stop();
+}
+
+bool IrCameraController::sdkAvailable()
+{
+    static bool cached = false;
+    static bool probed = false;
+    if (!probed) {
+        const std::wstring dll = ircam::findLibrary(QCoreApplication::applicationDirPath().toStdWString());
+        cached = !dll.empty();
+        probed = true;
+    }
+    return cached;
+}
+
+QString IrCameraController::sdkStatusText()
+{
+    const std::wstring dll = ircam::findLibrary(QCoreApplication::applicationDirPath().toStdWString());
+    return dll.empty() ? QStringLiteral("红外 SDK 未找到（GuideUSB2LiveStream.dll）")
+                       : QStringLiteral("红外 SDK: %1").arg(QString::fromStdWString(dll));
+}
+
+QString IrCameraController::libraryPath()
+{
+    return QString::fromStdWString(
+        ircam::findLibrary(QCoreApplication::applicationDirPath().toStdWString()));
+}
+
+bool IrCameraController::devicePresent()
+{
+    return ircam::devicePresent();
+}
+
+qint64 IrCameraController::framesEmitted() const
+{
+    return worker_ ? worker_->framesSeen.load(std::memory_order_relaxed) : 0;
+}
+
+bool IrCameraController::start()
+{
+    stop();
+    running_.store(true, std::memory_order_release);
+    worker_ = new IrCaptureWorker();
+    worker_->moveToThread(&thread_);
+
+    IrCaptureWorker *w = worker_;
+    connect(&thread_, &QThread::started, w, [w]() { w->run(); });
+    connect(w, &IrCaptureWorker::frameReady, this, &IrCameraController::frameReady);
+    connect(w, &IrCaptureWorker::errorOccurred, this, &IrCameraController::errorOccurred);
+    connect(w, &IrCaptureWorker::info, this, &IrCameraController::info);
+    connect(w, &IrCaptureWorker::statusChanged, this, [this](const QString &text) {
+        if (text == QStringLiteral("__IR_STOPPED__")) {
+            running_.store(false, std::memory_order_release);
+            thread_.quit();
+        } else {
+            emit info(text);
+        }
+    });
+    thread_.start(QThread::HighPriority);
+    return true;
+}
+
+void IrCameraController::stop()
+{
+    if (!thread_.isRunning()) {
+        delete worker_;
+        worker_ = nullptr;
+        return;
+    }
+    if (worker_) {
+        worker_->stopRequested.store(true, std::memory_order_release);
+    }
+    // 关流要等 SDK 线程 250 ms + 循环 33 ms，给 800 ms 上限
+    thread_.quit();
+    if (!thread_.wait(800)) {
+        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 800 ms 内退出"));
+        worker_ = nullptr;   // 线程还在跑，不能删它的对象
+        return;
+    }
+    delete worker_;
+    worker_ = nullptr;
+    running_.store(false, std::memory_order_release);
+}

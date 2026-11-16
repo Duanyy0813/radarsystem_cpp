@@ -8,9 +8,9 @@
 
 #include "PointCloudTypes.h"
 
-// 四路帧的「对齐后才落盘」引擎（纯内存，无 IO，单线程使用）。
+// 五路帧的「对齐后才落盘」引擎（纯内存，无 IO，单线程使用）。
 //
-// 语义：落盘只保留对齐后的结果 —— 一个对齐单元 = 四路各一帧，时刻取基准模态
+// 语义：落盘只保留对齐后的结果 —— 一个对齐单元 = 各启用路各一帧，时刻取基准模态
 // 那一帧的采集时刻。没配上的帧直接丢弃，所以四路数据文件的帧数严格相等，
 // 第 i 帧就是第 i 个对齐单元，不需要再查任何索引表。
 //
@@ -30,7 +30,7 @@
 class SessionAligner
 {
 public:
-    enum Channel { Video = 0, Depth = 1, Huawei = 2, Ti = 3, ChannelCount = 4 };
+    enum Channel { Video = 0, Depth = 1, Huawei = 2, Ti = 3, Infrared = 4, ChannelCount = 5 };
 
     // 一路的一帧。data 的具体含义按通道不同：视频=JPEG 字节流、深度=uint16
     // 小端像素、华为=整帧串口字节、TI=整帧 ADC。其余字段是落盘/统计要用的元信息。
@@ -57,6 +57,8 @@ public:
         // TI
         int dcaPackets = 0;
         bool gapFilled = false;
+
+        // 红外：raw 用 data（int16 小端 256*192*2），width/height 记尺寸
     };
 
     // 一个对齐单元：四路各一帧（未启用的通道 data 为空）+ 各自的时刻误差
@@ -64,7 +66,7 @@ public:
     {
         qint64 refTsMs = 0;                          // 对齐单元时刻 = 锚帧时刻
         Frame frames[ChannelCount];
-        qint64 errMs[ChannelCount] = {0, 0, 0, 0};   // 该路时刻 - 锚时刻（正=更晚）
+        qint64 errMs[ChannelCount] = {0, 0, 0, 0, 0};   // 该路时刻 - 锚时刻（正=更晚）
         qint64 maxAbsErrMs = 0;
         QStringList warnChannels;   // 超容差的通道（非空 = 这一组不该写盘）
     };
@@ -113,10 +115,10 @@ private:
     Emit emit_;
 
     QVector<Frame> q_[ChannelCount];   // 各路待配对队列（按到达顺序 = ts 升序）
-    bool enabled_[ChannelCount] = {false, false, false, false};
+    bool enabled_[ChannelCount] = {false, false, false, false, false};
     QVector<qint64> samples_[ChannelCount]; // 最近若干帧间隔，取中位数当周期
-    double period_[ChannelCount] = {0, 0, 0, 0};
-    qint64 lastTs_[ChannelCount] = {0, 0, 0, 0};
+    double period_[ChannelCount] = {0, 0, 0, 0, 0};
+    qint64 lastTs_[ChannelCount] = {0, 0, 0, 0, 0};
 
     Channel anchor_ = ChannelCount;
     bool haveRef_ = false;
@@ -125,8 +127,8 @@ private:
 
     qint64 latestSeenTs_ = 0;   // 四路里最新收到的时刻，用来判断「等太久了」
 
-    int pushed_[ChannelCount] = {0, 0, 0, 0};
-    int dropped_[ChannelCount] = {0, 0, 0, 0};
+    int pushed_[ChannelCount] = {0, 0, 0, 0, 0};
+    int dropped_[ChannelCount] = {0, 0, 0, 0, 0};
     int emitted_ = 0;
     int droppedGroups_ = 0;
     int anchorSwitches_ = 0;

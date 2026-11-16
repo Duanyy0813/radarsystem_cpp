@@ -79,6 +79,13 @@ int main(int argc, char *argv[])
         const int seconds = (selfTestIdx + 2 < args.size()) ? args.at(selfTestIdx + 2).toInt() : 3;
         window.startSelfTest(args.at(selfTestIdx + 1), seconds > 0 ? seconds : 3);
     } else {
+        // 红外单路自测：--ir-selftest [秒数]，需要 GUIDE mini212 / Mars 真机。
+        // 开流出帧 -> 录 infrared.raw -> 核对字节数/帧数/sync.csv 15 列表头。
+        const int irIdx = args.indexOf(QStringLiteral("--ir-selftest"));
+        if (irIdx >= 0) {
+            const int seconds = (irIdx + 1 < args.size()) ? args.at(irIdx + 1).toInt() : 4;
+            window.startInfraredSelfTest(seconds > 0 ? seconds : 4);
+        }
         // 真机自测：--rs-selftest [秒数]，需要插着 RealSense，验证 RGB + 深度
         // 两路出图，video.avi 帧号与 depth.raw 帧号、sync.csv 行号严格一一对应。
         const int rsIdx = args.indexOf(QStringLiteral("--rs-selftest"));

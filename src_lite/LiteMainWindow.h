@@ -10,6 +10,7 @@
 #include <QImage>
 
 #include "CommandSequencer.h"
+#include "IrCameraController.h"
 #include "RadarParser.h"
 #include "RealSenseController.h"
 #include "SerialManager.h"
@@ -98,6 +99,9 @@ public:
     // stallMs > 0 时在采集中途故意把主线程卡住这么久（模拟弹框/重绘/切分辨率），
     // 用来验证"界面卡顿不影响三路采集"——TI 那一路的帧间隔应当纹丝不动。
     void startSessionSelfTest(int seconds, int stallMs = 0);
+    // 红外单路自测（--ir-selftest <秒>）：需要 Mars 真机，开流出帧后录 infrared.raw，
+    // 核对字节数/帧数与 sync.csv 15 列表头，然后退出。
+    void startInfraredSelfTest(int seconds);
 
 private slots:
     void refreshPorts();
@@ -206,6 +210,21 @@ private:
     RdWorker *rdWorker_ = nullptr;
     QThread rdThread_;
 
+    // ---- 红外热像（GUIDE mini212 / Mars，独立第五路）----
+    // 动态加载 SDK；回调线程 memcpy 原始 int16 + 打戳，UI 只显示最新帧。
+    IrCameraController *infrared_ = nullptr;
+    QLabel *infraredLabel_ = nullptr;
+    QImage lastInfraredImage_;
+    qint64 infraredFrames_ = 0;     // UI 侧收到的红外帧数（状态栏/自测）
+    bool irSelfTest_ = false;       // --ir-selftest：收尾后校验并退出
+    bool irSelfTestStarted_ = false;  // 采集是否已开起来
+    int irSelfTestSeconds_ = 4;
+    qint64 irSelfTestStartMs_ = 0;
+    QTimer irSelfTestTimer_;
+    void tickInfraredSelfTest();
+    void onInfraredStartClicked();
+    void verifyInfraredSelfTest(const QString &sessionDir);
+
     // ---- 摄像头 / RealSense ----
     CameraSyncController *cameraSync_ = nullptr;
     RealSenseController *realSense_ = nullptr;
@@ -298,6 +317,10 @@ private:
     QPushButton *cameraRefreshButton_ = nullptr;
     QPushButton *cameraButton_ = nullptr;
     QLabel *cameraStatusLabel_ = nullptr;
+
+    QPushButton *infraredButton_ = nullptr;
+    QLabel *infraredStatusLabel_ = nullptr;
+    QCheckBox *saveInfraredCheck_ = nullptr;
 
     QCheckBox *saveVideoCheck_ = nullptr;
     QCheckBox *saveRadarCheck_ = nullptr;

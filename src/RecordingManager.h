@@ -100,6 +100,8 @@ struct RecordSaveOptions
     bool videoFromCameraFrames = false;
     // RealSense 深度原始序列（depth.raw）。只有外部视频源真正有深度帧时才有内容。
     bool saveDepth = false;
+    // 红外热像原始序列（infrared.raw，int16 小端 256×192/帧）。独立于相机/深度。
+    bool saveInfrared = false;
 };
 
 // 写线程的一次性配置。参数多了用一个结构传，免得位置参数越排越长。
@@ -111,6 +113,7 @@ struct RecordWriterConfig
     bool saveVideo = false;
     bool saveRadar = false;
     bool saveDepth = false;
+    bool saveInfrared = false;
     bool videoFromCameraFrames = false;
     QJsonObject tiParams;           // 空 = 本次没有 TI 那一路
 };
@@ -144,6 +147,8 @@ public slots:
     void appendRaw(const QByteArray &data);
     // TI 整帧 ADC。由 Iwr6843Recorder 在会话模式下转发过来（它自己不再写文件）。
     void saveTiFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
+    // 红外热像整帧（int16 小端原始 A/D）。进红外通道参与配对。
+    void saveInfraredFrame(qint64 tsMs, const QByteArray &raw, int width, int height);
     // 收尾：flush 对齐引擎（把还能凑出的组写完）、关所有文件、写 metadata。
     void finish(const QJsonObject &meta);
 
@@ -167,6 +172,7 @@ private:
     QFile pointsJsonl_;
     QFile depthFile_;    // depth.raw：uint16 小端、行主序、逐帧连续追加
     QFile tiFile_;       // ti.bin：TI 原始 ADC 整帧连续追加
+    QFile infraredFile_; // infrared.raw：int16 小端、行主序、逐帧连续追加
     QFile syncCsv_;      // sync.csv：对齐结果时间戳（唯一的时间记录）
     MjpegAviWriter video_;
 
@@ -195,6 +201,11 @@ private:
     qint64 tiFirstTsMs_ = 0;
     qint64 tiLastTsMs_ = 0;
 
+    // 红外统计
+    qint64 infraredBytes_ = 0;
+    int infraredWidth_ = 0;
+    int infraredHeight_ = 0;
+
     int huaweiFrames_ = 0;    // 写进 huawei.dat 的帧数
     qint64 huaweiBytes_ = 0;
 };
@@ -208,7 +219,8 @@ private:
 //   depth.raw              ② RealSense 深度（uint16 小端，逐帧连续）
 //   huawei.dat             ③ 华为雷达串口整帧字节（帧边界对齐，可回放）
 //   ti.bin                 ④ TI IWR6843 原始 ADC 整帧
-//   sync.csv               对齐结果时间戳：一行 = 一个对齐单元，四路各自的时刻与误差
+//   infrared.raw           ⑤ 红外热像 int16 小端原始 A/D 整帧（256×192）
+//   sync.csv               对齐结果时间戳：一行 = 一个对齐单元，各路各自的时刻与误差
 //   采集目录里只有上述数据文件 + sync.csv，不再写任何说明性文件（metadata
 //   / session / ti_metadata 等）。t0 由每行 tsMs - offsetMs 反推。
 //   points.jsonl           点云（一行 = 一帧的点云，点云版才有；跟着对齐单元走）
@@ -275,6 +287,8 @@ public slots:
     // TI 整帧 ADC。Iwr6843Recorder 在会话模式下直接转发到这里（任意线程可调），
     // 和另外三路进同一个写线程参与配对。
     void onTiFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
+    // 红外热像整帧（任意线程可调，帧从 SDK 回调线程经 UI 转发到这里）。
+    void onInfraredFrame(qint64 tsMs, const QByteArray &raw, int width, int height);
     // 本次采集有没有 TI 那一路（由 startIwrSessionRecording 在 start 之后告知）
     void setTiParams(const QJsonObject &params) { tiParams_ = params; }
     bool tiEnabled() const { return !tiParams_.isEmpty(); }
@@ -295,6 +309,7 @@ signals:
     void depthFrameReady(qint64 rgbTsMs, qint64 depthTsMs, int width, int height,
                          double depthScale, const QByteArray &z16);
     void tiFrameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
+    void infraredFrameReady(qint64 tsMs, const QByteArray &raw, int width, int height);
     void rawBytesReady(const QByteArray &data);   // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 

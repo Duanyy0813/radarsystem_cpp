@@ -248,12 +248,16 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
     tiGapFrames_ = 0;
     tiFirstTsMs_ = 0;
     tiLastTsMs_ = 0;
+    infraredBytes_ = 0;
+    infraredWidth_ = 0;
+    infraredHeight_ = 0;
 
     video_.close(); // 上一次采集残留（正常为已关闭状态）
     rawFile_.close();
     pointsJsonl_.close();
     depthFile_.close();
     tiFile_.close();
+    infraredFile_.close();
     syncCsv_.close();
 
     const QDir dir(cfg_.dirPath);
@@ -270,6 +274,7 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
     align_.enable(SessionAligner::Depth, cfg_.saveDepth);
     align_.enable(SessionAligner::Huawei, cfg_.saveRadar || cfg_.savePoints);
     align_.enable(SessionAligner::Ti, !cfg_.tiParams.isEmpty());
+    align_.enable(SessionAligner::Infrared, cfg_.saveInfrared);
 
     // 串口原始字节：整个采集窗口内先按帧切好，完整帧只进待配对队列，不直接落盘。
     // 录制起止几乎必然落在某帧传输中途，那一帧的头/尾字节在窗口外，切出来是残帧。
@@ -320,7 +325,8 @@ void RecordingWriter::openSyncCsv()
     // 未启用的通道两列同时留空（留空 ≠ 0，避免被读成"第 0 毫秒"）。
     syncCsv_.write("pairIdx,refModality,tsMs,offsetMs,"
                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
-                   "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,maxAbsErrMs\n");
+                   "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
+                   "infraredTsMs,infraredErrMs,maxAbsErrMs\n");
     syncHeaderWritten_ = true;
 }
 
@@ -331,7 +337,7 @@ void RecordingWriter::writeSyncRow(const SessionAligner::Group &g)
     }
     static const SessionAligner::Channel kOrder[] = {
         SessionAligner::Video, SessionAligner::Depth,
-        SessionAligner::Huawei, SessionAligner::Ti};
+        SessionAligner::Huawei, SessionAligner::Ti, SessionAligner::Infrared};
     QStringList row;
     row << QString::number(groupsSaved_)
         << QString::fromLatin1(SessionAligner::channelName(align_.anchor()))
@@ -461,7 +467,31 @@ void RecordingWriter::commitGroup(const SessionAligner::Group &g)
         }
     }
 
-    // ⑥ 对齐结果时间戳：整个会话唯一的逐帧时间记录
+    // ⑥ 红外热像：int16 小端原始 A/D 整帧连续追加，第 i 帧 = i × w × h × 2
+    if (cfg_.saveInfrared) {
+        const SessionAligner::Frame &ir = g.frames[SessionAligner::Infrared];
+        if (!ir.data.isEmpty()) {
+            if (!infraredFile_.isOpen()) {
+                infraredFile_.setFileName(dir.filePath(QStringLiteral("infrared.raw")));
+                if (!infraredFile_.open(QIODevice::WriteOnly)) {
+                    emit ioError(QStringLiteral("无法创建 infrared.raw: %1")
+                                     .arg(infraredFile_.errorString()));
+                }
+            }
+            if (infraredFile_.isOpen()
+                && infraredFile_.write(ir.data) == ir.data.size()) {
+                infraredBytes_ += ir.data.size();
+                infraredWidth_ = ir.width;
+                infraredHeight_ = ir.height;
+                // 256×192×2 = 96 KB/帧，对齐后按最慢路抽稀；每 4 MB flush 一次
+                if ((infraredBytes_ >> 22) != ((infraredBytes_ - ir.data.size()) >> 22)) {
+                    infraredFile_.flush();
+                }
+            }
+        }
+    }
+
+    // ⑦ 对齐结果时间戳：整个会话唯一的逐帧时间记录
     openSyncCsv();
     writeSyncRow(g);
     ++groupsSaved_;
@@ -578,6 +608,20 @@ void RecordingWriter::saveTiFrame(const QByteArray &frame, qint64 tsMs,
     align_.push(SessionAligner::Ti, f);
 }
 
+void RecordingWriter::saveInfraredFrame(qint64 tsMs, const QByteArray &raw,
+                                        int width, int height)
+{
+    if (!cfg_.saveInfrared || raw.isEmpty()) {
+        return;
+    }
+    SessionAligner::Frame f;
+    f.tsMs = tsMs;
+    f.data = raw;
+    f.width = width;
+    f.height = height;
+    align_.push(SessionAligner::Infrared, f);
+}
+
 void RecordingWriter::closeAll()
 {
     if (rawFile_.isOpen()) {
@@ -592,6 +636,10 @@ void RecordingWriter::closeAll()
     if (tiFile_.isOpen()) {
         tiFile_.flush();
         tiFile_.close();
+    }
+    if (infraredFile_.isOpen()) {
+        infraredFile_.flush();
+        infraredFile_.close();
     }
     if (syncCsv_.isOpen()) {
         syncCsv_.flush();
@@ -613,13 +661,14 @@ void RecordingWriter::finish(const QJsonObject &meta)
     // 采集目录只留数据文件 + sync.csv：不再写 metadata.json / ti_metadata.json。
     // 运行统计仍经 qInfo 进日志（日志在 exe 目录，不混进采集产物）。
     qInfo().noquote() << QStringLiteral("[采集] 收尾目录=%1 对齐单元=%2 huawei=%3帧/%4B "
-                                        "depth=%5B ti=%6B")
+                                        "depth=%5B ti=%6B infrared=%7B")
                              .arg(cfg_.dirPath)
                              .arg(groupsSaved_)
                              .arg(huaweiFrames_)
                              .arg(huaweiBytes_)
                              .arg(depthBytes_)
-                             .arg(tiBytes_);
+                             .arg(tiBytes_)
+                             .arg(infraredBytes_);
     emit finished(cfg_.dirPath, groupsSaved_);
 }
 
@@ -681,8 +730,9 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     }
     // 四路全关就没东西可存。TI 那一路也算：会话模式下它由写线程统一起停，
     // 可以单独成为一次采集（四路自测就是这么跑的）。
-    if (!options.saveVideo && !options.saveRadar && !options.saveDepth && tiParams_.isEmpty()) {
-        emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频、深度或雷达数据"));
+    if (!options.saveVideo && !options.saveRadar && !options.saveDepth
+        && !options.saveInfrared && tiParams_.isEmpty()) {
+        emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频、深度、红外或雷达数据"));
         return false;
     }
 
@@ -723,6 +773,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     // 往返和回滚，代价远大于把 8 MB/s 的 TI 挪过来
     connect(this, &RecordingManager::tiFrameReady,
             writer_, &RecordingWriter::saveTiFrame, Qt::QueuedConnection);
+    connect(this, &RecordingManager::infraredFrameReady,
+            writer_, &RecordingWriter::saveInfraredFrame, Qt::QueuedConnection);
     connect(this, &RecordingManager::writerFinishRequested,
             writer_, &RecordingWriter::finish, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::finished,
@@ -748,6 +800,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     wcfg.saveVideo = options_.saveVideo;
     wcfg.saveRadar = options_.saveRadar;
     wcfg.saveDepth = options_.saveDepth;
+    wcfg.saveInfrared = options_.saveInfrared;
     wcfg.videoFromCameraFrames = options_.videoFromCameraFrames;
     wcfg.tiParams = tiParams_;
     bool writerOk = false;
@@ -959,6 +1012,17 @@ void RecordingManager::onTiFrame(const QByteArray &frame, qint64 tsMs,
         return;
     }
     emit tiFrameReady(frame, tsMs, packetsInFrame, gapFilled);
+}
+
+void RecordingManager::onInfraredFrame(qint64 tsMs, const QByteArray &raw,
+                                       int width, int height)
+{
+    // 红外帧由 UI 线程从 SDK 回调转发过来，可能晚于录制窗口；早于起点的帧丢弃。
+    if (!accepting_.load(std::memory_order_relaxed) || !writer_ || raw.isEmpty()
+        || tsMs < windowStartMs_) {
+        return;
+    }
+    emit infraredFrameReady(tsMs, raw, width, height);
 }
 
 void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,
