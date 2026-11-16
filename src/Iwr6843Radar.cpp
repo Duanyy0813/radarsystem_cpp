@@ -242,6 +242,7 @@ bool parseIwr6843Config(const QString &path, Iwr6843Params *out, QString *error)
             }
             p.startFreqGHz = field(2);
             p.idleTimeUs = field(3);
+            p.adcStartTimeUs = field(4);
             p.rampEndUs = field(5);
             p.slopeMHzPerUs = field(8);
             p.numAdcSamples = int(field(10));

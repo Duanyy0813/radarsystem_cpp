@@ -131,7 +131,7 @@ private slots:
     void onIwrStartClicked();
     void onIwrStopClicked();
     void onIwrRdImage(const QImage &image, qint64 tsMs);
-    void onIwrRdPeak(int x, int y, double db, qint64 tsMs);
+    void onIwrRdPeak(int x, int y, double db, bool detected, qint64 tsMs);
     void onIwrStatsText(const QString &text);
     void onIwrAligned(int dropSamples, double sharpness);
 
@@ -310,6 +310,7 @@ private:
     QPushButton *iwrStartButton_ = nullptr;
     QPushButton *iwrStopButton_ = nullptr;
     QCheckBox *iwrSaveCheck_ = nullptr;
+    QCheckBox *iwrMtiCheck_ = nullptr;   // 抑制零速（MTI）：关掉就能看到静止目标
     QLabel *iwrStatusLabel_ = nullptr;
     QLabel *iwrRdLabel_ = nullptr;
     QString iwrStatsText_;       // 最近一次统计行（峰值要叠加在它后面，别互相覆盖）
@@ -318,6 +319,7 @@ private:
     int iwrPeakX_ = -1;          // 最近一帧 RD 的最强单元（由 worker 直接报，不从像素反推）
     int iwrPeakY_ = -1;
     double iwrPeakDb_ = 0.0;
+    bool iwrPeakDetected_ = false;   // 这个峰算不算目标（过阈值、且不在零速泄漏带）
     bool headless_ = false;      // 无界面自测：日志同时打到标准输出
     bool iwrSelfTest_ = false;
     int iwrSelfTestSeconds_ = 0;

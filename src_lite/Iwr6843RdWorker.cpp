@@ -74,6 +74,15 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
     queue_.clear();
 }
 
+void Iwr6843RdWorker::setMtiEnabled(bool on)
+{
+    mtiEnabled_.store(on, std::memory_order_relaxed);
+    {
+        QMutexLocker lock(&mutex_);
+        queue_.clear();   // 换算法了，压着的旧帧没意义
+    }
+}
+
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
 {
     if (gapFilled) {
@@ -128,25 +137,28 @@ void Iwr6843RdWorker::processPending()
         int px = -1;
         int py = -1;
         double pdb = 0.0;
-        const QImage img = buildRd(item.first, &px, &py, &pdb);
+        bool detected = false;
+        const QImage img = buildRd(item.first, &px, &py, &pdb, &detected);
         if (!img.isNull()) {
             emit rdImageReady(img, item.second);
-            emit rdPeakReady(px, py, pdb, item.second);
+            emit rdPeakReady(px, py, pdb, detected, item.second);
         }
     }
 }
 
 QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
-                               double *peakDb)
+                               double *peakDb, bool *detected)
 {
     Iwr6843Params p;
     std::vector<float> hf;
     std::vector<float> hs;
+    bool mti = true;
     {
         QMutexLocker lock(const_cast<QMutex *>(&mutex_));
         p = params_;
         hf = hannFast_;
         hs = hannSlow_;
+        mti = mtiEnabled_.load(std::memory_order_relaxed);
     }
     if (!rangeFft_.valid() || !dopplerFft_.valid()) {
         return QImage();
@@ -217,6 +229,9 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 meanIm /= loops;
                 for (int k = 0; k < loops; ++k) {
                     std::complex<float> v = buf[size_t(k)] - std::complex<float>(meanRe, meanIm);
+                    if (!mti) {
+                        v = buf[size_t(k)];   // 关掉 MTI：保留零速，静止目标留在中间行
+                    }
                     v *= hs[size_t(k)];
                     buf[size_t(k)] = v;
                 }
@@ -274,6 +289,26 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
             const double v = std::clamp(db / kDisplayMaxDb, 0.0, 1.0);
             const int y = (k + dopplerBins_ / 2) % dopplerBins_;
             img.setPixel(rb, y, jet(v));
+            // 峰值判定与上屏分开：图照画（那是真实读数），但「哪里是目标」要
+            // 排除 MTI 的零速泄漏带 —— 否则静止场景下报出来的永远是零速旁边
+            // 那一两行残留，看上去就像「总有一个速度不为 0 的目标」。
+            //
+            // 判据要按**插值前的 64 点 bin** 算：显示行 k 是由 i0/i1 两个 64 点
+            // bin 线性插出来的，只要有一个落在泄漏带里，这一行就带着 MTI 残留
+            // 的能量（实测按显示行数排除 6 不够，插值点会把 |k64|=3 的能量
+            // 原样带出来，静止场景仍报 31 dB）。
+            if (mti) {
+                const double src = double(k) * double(loops) / double(dopplerBins_);
+                const int i0 = std::min(int(src), loops - 1);
+                const int i1 = std::min(i0 + 1, loops - 1);
+                auto inLeak = [loops](int b) {
+                    const int s = (b <= loops / 2) ? b : b - loops;
+                    return std::abs(s) <= kZeroLeakBins;
+                };
+                if (inLeak(i0) || inLeak(i1)) {
+                    continue;
+                }
+            }
             if (db > bestDb) {
                 bestDb = db;
                 bestX = rb;
@@ -281,6 +316,8 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
             }
         }
     }
+    const double detThresh = mti ? kDetectSnrDb : kDetectSnrDbMtiOff;
+    const bool det = bestX >= 0 && bestDb >= detThresh;
     if (peakX) {
         *peakX = bestX;
     }
@@ -289,6 +326,9 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     }
     if (peakDb) {
         *peakDb = bestDb;
+    }
+    if (detected) {
+        *detected = det;
     }
     return img;
 }

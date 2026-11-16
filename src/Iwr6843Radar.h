@@ -42,6 +42,7 @@ struct Iwr6843Params
     double slopeMHzPerUs = 97.7;  // profileCfg 第 8 个字段
     double adcRateKsps = 12500.0; // profileCfg 第 11 个字段
     double idleTimeUs = 7.0;      // profileCfg 第 3 个字段
+    double adcStartTimeUs = 3.0;  // profileCfg 第 4 个字段
     double rampEndUs = 24.0;      // profileCfg 第 5 个字段
     double framePeriodMs = 50.0;  // frameCfg 第 5 个字段
 
@@ -68,14 +69,24 @@ struct Iwr6843Params
         // 波长必须用 c=299792458 或 GHz 版的 0.2998——写成 0.2998/(f_GHz*1e9)
         // 会得到 1e-12 m 量级的假波长，速度刻度整体错 1e9 倍
         const double lambda = 0.299792458 / startFreqGHz;
-        const double tLoop = double(numTx) * (idleTimeUs + rampEndUs) * 1e-6;
-        return lambda / (2.0 * numLoops * tLoop);
+        // T_obs = numLoops × 同一 TX 的慢时间间隔。TDM MIMO 下三个 TX 轮流发，
+        // 所以同一 TX 的相邻 chirp 隔了 numTx 个 chirp 周期。
+        return lambda / (2.0 * numLoops * slowTimeIntervalUs() * 1e-6);
     }
+    // 一个 chirp 从开始到下一个 chirp 开始的时间：idle + adc 起始 + 采样 + ramp 尾。
+    // 这里少算 adcStartTime 与采样时长会让速度刻度整体偏大 —— 31 µs 与真实的
+    // 44.24 µs 差 43%，13.4 m/s 其实应该是 9.4 m/s。
+    double chirpTimeUs() const
+    {
+        const double sampleUs = double(numAdcSamples) / (adcRateKsps / 1000.0);
+        return idleTimeUs + adcStartTimeUs + sampleUs + rampEndUs;
+    }
+    // 同一 TX 的慢时间采样间隔（TDM：三个 TX 轮流，所以要乘 numTx）
+    double slowTimeIntervalUs() const { return double(numTx) * chirpTimeUs(); }
     double maxVelocityMps() const
     {
         const double lambda = 0.299792458 / startFreqGHz;
-        const double tLoop = double(numTx) * (idleTimeUs + rampEndUs) * 1e-6;
-        return lambda / (4.0 * tLoop);
+        return lambda / (4.0 * slowTimeIntervalUs() * 1e-6);
     }
     double dataRateMBps() const
     {

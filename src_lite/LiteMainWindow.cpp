@@ -292,6 +292,9 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(&iwrRdThread_, &QThread::finished, iwrRdWorker_, &QObject::deleteLater);
     iwrRdThread_.setObjectName(QStringLiteral("iwr6843-rd"));
     iwrRdThread_.start(QThread::HighPriority);
+    // 复选框是在 buildUi 里建的（那时 worker 还不存在），初始状态在这里补同步一次。
+    // 少了这一步，IWR_MTI_OFF=1 只改了界面、worker 仍然按 MTI 开在算。
+    iwrRdWorker_->setMtiEnabled(iwrMtiCheck_ ? iwrMtiCheck_->isChecked() : true);
 
     connect(iwrRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshIwrPorts);
     connect(iwrStartButton_, &QPushButton::clicked, this, &LiteMainWindow::onIwrStartClicked);
@@ -541,6 +544,12 @@ void LiteMainWindow::buildUi()
 
     auto *iwrRow2 = new QHBoxLayout();
     iwrRow2->setSpacing(6);
+    iwrMtiCheck_ = new QCheckBox(QStringLiteral("抑制零速"), iwrBox);
+    iwrMtiCheck_->setChecked(true);
+    iwrMtiCheck_->setToolTip(QStringLiteral(
+        "开：慢时间做 MTI（复域减均值），零速被挖掉，只看得到运动目标。\n"
+        "静止场景下谱上只剩噪声，所以「最强单元」不该再当目标报出来。\n"
+        "关：不做 MTI，静止目标回到中间行（零速），但强静止反射会吃满显示动态范围。"));
     iwrStatusLabel_ = new QLabel(QStringLiteral("IWR6843: 未启动"), iwrBox);
     iwrStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
     iwrStatusLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -548,7 +557,29 @@ void LiteMainWindow::buildUi()
     // 整个中间行顶宽，小窗口下四路画面就被挤出窗口。允许它被压缩（宁可截断），
     // 完整内容看日志或把窗口拉宽。
     iwrStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    iwrRow2->addWidget(iwrMtiCheck_);
+    iwrRow2->addSpacing(6);
     iwrRow2->addWidget(iwrStatusLabel_, 1);
+    // 勾掉「抑制零速」= 不做 MTI，静止目标回到中间行。切换后上一帧的判定作废，
+    // 等下一帧重算（worker 会清掉排队的旧帧，避免拿旧算法的图去对新的判据）。
+    connect(iwrMtiCheck_, &QCheckBox::toggled, this, [this](bool on) {
+        if (iwrRdWorker_) {
+            // 直接调用，不走队列：setMtiEnabled 只做一次原子写 + 加锁清队列，
+            // 本身就是线程安全的。反倒在构造期用 QueuedConnection 投递会丢 ——
+            // 那时 RD 线程的事件循环还没起来，事件就悬在那儿了（实测开关无效）。
+            iwrRdWorker_->setMtiEnabled(on);
+        }
+        iwrPeakX_ = -1;
+        iwrPeakY_ = -1;
+        iwrPeakDetected_ = false;
+        logMessage(on ? QStringLiteral("[IWR6843] 已开启 MTI：零速被抑制，谱上只保留运动目标")
+                      : QStringLiteral("[IWR6843] 已关闭 MTI：静止目标回到中间行（零速）"));
+    });
+    // 无人值守对比（IWR_MTI_OFF=1）：同一批重放数据分别在 MTI 开/关下跑一遍，
+    // 就能看出「速度不为 0 的那个目标」到底是真目标还是零速被挖掉后的残留。
+    if (qEnvironmentVariableIsSet("IWR_MTI_OFF")) {
+        iwrMtiCheck_->setChecked(false);
+    }
     iwrCol->addLayout(iwrRow2);
 
     ctrlMidRow->addWidget(iwrBox, 1);
@@ -2320,6 +2351,7 @@ void LiteMainWindow::onIwrStartClicked()
     iwrPeakX_ = -1;
     iwrPeakY_ = -1;
     iwrPeakDb_ = 0.0;
+    iwrPeakDetected_ = false;
 
     // 推流本身不落盘：四路同步采集由「开始采集」统一起停（见 onRecordClicked），
     // 只有无人值守自测自己管自己的落盘窗口
@@ -2355,12 +2387,13 @@ void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
     paintIwrRd();
 }
 
-void LiteMainWindow::onIwrRdPeak(int x, int y, double db, qint64 tsMs)
+void LiteMainWindow::onIwrRdPeak(int x, int y, double db, bool detected, qint64 tsMs)
 {
     Q_UNUSED(tsMs)
     iwrPeakX_ = x;
     iwrPeakY_ = y;
     iwrPeakDb_ = db;
+    iwrPeakDetected_ = detected;
     // 每帧都刷：这一行显示的就是传感器当前这帧读到的峰值，不攒一秒、不做平均
     refreshIwrStatusLabel();
 }
@@ -2383,10 +2416,21 @@ void LiteMainWindow::refreshIwrStatusLabel()
         line += QStringLiteral(" · 跳过 %1").arg(skipped);
     }
     if (iwrPeakX_ >= 0) {
-        line += QStringLiteral(" · 峰值 R%1/D%2 %3 dB")
-                    .arg(iwrPeakX_)
-                    .arg(iwrPeakY_)
-                    .arg(iwrPeakDb_, 0, 'f', 1);
+        if (iwrPeakDetected_) {
+            // y=64 是零速行，每行 0.5 个多普勒单元（128 行显示 64 点 FFT）
+            const double dv = iwr_->params().velocityResolutionMps() * 0.5;
+            const double v = (iwrPeakY_ - 64) * dv;
+            line += QStringLiteral(" · 峰值 R%1/D%2 %3 dB · v=%4%5 m/s")
+                        .arg(iwrPeakX_)
+                        .arg(iwrPeakY_)
+                        .arg(iwrPeakDb_, 0, 'f', 1)
+                        .arg(v >= 0.0 ? QStringLiteral("+") : QString())
+                        .arg(v, 0, 'f', 2);
+        } else {
+            // 没过阈值 / 落在零速泄漏带：这是噪声或 MTI 残留，不该被当成目标
+            line += QStringLiteral(" · 无目标（最强 %1 dB，在噪声/零速抑制带内）")
+                        .arg(iwrPeakDb_, 0, 'f', 1);
+        }
     }
     if (iwrStatusLabel_->text() != line) {
         iwrStatusLabel_->setText(line);
@@ -2542,6 +2586,7 @@ void LiteMainWindow::startIwrListenSelfTest(int seconds)
     iwrPeakX_ = -1;
     iwrPeakY_ = -1;
     iwrPeakDb_ = 0.0;
+    iwrPeakDetected_ = false;
 
     Iwr6843Params params;
     QString err;
@@ -2907,8 +2952,11 @@ void LiteMainWindow::verifyIwrSelfTest(const QString &dirPath, int frames, qint6
                 static_cast<long long>(adcSize),
                 csvLines,
                 static_cast<long long>(iwrRdFrames_));
-    std::printf("IWR-SELFTEST: RD 最强单元 (%d,%d) %.1f dB（距离×多普勒，零速在第 64 行）\n",
-                peakX, peakY, iwrPeakDb_);
+    std::printf("IWR-SELFTEST: RD 最强单元 (%d,%d) %.1f dB（距离×多普勒，零速在第 64 行）"
+                "  检出=%s  MTI=%s\n",
+                peakX, peakY, iwrPeakDb_,
+                iwrPeakDetected_ ? "是" : "否（噪声/零速带内，静止场景下这是正常结果）",
+                (iwrMtiCheck_ && iwrMtiCheck_->isChecked()) ? "开" : "关");
     std::printf("IWR-SELFTEST: 字节数一致=%d  行数一致=%d  帧数达标=%d  RD 出图=%d  "
                 "DCA 包 %lld 丢包 %lld  对齐 %d\n",
                 sizeOk ? 1 : 0, csvOk ? 1 : 0, countOk ? 1 : 0, rdOk ? 1 : 0,
