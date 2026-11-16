@@ -37,9 +37,16 @@ enum Stream : int
 
 enum Format : int
 {
-    FormatZ16  = 1,   // RS2_FORMAT_Z16  16-bit 线性深度
-    FormatRGB8 = 5,   // RS2_FORMAT_RGB8
-    FormatBGR8 = 6,   // RS2_FORMAT_BGR8
+    FormatZ16   = 1,  // RS2_FORMAT_Z16  16-bit 线性深度
+    FormatRGB8  = 5,  // RS2_FORMAT_RGB8
+    FormatBGR8  = 6,  // RS2_FORMAT_BGR8
+    // RS2_FORMAT_MJPEG：彩色传感器内置 JPEG 编码器输出的压缩流。
+    // 这是本工程减带宽的关键 —— RGB8 在 USB 上传 640x480x3x30 = 27.6 MB/s，
+    // 换成 MJPEG 只要约 1.2 MB/s（同样的画质档位下差 20 倍），而深度流
+    // 是 ASIC 算出来的 Z16 原始测量，没有对应的硬件压缩，一分都省不掉。
+    // 数值 22 取自 SDK 2.59.1 的 rs_sensor.h（枚举从 ANY=0 起算，
+    // RGB8=5 / BGR8=6 / MJPEG=22，与本文件其它常量同一份头文件）。
+    FormatMJPEG = 22,
 };
 
 enum TimestampDomain : int
@@ -149,6 +156,14 @@ struct Api
     RS2_DECL(void *,               create_sensor, void *, int, void **);
     RS2_DECL(void,                 delete_sensor, void *);
     RS2_DECL(int,                  is_sensor_extendable_to, void *, int, void **);
+    // 枚举传感器支持的 (分辨率, 帧率, 格式) 全集。必需 ——
+    // rs2_config_enable_stream 只记录请求、不校验组合是否真的存在，
+    // 校验发生在 pipeline_start，而它只会回一句 "Couldn't resolve requests"，
+    // 看不出是彩色还是深度不成立。想在启动前选择合适的格式就得自己查表。
+    RS2_DECL(void *,               get_stream_profiles, void *, void **);
+    RS2_DECL(int,                  get_stream_profiles_count, const void *, void **);
+    RS2_DECL(const void *,         get_stream_profile, const void *, int, void **);
+    RS2_DECL(void,                 delete_stream_profiles_list, void *);
     RS2_DECL(float,                get_depth_scale, void *, void **);
     RS2_DECL(void *,               create_config, void **);
     RS2_DECL(void,                 delete_config, void *);
@@ -229,6 +244,10 @@ struct Api
         RS2_SYM(create_sensor)
         RS2_SYM(delete_sensor)
         RS2_SYM(is_sensor_extendable_to)
+        RS2_SYM(get_stream_profiles)
+        RS2_SYM(get_stream_profiles_count)
+        RS2_SYM(get_stream_profile)
+        RS2_SYM(delete_stream_profiles_list)
         RS2_SYM(get_depth_scale)
         RS2_SYM(create_config)
         RS2_SYM(delete_config)

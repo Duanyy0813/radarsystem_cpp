@@ -11,6 +11,7 @@
 
 #include <QDateTime>
 #include <QBuffer>
+#include <QDebug>
 #include <QImage>
 
 #include <algorithm>
@@ -25,6 +26,43 @@ void CameraFrameConverter::convert(const QVideoFrame &frame, qint64 tsMs)
 void CameraFrameConverter::encode(qint64 tsMs, const QImage &image)
 {
     process(tsMs, image);
+}
+
+void CameraFrameConverter::encodeJpeg(qint64 tsMs, const QByteArray &jpeg)
+{
+    // MJPEG 透传：字节流已经是录制要的最终形态，这里只解码一次拿预览。
+    // 解码 640x480 baseline JPEG 约 1 ms，比原来每帧 q90 重编码（约 5 ms）便宜，
+    // 而且省下的 26 MB/s USB 带宽是实打实的。
+    if (jpeg.size() < 2) {
+        return;
+    }
+    const QImage img = QImage::fromData(jpeg, "JPG");
+    if (img.isNull()) {
+        // 解不出来就不能入库：预览为空会让上层判定"本帧无视频"，录像漏写帧。
+        qWarning("CameraFrameConverter: MJPEG 解码失败（%lld 字节），该帧丢弃",
+                 static_cast<long long>(jpeg.size()));
+        return;
+    }
+    // 非录制状态下不把 jpeg 留在缓冲里（450 帧 × 40 KB 白占内存），
+    // 与 RGB8 路径「只有录制才生成 JPEG」的语义保持一致。
+    const bool recording = recordMode_.load(std::memory_order_relaxed);
+    emitWithPreview(tsMs, img, recording ? jpeg : QByteArray());
+}
+
+void CameraFrameConverter::emitWithPreview(qint64 tsMs, const QImage &img,
+                                           const QByteArray &jpeg)
+{
+    // 预览图供 UI 显示。缩放按 kPreviewIntervalMs 节流：界面最快也只用
+    // 10 Hz 的画面，30 fps 每帧都做一次 1080p→640 的平滑缩放纯属浪费。
+    // 跳过的帧复用上一张，保证上层拿到的始终是非空图。
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (lastPreview_.isNull() || (nowMs - lastPreviewMs_) >= kPreviewIntervalMs) {
+        lastPreview_ = (img.width() > 640)
+                           ? img.scaledToWidth(640, Qt::SmoothTransformation)
+                           : img;
+        lastPreviewMs_ = nowMs;
+    }
+    emit converted(tsMs, lastPreview_, jpeg, img.size());
 }
 
 void CameraFrameConverter::process(qint64 tsMs, const QImage &img)
@@ -43,17 +81,7 @@ void CameraFrameConverter::process(qint64 tsMs, const QImage &img)
             jpeg.clear();
         }
     }
-    // 预览图供 UI 显示。缩放按 kPreviewIntervalMs 节流：界面最快也只用
-    // 10 Hz 的画面，30 fps 每帧都做一次 1080p→640 的平滑缩放纯属浪费。
-    // 跳过的帧复用上一张，保证上层拿到的始终是非空图。
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    if (lastPreview_.isNull() || (nowMs - lastPreviewMs_) >= kPreviewIntervalMs) {
-        lastPreview_ = (img.width() > 640)
-                           ? img.scaledToWidth(640, Qt::SmoothTransformation)
-                           : img;
-        lastPreviewMs_ = nowMs;
-    }
-    emit converted(tsMs, lastPreview_, jpeg, img.size());
+    emitWithPreview(tsMs, img, jpeg);
 }
 
 // ---------- CameraIngestWorker ----------
@@ -122,6 +150,19 @@ void CameraIngestWorker::onExternalFrame(qint64 tsMs, const QImage &image)
     }
     pending_->fetch_add(1, std::memory_order_relaxed);
     emit imageReady(tsMs, image);
+}
+
+void CameraIngestWorker::onExternalJpegFrame(qint64 tsMs, const QByteArray &jpeg)
+{
+    if (jpeg.isEmpty()) {
+        return;
+    }
+    // 与 imageReady 同一条路，只是搬的是约 40 KB 的压缩流而不是 921 KB 的位图
+    if (!admit()) {
+        return;
+    }
+    pending_->fetch_add(1, std::memory_order_relaxed);
+    emit jpegReady(tsMs, jpeg);
 }
 
 // ---------- CameraSyncController ----------
@@ -286,6 +327,8 @@ void CameraSyncController::startIngest()
                 converter_, &CameraFrameConverter::convert, Qt::QueuedConnection);
         connect(ingest_, &CameraIngestWorker::imageReady,
                 converter_, &CameraFrameConverter::encode, Qt::QueuedConnection);
+        connect(ingest_, &CameraIngestWorker::jpegReady,
+                converter_, &CameraFrameConverter::encodeJpeg, Qt::QueuedConnection);
         connect(ingest_, &CameraIngestWorker::info, this, &CameraSyncController::cameraInfo);
         connect(ingest_, &CameraIngestWorker::clockUpdated, this,
                 [this](bool deviceClock, int deviceFrames, double ppm, int arrivalFrames) {
@@ -297,6 +340,8 @@ void CameraSyncController::startIngest()
         // 主线程 -> 采集线程（RealSense 等外部源）
         connect(this, &CameraSyncController::externalFrameSubmitted,
                 ingest_, &CameraIngestWorker::onExternalFrame, Qt::QueuedConnection);
+        connect(this, &CameraSyncController::externalJpegSubmitted,
+                ingest_, &CameraIngestWorker::onExternalJpegFrame, Qt::QueuedConnection);
         ingestThread_.setObjectName(QStringLiteral("camera-capture"));
         ingestThread_.start(QThread::HighPriority);
     }
@@ -338,6 +383,14 @@ void CameraSyncController::submitExternalFrame(qint64 tsMs, const QImage &image)
     }
     // 投到采集线程去做积压判定与打戳派发，与 UVC 帧走同一条路。
     emit externalFrameSubmitted(tsMs, image);
+}
+
+void CameraSyncController::submitExternalJpegFrame(qint64 tsMs, const QByteArray &jpeg)
+{
+    if (!externalMode_ || jpeg.isEmpty() || !ingest_) {
+        return;
+    }
+    emit externalJpegSubmitted(tsMs, jpeg);
 }
 
 void CameraSyncController::stop()

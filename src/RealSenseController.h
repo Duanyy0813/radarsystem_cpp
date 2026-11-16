@@ -17,15 +17,23 @@ struct RealSenseFrame
 {
     qint64 rgbTsMs = 0;
     qint64 depthTsMs = 0;
-    QImage rgb;             // RGB888，原始采集分辨率
+    // 彩色帧的两种形态，**有且只有一种非空**：
+    //   rgbJpeg —— 相机自己编好的 MJPEG 字节流（USB 上压缩传输，省约 26 MB/s）。
+    //              录制时原样进 AVI，不解码也不重编码；预览由转换线程解码一次。
+    //   rgb     —— 解码后的 RGB888。只有在设备不支持 MJPEG、回退到 RGB8 时才非空。
+    // 消费者统一按「先看 rgbJpeg、再看 rgb」的顺序取，两条路都能走。
+    QByteArray rgbJpeg;
+    QImage rgb;             // RGB888，原始采集分辨率（回退路径）
     QImage depthPreview;    // Z16 伪彩（仅供显示，不落盘）
-    QByteArray depthZ16;    // uint16 小端，行主序，w*h*2 字节（原始精度）
+    QByteArray depthZ16;    // uint16 小端、行主序、逐帧连续，w*h*2 字节（原始精度）
     int depthWidth = 0;
     int depthHeight = 0;
     double depthScale = RealSense::kDefaultDepthScale; // 米 / 1 LSB
     int timestampDomain = 0;
     double centerDistanceM = 0.0; // 画面中心区域的中位距离，状态栏用
     bool depthValid = false;
+
+    bool hasColor() const { return !rgbJpeg.isEmpty() || !rgb.isNull(); }
 };
 Q_DECLARE_METATYPE(RealSenseFrame)
 

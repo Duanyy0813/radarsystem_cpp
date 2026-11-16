@@ -13,6 +13,7 @@
 #include "AppPaths.h"
 
 #include <QCheckBox>
+#include <QBuffer>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -1305,6 +1306,20 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
 void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
 {
     rsSelfTest_ = true;
+    // 自测是无人值守跑的：RealSense 的档位协商、MJPEG 是否被接受、降速原因
+    // 全在 info 里，不转发到 stdout 就等于没有。界面日志照旧收一份。
+    if (realSense_) {
+        connect(realSense_, &RealSenseController::info, this,
+                [](const QString &text) {
+                    std::printf("RS-INFO: %s\n", text.toLocal8Bit().constData());
+                    std::fflush(stdout);
+                });
+        connect(realSense_, &RealSenseController::errorOccurred, this,
+                [](const QString &text) {
+                    std::printf("RS-ERR: %s\n", text.toLocal8Bit().constData());
+                    std::fflush(stdout);
+                });
+    }
     const int rsIndex = cameraCombo_->findData(QStringLiteral("realsense"));
     if (rsIndex < 0) {
         std::printf("RS-SELFTEST: 未检测到 RealSense SDK：%s\n",
@@ -1778,8 +1793,28 @@ void LiteMainWindow::onRealSenseFrame(const RealSenseFrame &frame)
     lastRsCenterM_ = frame.centerDistanceM;
     lastDepthOffsetMs_ = frame.depthTsMs - frame.rgbTsMs;
 
-    // RGB 走与普通摄像头完全相同的缓冲 / 最近邻 / AVI 管线
-    cameraSync_->submitExternalFrame(frame.rgbTsMs, frame.rgb);
+    // 彩色走与普通摄像头完全相同的缓冲 / 最近邻 / AVI 管线。
+    // MJPEG 模式直接透传压缩流：省掉一次 921 KB 的跨线程位图拷贝，也省掉
+    // 转换线程的 q90 重编码；只有设备不支持 MJPEG、回退到 RGB8 时才送 QImage。
+    if (!frame.rgbJpeg.isEmpty()) {
+        cameraSync_->submitExternalJpegFrame(frame.rgbTsMs, frame.rgbJpeg);
+    } else if (!frame.rgb.isNull()
+               && qEnvironmentVariableIsSet("RADAR_RS_FAKE_MJPEG")) {
+        // 验证开关：本机 D435i 不提供 MJPEG 档，为了让"压缩流透传"这条链路
+        // 能被真机跑到，这里把 RGB8 在应用侧编成 JPEG 再当 MJPEG 送下去。
+        // 数据形态与真实 MJPEG 完全一致，下游（AVI 写入 / 深度配对）走的就是
+        // 生产路径。只在自测时用，正常启动不会碰。
+        QByteArray jpg;
+        QBuffer buf(&jpg);
+        buf.open(QIODevice::WriteOnly);
+        if (frame.rgb.save(&buf, "JPG", 90)) {
+            cameraSync_->submitExternalJpegFrame(frame.rgbTsMs, jpg);
+        } else {
+            cameraSync_->submitExternalFrame(frame.rgbTsMs, frame.rgb);
+        }
+    } else {
+        cameraSync_->submitExternalFrame(frame.rgbTsMs, frame.rgb);
+    }
 
     // 深度原始数据先按时间戳压进小队列，等这一帧的 JPEG 编码完成
     // （recordFrameReady）时再成对投递写线程，帧号才不会错开。

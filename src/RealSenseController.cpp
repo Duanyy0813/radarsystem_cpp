@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QStringList>
 
 #include <algorithm>
 #include <cmath>
@@ -161,6 +162,11 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     clearErr();
     bool usb2 = false;
     QString usbTypeText;
+    // 彩色传感器实际支持的 MJPEG 档位。空 = 设备根本不支持 MJPEG。
+    QStringList colorMjpegFps;  // 当前请求分辨率下可用的帧率
+    QStringList colorMjpegAll;  // 全部 MJPEG 档，仅用于诊断输出
+    QStringList colorFmtSeen;   // 彩色传感器实际给出的格式（诊断"枚举是否工作"）
+    int colorProfileCount = 0;
     if (dev0) {
         const char *name = api.get_device_info(dev0, RealSense::InfoName, &err);
         clearErr();
@@ -177,43 +183,150 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                            QString::fromUtf8(sn ? sn : "?"),
                            QString::fromUtf8(fw ? fw : "?"),
                            usbTypeText.isEmpty() ? QStringLiteral("?") : usbTypeText));
+
+        // 问设备「彩色到底能以哪些 (分辨率, 帧率, 格式) 出流」。
+        // 这是决定 MJPEG 能不能用的唯一可靠依据：config_enable_stream
+        // 是"记录式"的，请求不存在的组合也不会当场报错。
+        void *sensors = api.query_sensors(dev0, &err);
+        const int sensorCount = sensors ? api.get_sensors_count(sensors, &err) : 0;
+        clearErr();
+        for (int i = 0; i < sensorCount; ++i) {
+            void *sensor = api.create_sensor(sensors, i, &err);
+            clearErr();
+            if (!sensor) {
+                continue;
+            }
+            void *plist = api.get_stream_profiles(sensor, &err);
+            clearErr();
+            const int pcount = plist ? api.get_stream_profiles_count(plist, &err) : 0;
+            clearErr();
+            for (int k = 0; k < pcount; ++k) {
+                const void *p = api.get_stream_profile(plist, k, &err);
+                clearErr();
+                if (!p) {
+                    continue;
+                }
+                int stream = 0, format = 0, index = 0, uid = 0, fps = 0;
+                api.get_stream_profile_data(p, &stream, &format, &index, &uid, &fps,
+                                            &err);
+                clearErr();
+                int pw = 0, ph = 0;
+                api.get_video_stream_resolution(p, &pw, &ph, &err);
+                clearErr();
+                if (stream != RealSense::StreamColor) {
+                    continue;
+                }
+                ++colorProfileCount;
+                {
+                    QString fmt = QString::number(format);
+                    if (format == RealSense::FormatRGB8) {
+                        fmt = QStringLiteral("RGB8");
+                    } else if (format == RealSense::FormatBGR8) {
+                        fmt = QStringLiteral("BGR8");
+                    } else if (format == RealSense::FormatMJPEG) {
+                        fmt = QStringLiteral("MJPEG");
+                    } else if (format == 4) {
+                        fmt = QStringLiteral("YUYV");
+                    } else if (format == 14) {
+                        fmt = QStringLiteral("UYVY");
+                    } else if (format == 9) {
+                        fmt = QStringLiteral("Y8");
+                    }
+                    if (!colorFmtSeen.contains(fmt)) {
+                        colorFmtSeen << fmt;
+                    }
+                }
+                if (format != RealSense::FormatMJPEG) {
+                    continue;
+                }
+                colorMjpegAll << QStringLiteral("%1x%2@%3").arg(pw).arg(ph).arg(fps);
+                if (pw == width && ph == height) {
+                    colorMjpegFps << QString::number(fps);
+                }
+            }
+            if (plist) {
+                api.delete_stream_profiles_list(plist);
+            }
+            api.delete_sensor(sensor);
+        }
+        if (sensors) {
+            api.delete_sensor_list(sensors);
+        }
         api.delete_device(dev0);
     }
     api.delete_device_list(list);
 
-    // USB2 链路上的带宽预算：
-    //   640x480 Z16 @30   = 18.4 MB/s
-    //   640x480 RGB8 @30  = 27.6 MB/s      合计 46 MB/s
-    // 单跑相机时这条链路刚好撑得住（实测 30/30 fps），但雷达串口还要占十几
-    // MB/s，两者相加拿到的就是"画面掉到 2 fps、深度时间戳停滞几十秒"——
-    // 总线过载，跟 CPU 无关（20 核也是这个现象）。
-    // 所以 USB2 上自动把双流降到 15fps（合计 ≈23 MB/s），给串口留出余量。
-    int runFps = fps;
-    if (usb2 && fps > 15) {
-        runFps = 15;
-        emit info(QStringLiteral(
-            "[RealSense] 相机协商在 USB %1（不是 USB3）：双流 %2fps 已吃满这条链路"
-            "（≈46 MB/s），和雷达串口同时工作会互相抢带宽。本次自动降到 %3fps。"
-            "要恢复 %2fps：把相机直插主板 USB3 口（蓝色，不要经过 USB 集线器），"
-            "并用 USB3 数据线")
-                      .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
-                      .arg(fps)
-                      .arg(runFps));
-    }
-    emit profileChanged(QStringLiteral("RealSense RGB8 %1x%2@%3 + Z16 深度%4")
-                            .arg(width).arg(height).arg(runFps)
-                            .arg(runFps < fps ? QStringLiteral("（USB%1 自动降速）")
-                                                    .arg(usbTypeText)
-                                              : QString()));
-
+    // USB 带宽预算（USB2 上能不能跑满双流全看这里）：
+    //   640x480 Z16 @30   = 18.4 MB/s   深度是 ASIC 算出的原始测量，无法压缩
+    //   640x480 MJPEG @30 = 约 1.2 MB/s 彩色走传感器内置 JPEG 编码器
+    //   640x480 RGB8 @30  = 27.6 MB/s   彩色未压缩（MJPEG 不可用时的回退）
+    // 也就是说：MJPEG 生效时双流只占 ≈19.6 MB/s，USB2 也够跑 30fps；
+    // 回退 RGB8 就是 46 MB/s，USB2 上单跑相机才勉强撑住，雷达串口再占十几
+    // MB/s 就会出现"画面掉到 2 fps、深度时间戳停滞几十秒"—— 总线过载，跟 CPU
+    // 无关（20 核也是这个现象）。所以只给 RGB8 回退路径保留降速到 15fps。
     void *cfg = api.create_config(&err);
     clearErr();
+
+    int runFps = fps;
+    const bool mjpegUsable = colorMjpegFps.contains(QString::number(runFps));
+    bool colorMjpeg = false;
+    if (mjpegUsable) {
+        api.config_enable_stream(cfg, RealSense::StreamColor, -1, width, height,
+                                 RealSense::FormatMJPEG, runFps, &err);
+        clearErr();
+        colorMjpeg = true;
+    } else {
+        emit info(QStringLiteral("[RealSense] %1x%2@%3 没有 MJPEG 档，彩色回退 RGB8"
+                                 "（USB 上 27.6 MB/s）。该分辨率 MJPEG 支持：%4；"
+                                 "设备全部 MJPEG 档：%5；彩色 profile 共 %6 条，"
+                                 "格式 %7")
+                      .arg(width).arg(height).arg(runFps)
+                      .arg(colorMjpegFps.isEmpty()
+                               ? QStringLiteral("无")
+                               : colorMjpegFps.join(QStringLiteral("/"))
+                                     + QStringLiteral(" fps"))
+                      .arg(colorMjpegAll.isEmpty() ? QStringLiteral("无")
+                                                   : colorMjpegAll.join(QStringLiteral(", ")))
+                      .arg(colorProfileCount)
+                      .arg(colorFmtSeen.isEmpty() ? QStringLiteral("无")
+                                                  : colorFmtSeen.join(QStringLiteral("/"))));
+        if (usb2 && runFps > 15) {
+            runFps = 15;
+            emit info(QStringLiteral(
+                "[RealSense] 相机协商在 USB %1（不是 USB3）：RGB8 回退后双流 %2fps "
+                "已吃满这条链路（≈46 MB/s），和雷达串口同时工作会互相抢带宽。"
+                "本次自动降到 %3fps。要恢复 %2fps：把相机直插主板 USB3 口"
+                "（蓝色，不要经过 USB 集线器），并用 USB3 数据线")
+                          .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
+                          .arg(fps)
+                          .arg(runFps));
+        }
+        api.config_enable_stream(cfg, RealSense::StreamColor, -1, width, height,
+                                 RealSense::FormatRGB8, runFps, &err);
+        clearErr();
+    }
     api.config_enable_stream(cfg, RealSense::StreamDepth, -1, width, height,
                              RealSense::FormatZ16, runFps, &err);
+    if (err) {
+        // 以前这里直接 clearErr() 吞掉：深度请求不成立时只剩 pipeline_start
+        // 报一句 "Couldn't resolve requests"，根本不知道是彩色还是深度的问题。
+        emit info(QStringLiteral("[RealSense] 深度流请求不成立：%1")
+                      .arg(QString::fromStdString(api.message(err))));
+    }
     clearErr();
-    api.config_enable_stream(cfg, RealSense::StreamColor, -1, width, height,
-                             RealSense::FormatRGB8, runFps, &err);
-    clearErr();
+
+    if (colorMjpeg && usb2) {
+        emit info(QStringLiteral(
+            "[RealSense] 相机在 USB %1 上，但彩色走 MJPEG 后双流只占 ≈19.6 MB/s，"
+            "30fps 不必降速；余量留给雷达串口")
+                      .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText));
+    }
+    emit profileChanged(
+        QStringLiteral("RealSense %1 %2x%3@%4 + Z16 深度%5")
+            .arg(colorMjpeg ? QStringLiteral("MJPEG") : QStringLiteral("RGB8"))
+            .arg(width).arg(height).arg(runFps)
+            .arg(runFps < fps ? QStringLiteral("（USB%1 自动降速）").arg(usbTypeText)
+                              : QString()));
     void *pipe = api.create_pipeline(ctx, &err);
     clearErr();
     void *profile = api.pipeline_start_with_config(pipe, cfg, &err);
@@ -264,9 +377,11 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         }
         api.delete_device(profDev);
     }
-    emit info(QStringLiteral("[RealSense] 双流 %1x%2@%3  RGB8 + Z16，"
-                             "深度标定 %4 m/LSB，帧时间戳=墙钟")
+    emit info(QStringLiteral("[RealSense] 双流 %1x%2@%3  %4 + Z16，"
+                             "深度标定 %5 m/LSB，帧时间戳=墙钟")
                   .arg(width).arg(height).arg(runFps)
+                  .arg(colorMjpeg ? QStringLiteral("MJPEG（USB 上已压缩）")
+                                  : QStringLiteral("RGB8（未压缩）"))
                   .arg(depthScale, 0, 'g', 6));
 
     int timeouts = 0;
@@ -278,6 +393,7 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     const qint64 startMs = QDateTime::currentMSecsSinceEpoch();
     bool firstFrameSeen = false;
     bool firstFrameWarned = false;
+    bool soiWarned = false;
     // 带宽看门狗：每 3 秒统计一次实际出帧率。连续 3 个窗口都低于标称的 60%
     // 就说明这条 USB 链路喂不动当前档位（还有别的设备在抢，或者线材/口是
     // USB2），这时把原因直接写进日志，而不是让用户对着"卡住的画面"猜。
@@ -348,6 +464,7 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         int colorBytes = 0, depthBytes = 0;
         int colorW = 0, colorH = 0, depthW = 0, depthH = 0;
         double colorTs = 0.0, depthTs = 0.0;
+        bool colorIsMjpeg = false;
         int domain = -1;
         std::vector<void *> subframes;
         subframes.reserve(std::max(0, count));
@@ -389,8 +506,19 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                 domain = dm;
             }
             if (stream == RealSense::StreamColor
-                && format == RealSense::FormatRGB8 && data
-                && bytes >= w * h * 3 && !colorData) {
+                && format == RealSense::FormatMJPEG && data && bytes > 4
+                && !colorData) {
+                // MJPEG：data 是传感器编好的压缩字节流，长度约 40 KB，
+                // 远小于 w*h*3，绝不能按未压缩的尺寸去校验。
+                colorData = data;
+                colorBytes = bytes;
+                colorW = w;
+                colorH = h;
+                colorTs = ts;
+                colorIsMjpeg = true;
+            } else if (stream == RealSense::StreamColor
+                       && format == RealSense::FormatRGB8 && data
+                       && bytes >= w * h * 3 && !colorData) {
                 colorData = data;
                 colorBytes = bytes;
                 colorW = w;
@@ -428,21 +556,39 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
             out.rgbTsMs = colorTs > 1.0e12 ? qint64(colorTs + 0.5) : arrival;
             out.depthTsMs = depthTs > 1.0e12 ? qint64(depthTs + 0.5) : arrival;
 
-            QImage rgb(colorW, colorH, QImage::Format_RGB888);
-            if (!rgb.isNull()) {
-                if (rgb.bytesPerLine() == colorW * 3) {
-                    // 行宽正好等于 640*3，整幅连续，一次 memcpy 就够
-                    std::memcpy(rgb.bits(), colorData,
-                                std::size_t(colorW) * std::size_t(colorH) * 3);
-                } else {
-                    for (int y = 0; y < colorH; ++y) {
-                        std::memcpy(rgb.scanLine(y),
-                                    static_cast<const unsigned char *>(colorData)
-                                        + std::int64_t(y) * colorW * 3,
-                                    std::size_t(colorW) * 3);
-                    }
+            if (colorIsMjpeg) {
+                // 压缩流原样带走：解码交给 camera-convert 线程，录制时直接
+                // 透传进 AVI，整条链路不解码也不重编码。
+                // 只校验 SOI（FF D8）—— MjpegAviWriter 也只认这个开头，
+                // 脏数据挡在这里，别让它变成 AVI 里的一帧坏块。
+                const auto *p = static_cast<const unsigned char *>(colorData);
+                if (colorBytes >= 2 && p[0] == 0xFF && p[1] == 0xD8) {
+                    out.rgbJpeg = QByteArray(static_cast<const char *>(colorData),
+                                             qsizetype(colorBytes));
+                } else if (!soiWarned) {
+                    soiWarned = true;
+                    emit info(QStringLiteral("[RealSense] MJPEG 帧没有 SOI 头"
+                                             "（前两字节 %1 %2），该帧已丢弃")
+                                  .arg(colorBytes >= 1 ? int(p[0]) : -1)
+                                  .arg(colorBytes >= 2 ? int(p[1]) : -1));
                 }
-                out.rgb = rgb;
+            } else {
+                QImage rgb(colorW, colorH, QImage::Format_RGB888);
+                if (!rgb.isNull()) {
+                    if (rgb.bytesPerLine() == colorW * 3) {
+                        // 行宽正好等于 640*3，整幅连续，一次 memcpy 就够
+                        std::memcpy(rgb.bits(), colorData,
+                                    std::size_t(colorW) * std::size_t(colorH) * 3);
+                    } else {
+                        for (int y = 0; y < colorH; ++y) {
+                            std::memcpy(rgb.scanLine(y),
+                                        static_cast<const unsigned char *>(colorData)
+                                            + std::int64_t(y) * colorW * 3,
+                                        std::size_t(colorW) * 3);
+                        }
+                    }
+                    out.rgb = rgb;
+                }
             }
             if (!staleDepth) {
                 out.depthZ16 = QByteArray(
@@ -462,7 +608,7 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                                   .arg(seen));
                 }
             }
-            if (!out.rgb.isNull()) {
+            if (out.hasColor()) {
                 emit frameReady(out);
                 stats_->emitted.fetch_add(1, std::memory_order_relaxed);
                 ++framesInWindow;
@@ -614,7 +760,9 @@ bool RealSenseController::start(int width, int height, int fps)
     // 空事件循环，isRunning() 也永远是 true。
     connect(w, &RealSenseWorker::stopped, &thread_, &QThread::quit);
 
-    formatText_ = QStringLiteral("RealSense RGB8 %1x%2@%3 + Z16 深度")
+    // 占位文本：真正的格式（MJPEG / RGB8）要等设备协商完才知道，
+    // profileChanged 一到就覆盖。
+    formatText_ = QStringLiteral("RealSense 双流 %1x%2@%3 + Z16 深度")
                       .arg(width).arg(height).arg(fps);
     thread_.start(QThread::HighPriority);
     return true;

@@ -34,6 +34,10 @@ public slots:
     // 外部视频源（RealSense）直接送 QImage 进来，走同一套「预览缩放 + 录制
     // JPEG 编码」管线，保证 video.avi、huawei_timestamps.csv 的语义与普通摄像头一致。
     void encode(qint64 tsMs, const QImage &image);
+    // 外部视频源送来的**已经压缩好**的 JPEG/MJPEG 字节流（RealSense 的 MJPEG
+    // 模式）。与 encode() 的区别是这里不做 q90 重编码：录制时原样透传进 AVI，
+    // 只额外解码一次供预览。带宽与 CPU 两头都省（见 RealSenseApi.h 的 FormatMJPEG）。
+    void encodeJpeg(qint64 tsMs, const QByteArray &jpeg);
 
 public:
     // 是否处于录制状态。只有录制才需要原始分辨率 JPEG（合成 MJPEG AVI 用），
@@ -47,6 +51,8 @@ signals:
 
 private:
     void process(qint64 tsMs, const QImage &img);
+    // 预览缩放节流 + 发 converted。两路（重编码 / 透传）共用的收尾。
+    void emitWithPreview(qint64 tsMs, const QImage &img, const QByteArray &jpeg);
     std::atomic<bool> recordMode_{false};
 
     // 预览缩放节流。1080p→640 的平滑缩放每帧要几毫秒，而界面按 30 Hz 取最新帧；
@@ -86,11 +92,14 @@ public:
 public slots:
     void onVideoFrame(const QVideoFrame &frame);
     void onExternalFrame(qint64 tsMs, const QImage &image);
+    // 外部源的压缩字节流（RealSense MJPEG）：只做积压判定，不碰像素
+    void onExternalJpegFrame(qint64 tsMs, const QByteArray &jpeg);
 
 signals:
     // 直投转换线程（排队），不经过 UI
     void frameReady(const QVideoFrame &frame, qint64 tsMs);
     void imageReady(qint64 tsMs, const QImage &image);
+    void jpegReady(qint64 tsMs, const QByteArray &jpeg);
     void clockUpdated(bool deviceClock, int deviceFrames, double ppm, int arrivalFrames);
     void info(const QString &text);
 
@@ -146,7 +155,11 @@ public:
     // 链路自动降速），确认后回填，状态栏与日志才是真的。
     void setExternalFormat(const QString &formatText) { activeFormatText_ = formatText; }
     // 外部源每帧调用一次（主线程）。tsMs 必须是墙钟毫秒，且已与雷达帧同源。
-    void submitExternalFrame(qint64 tsMs, const QImage &image);    bool externalMode() const { return externalMode_; }
+    void submitExternalFrame(qint64 tsMs, const QImage &image);
+    // 外部源直接给压缩字节流（RealSense MJPEG 模式）。省掉一次 921 KB 的
+    // QImage 跨线程拷贝，也省掉转换线程的 q90 重编码。
+    void submitExternalJpegFrame(qint64 tsMs, const QByteArray &jpeg);
+    bool externalMode() const { return externalMode_; }
     void stop();
     bool isRunning() const;
 
@@ -214,6 +227,7 @@ signals:
     void recordFrameReady(qint64 tsMs, const QByteArray &jpeg, const QSize &size);
     // 内部：主线程 -> 采集线程（RealSense 帧）
     void externalFrameSubmitted(qint64 tsMs, const QImage &image);
+    void externalJpegSubmitted(qint64 tsMs, const QByteArray &jpeg);
 
 private slots:
     void onConverted(qint64 tsMs, const QImage &preview,
