@@ -2792,10 +2792,10 @@ void LiteMainWindow::refreshIwrStatusLabel()
     }
     if (iwrPeakX_ >= 0) {
         if (iwrPeakDetected_) {
-            // 一列 = 一个多普勒 bin（loops 点 FFT 直接显示，不插值），零速在中间行
+            // 速度维补零到 2×loops：一列 = 一个更细的多普勒 bin，零速在第 loops 行
             const Iwr6843Params &ip = iwr_->params();
-            const int zeroRow = ip.numLoops / 2;
-            const double v = (iwrPeakY_ - zeroRow) * ip.velocityResolutionMps();
+            const int zeroRow = ip.rdVelocityBins() / 2;
+            const double v = (iwrPeakY_ - zeroRow) * ip.rdVelocityResolutionMps();
             line += QStringLiteral(" · 峰值 R%1/D%2 %3 dB · v=%4%5 m/s")
                         .arg(iwrPeakX_)
                         .arg(iwrPeakY_)
@@ -3445,7 +3445,7 @@ void LiteMainWindow::verifyIwrSelfTest(const QString &dirPath, int frames, qint6
                 static_cast<long long>(iwrRdFrames_));
     std::printf("IWR-SELFTEST: RD 最强单元 (%d,%d) %.1f dB（距离×多普勒，零速在第 %d 行）"
                 "  检出=%s\n",
-                peakX, peakY, iwrPeakDb_, p.numLoops / 2,
+                peakX, peakY, iwrPeakDb_, p.rdVelocityBins() / 2,
                 iwrPeakDetected_ ? "是" : "否（与噪声中值相近）");
     std::printf("IWR-SELFTEST: 字节数一致=%d  行数一致=%d  帧数达标=%d  RD 出图=%d  "
                 "DCA 包 %lld 丢包 %lld  对齐 %d\n",

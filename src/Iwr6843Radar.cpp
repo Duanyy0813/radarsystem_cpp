@@ -183,6 +183,8 @@ QJsonObject Iwr6843Params::toJson() const
     o["rangeResolutionM"] = rangeResolutionM();
     o["maxRangeM"] = maxRangeM();
     o["velocityResolutionMps"] = velocityResolutionMps();
+    o["rdVelocityBins"] = rdVelocityBins();
+    o["rdVelocityResolutionMps"] = rdVelocityResolutionMps();
     o["maxVelocityMps"] = maxVelocityMps();
     o["dataRateMBps"] = dataRateMBps();
     o["configPath"] = configPath;

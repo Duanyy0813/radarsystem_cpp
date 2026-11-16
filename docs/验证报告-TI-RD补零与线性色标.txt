@@ -1,0 +1,48 @@
+TI RD 链路调整验证报告
+日期：2026-11-16
+
+一、本次口径
+  距离维保持 128 点 FFT（不补零）；速度维从 64 点补零到 128 点；
+  RD 上屏改为线性功率 / 本帧最大功率（与华为 RD 谱同一套 jet 配色）。
+  补零只加密频率采样，不延长观测时长，最大不模糊速度不变。
+
+二、改动
+  src/Iwr6843Radar.h/.cpp      rdVelocityBins() = 2×numLoops（128）、
+                               rdVelocityResolutionMps() = 原值/2；metadata 同步
+  src_lite/Iwr6843RdWorker.h   处理链注释、rdImageReady 尺寸说明
+  src_lite/Iwr6843RdWorker.cpp 慢时间补零段清零后做 128 点 FFT；fftshift 零速第 64 行；
+                               线性功率/max 配色；dB 仍算但只用于 SNR 判定；
+                               IWR_RD_RAW 导出维度改为 n×dbins
+  src_lite/LiteMainWindow.cpp  状态栏零速行与速度分辨率按补零后口径；自测打印同步
+  tools/fake_dca.py            合成数据亮点行 = (2×db + 64) % 128
+  tools/rd_reference.py        离线参考同样补零到 128；零速第 64 行；速度刻度同步
+  docs/使用说明-Lite.txt       七步链路、色标、速度刻度与自测期望值同步
+
+三、验证结果（全部基于真实程序与真实/合成数据）
+  [PASS] 合成目标 db=6（正速度）
+         IWR_EXPECT_PEAK=60,76 → 实测 RD 最强单元 (60,76)，零速第 64 行，
+         亮点位置校验 delta=(0,0)，末尾 PASS。
+  [PASS] 合成目标 db=58（负速度方向）
+         IWR_EXPECT_PEAK=60,52 → 实测 (60,52)，v=-1.76 m/s，未镜像，末尾 PASS。
+  [PASS] 离线逐格对照（tools/rd_reference.py --compare）
+         导出 dB 矩阵头部 n=128, dbins=128，共 65544 B；PNG 尺寸 128×128。
+         与 Python 参考实现逐格比对：最大差 0.0011 dB、平均 0.00009 dB，
+         >0.1 dB 的格子 0/16384 —— 补零链路两侧算法一致。
+  [PASS] 真实采集回放（capture_2026-11-16_15-00-38/ti.bin）
+         RD 正常出图，峰值 (4,62) 34.6 dB，零速第 64 行，自测 PASS。
+         说明：回放时程序按 DCA 字节流重新做「流起点对齐」，丢弃 124 个样本；
+         rd_reference.py 从文件第 0 字节直接读，两者不是同一采样起点，因此该
+         场景的逐格对照不一致属预期，不能用它判断算法对错。合成数据没有
+         流起点偏移，逐格比对结果才是算法判据。
+  [PASS] 全套回归
+         test_align、--selftest、--rs-selftest、--session-selftest、
+         --align-selftest 全部 PASS。
+         其中第一次 RS 自测遇到相机深度流瞬时滞后 526 ms（只出 RGB、不写深度），
+         属 RealSense 设备侧瞬时现象；停掉回放进程后重跑 4 秒，120+120 帧 PASS，
+         与本轮 RD 改动无关。
+
+四、刻度与语义变化
+  零速行：32 → 64；每行 Δv：0.294 → 0.147 m/s；最大不模糊速度仍 ±9.4 m/s。
+  颜色：dB 相对中值 / 60 dB → 线性功率 / 本帧最大值。
+  状态栏峰值 dB 仍相对本帧中值，只作 SNR 检出（16 dB 门槛）与速度读数，
+  不参与配色；RD 功率矩阵本身未被平滑或改动。

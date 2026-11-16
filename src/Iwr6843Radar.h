@@ -88,6 +88,10 @@ struct Iwr6843Params
         const double lambda = 0.299792458 / startFreqGHz;
         return lambda / (4.0 * slowTimeIntervalUs() * 1e-6);
     }
+    // RD 谱的速度维补零到 2×numLoops（当前 64→128）点：频率 bin 间距减半，
+    // 但观测时长不变，所以最大不模糊速度仍是 maxVelocityMps()。
+    int rdVelocityBins() const { return numLoops * 2; }
+    double rdVelocityResolutionMps() const { return velocityResolutionMps() / 2.0; }
     double dataRateMBps() const
     {
         return double(frameBytes()) / (framePeriodMs / 1000.0) / 1e6;

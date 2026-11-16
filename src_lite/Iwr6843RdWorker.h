@@ -19,16 +19,17 @@
 //   3. 脉冲维均值 MTI：每个距离单元先减掉本 TX/RX 慢时间序列的复均值
 //      （频域上等价于把零速 bin 置零，静止目标与静止杂波被抑制）
 //   4. 脉冲（chirp）维度加 Hann 窗
-//   5. 慢时间维 loops 点 dopplerFFT
+//   5. 慢时间维补零到 2×loops（当前 64→128）后 dopplerFFT —— 只加密频率采样，
+//      不延长观测时长；零速仍在中间行（第 loops 行）
 //   6. 多普勒维 fftshift —— 零速移到中间行
 //   7. 所有虚拟通道（numTx × numRx）的功率非相干累加
 //
-// 除此之外不做任何加工：不去直流、不做多普勒插值、不置 guard、不做时域平滑、
-// 不做噪声归一。这些"看起来更干净"的操作都会改变 RD 谱本身，读到的就不再是
-// 雷达这一帧的数据了。
+// 距离维仍是 128 点 FFT（不补零），这一点与华为那条链路不同（那边 128→256
+// 补零）；但上屏配色改成与华为一致：线性功率 / 本帧最大功率，不是 dB 相对
+// 中值。dB 仍算，只用于状态栏的峰值读数与 SNR 检出判定，不参与配色。
 //
-// 与华为那条链路的 RdWorker 不是一回事（那边 3072 chirp × 128 采样、按阵元做
-// 相位补偿），所以单独一个 worker，两路可以同时跑。
+// 不做去直流、不置 guard、不做时域平滑。这些"看起来更干净"的操作都会改变
+// RD 谱本身，读到的就不再是雷达这一帧的数据了。
 class Iwr6843RdWorker : public QObject
 {
     Q_OBJECT
@@ -48,7 +49,7 @@ public:
     qint64 skippedGapFrames() const { return skippedGapFrames_.load(std::memory_order_relaxed); }
 
 signals:
-    // N（距离）× loops（多普勒）RGB32；零速在中间行。
+    // N（距离）× 2×loops（多普勒）RGB32；零速在中间行（第 loops 行）。
     void rdImageReady(const QImage &image, qint64 frameTsMs);
     // 本帧最强的那个单元（距离像素 x、显示行 y）与相对噪声中值的 dB。
     // 不做任何区域排除：最强点在哪就报哪，零速行也不例外（MTI 之后零速行只剩

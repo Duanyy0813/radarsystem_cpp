@@ -9,13 +9,6 @@
 
 namespace
 {
-// 配色标尺：以本帧噪声中值为 0 dB，天花板 60 dB。
-//
-// 以前写 20 dB 是为了把 MTI 之后的残差挤到可见范围；现在链路里没有 MTI，
-// 强静止反射（0 距离附近的收发泄漏、2.25 m 处那个 56 dB 的回波）是真实读数，
-// 动态范围本来就有 60 dB 以上，20 dB 的天花板会让半个画面饱和成红色。
-constexpr double kDisplayMaxDb = 60.0;
-
 // 从 8 字节一组（I0 I1 Q0 Q1）里取第 s 个复采样点
 inline void readComplex(const char *frame, qint64 sampleIndex, float *re, float *im)
 {
@@ -26,33 +19,15 @@ inline void readComplex(const char *frame, qint64 sampleIndex, float *re, float 
     *im = float(qint16(qFromLittleEndian<quint16>(p + 4 + lane)));
 }
 
-// 标准 jet 伪彩（v 已归一到 0…1）。与华为版 RdWorker 的配色一致，
-// 两张谱图放一起时颜色含义相同。
-QRgb jet(double v)
+// 与华为 RdWorker 完全相同的 jet 色图：v = 线性功率 / 本帧最大功率。
+// 两张谱图放一起时颜色含义相同 —— 红就是这一帧相对最强的回波。
+inline QRgb jet(float v)
 {
-    v = std::clamp(v, 0.0, 1.0);
-    const double four = 4.0 * v;
-    int r = 0;
-    int g = 0;
-    int b = 0;
-    if (four < 1.0) {
-        b = int(255 * (0.5 + 0.5 * four));
-        g = 0;
-        r = 0;
-    } else if (four < 2.0) {
-        b = 255;
-        g = int(255 * (four - 1.0));
-        r = 0;
-    } else if (four < 3.0) {
-        b = int(255 * (3.0 - four));
-        g = 255;
-        r = int(255 * (four - 2.0));
-    } else {
-        b = 0;
-        g = int(255 * (4.0 - four));
-        r = 255;
-    }
-    return qRgb(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b, 0, 255));
+    const float four = 4.0f * v;
+    const int r = static_cast<int>(255.0f * std::clamp(std::min(four - 1.5f, -four + 4.5f), 0.0f, 1.0f));
+    const int g = static_cast<int>(255.0f * std::clamp(std::min(four - 0.5f, -four + 3.5f), 0.0f, 1.0f));
+    const int b = static_cast<int>(255.0f * std::clamp(std::min(four + 0.5f, -four + 2.5f), 0.0f, 1.0f));
+    return qRgb(r, g, b);
 }
 } // namespace
 
@@ -66,8 +41,10 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
     QMutexLocker lock(&mutex_);
     params_ = params;
     rangeFft_.reset(params_.numAdcSamples);
-    dopplerFft_.reset(params_.numLoops);
-    // Hann：快时间 N 点、慢时间 loops 点，各自在自己的维度上用
+    // 距离维保持 128 点 FFT（不补零）；速度维补零到 2×loops（64→128），
+    // 只加密频率采样，零速位置与最大不模糊速度都不变。
+    dopplerFft_.reset(params_.rdVelocityBins());
+    // Hann：快时间 N 点、慢时间 loops 点（补零部分不参与加窗）
     hannFast_.resize(size_t(params_.numAdcSamples));
     for (int i = 0; i < params_.numAdcSamples; ++i) {
         hannFast_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numAdcSamples));
@@ -159,6 +136,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     }
     const int n = p.numAdcSamples;
     const int loops = p.numLoops;
+    const int dbins = p.rdVelocityBins(); // 速度维 FFT 点数（补零到 2×loops）
     const int rx = p.numRx;
     const int tx = p.numTx;
     const int chirps = p.chirpsPerFrame();
@@ -176,7 +154,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // 这一步只加窗和 FFT：不去直流、不减去均值。静止目标本来就该停在零速，
     // 减去快时间均值只会把近距的强反射摊到整个距离谱上。
     std::vector<std::complex<float>> cube(size_t(chirps) * rx * n);
-    std::vector<std::complex<float>> buf(static_cast<size_t>(std::max(n, loops)));
+    std::vector<std::complex<float>> buf(static_cast<size_t>(std::max(n, dbins)));
     for (int c = 0; c < chirps; ++c) {
         for (int r = 0; r < rx; ++r) {
             const qint64 base = qint64(c * rx + r) * n;
@@ -194,7 +172,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         }
     }
 
-    // ---- 3/4/5/6. 慢时间：均值 MTI → Hann → loops 点 dopplerFFT → fftshift → 非相干累加 ----
+    // ---- 3/4/5/6. 慢时间：均值 MTI → Hann → 补零 → dopplerFFT → fftshift → 非相干累加 ----
     //
     // TDM MIMO 下 TX 轮流发，每个 TX 各自是一条慢时间序列（chirp 序 c = k*tx+t），
     // 所以按 TX 分别做多普勒 FFT，再把 numTx×numRx 个虚拟通道的功率直接相加。
@@ -204,10 +182,14 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // 剩下的起伏量做变迹，不会把"窗函数的直流"混进来 —— 顺序反过来的话，
     // 减掉的是加窗后序列的加权均值，会多留一层窗引起的肩部。
     //
-    // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + loops/2) % loops 行，
-    // 零速正好在中间行（loops/2）。不做 shift 的话零速在第 0 行，卷到图的上下
-    // 两侧，看起来就像"总有一个速度不为 0 的亮点"。
-    std::vector<double> power(size_t(n) * size_t(loops), 0.0);
+    // 补零只在 FFT 输入缓冲的后半段写 0：Hann 与均值都只用真实的 loops 个样本。
+    // FFT 点数翻倍只是把频率采样加密一倍，零速从第 loops/2 行移到第 loops 行，
+    // 最大不模糊速度不变（观测时长没变）。
+    //
+    // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + dbins/2) % dbins 行，
+    // 零速正好在中间行。不做 shift 的话零速在第 0 行，卷到图的上下两侧，
+    // 看起来就像"总有一个速度不为 0 的亮点"。
+    std::vector<double> power(size_t(n) * size_t(dbins), 0.0);
     for (int t = 0; t < tx; ++t) {
         for (int r = 0; r < rx; ++r) {
             for (int rb = 0; rb < n; ++rb) {
@@ -222,34 +204,39 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 for (int k = 0; k < loops; ++k) {
                     buf[size_t(k)] = (buf[size_t(k)] - mean) * hs[size_t(k)];
                 }
+                // 上一轮 FFT 写过 buf，补零段必须每帧显式清掉
+                for (int k = loops; k < dbins; ++k) {
+                    buf[size_t(k)] = std::complex<float>(0.0f, 0.0f);
+                }
                 dopplerFft_.forward(buf.data());
-                double *dst = power.data() + size_t(rb) * size_t(loops);
-                for (int k = 0; k < loops; ++k) {
-                    const int row = (k + loops / 2) % loops;
+                double *dst = power.data() + size_t(rb) * size_t(dbins);
+                for (int k = 0; k < dbins; ++k) {
+                    const int row = (k + dbins / 2) % dbins;
                     dst[row] += double(std::norm(buf[size_t(k)]));
                 }
             }
         }
     }
 
-    // ---- 显示 ----
-    // 这里只做配色，不碰数据：0 dB = 本帧所有单元的中值（噪声底），
-    // 上限 kDisplayMaxDb。中值只用来定颜色标尺和「算不算检出」的门槛，
-    // 不参与上面的 FFT 链路，也不改变任何一格的功率值。
+    // ---- 显示：线性功率 / 本帧最大值，与华为 RD 谱同一套配色 ----
+    // dB 相对中值只用来判「峰值够不够算目标」和状态栏读数，不参与配色。
+    // 两张谱图放一起时红色都代表那一帧相对最强的回波，语义一致。
+    const double maxVal = std::max(1e-12, *std::max_element(power.begin(), power.end()));
     std::vector<double> samples(power);
     std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
     const double noise = std::max(samples.at(samples.size() / 2), 1e-12);
 
-    QImage img(n, loops, QImage::Format_RGB32);
+    QImage img(n, dbins, QImage::Format_RGB32);
     img.fill(Qt::black);
     double bestDb = -1e9;
     int bestX = -1;
     int bestY = -1;
     for (int rb = 0; rb < n; ++rb) {
-        const double *row = power.data() + size_t(rb) * size_t(loops);
-        for (int k = 0; k < loops; ++k) {
+        const double *row = power.data() + size_t(rb) * size_t(dbins);
+        for (int k = 0; k < dbins; ++k) {
+            const float v = static_cast<float>(std::clamp(row[k] / maxVal, 0.0, 1.0));
+            img.setPixel(rb, k, jet(v));
             const double db = 10.0 * std::log10(std::max(row[k], 1e-12) / noise);
-            img.setPixel(rb, k, jet(std::clamp(db / kDisplayMaxDb, 0.0, 1.0)));
             if (db > bestDb) {
                 bestDb = db;
                 bestX = rb;
@@ -268,13 +255,13 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         if (!rawPath.isEmpty()) {
             QFile f(QString::fromLocal8Bit(rawPath));
             if (f.open(QIODevice::WriteOnly)) {
-                qint32 head[2] = {n, loops};
+                qint32 head[2] = {n, dbins};
                 f.write(reinterpret_cast<const char *>(head), sizeof(head));
-                std::vector<float> db(size_t(n) * size_t(loops));
+                std::vector<float> db(size_t(n) * size_t(dbins));
                 for (int rb = 0; rb < n; ++rb) {
-                    const double *row = power.data() + size_t(rb) * size_t(loops);
-                    for (int k = 0; k < loops; ++k) {
-                        db[size_t(rb) * size_t(loops) + size_t(k)] =
+                    const double *row = power.data() + size_t(rb) * size_t(dbins);
+                    for (int k = 0; k < dbins; ++k) {
+                        db[size_t(rb) * size_t(dbins) + size_t(k)] =
                             float(10.0 * std::log10(std::max(row[k], 1e-12) / noise));
                     }
                 }
