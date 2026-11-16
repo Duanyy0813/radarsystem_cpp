@@ -6,7 +6,9 @@
 #include <QMutexLocker>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -65,24 +67,25 @@ QImage IrCameraController::renderRaw(const QByteArray &raw, int w, int h, int pa
 // ---------------------------------------------------------------------------
 // IrCaptureWorker
 // ---------------------------------------------------------------------------
-IrCaptureWorker *IrCaptureWorker::instance_ = nullptr;
+std::atomic<IrCaptureWorker *> IrCaptureWorker::instance_{nullptr};
 
 IrCaptureWorker::IrCaptureWorker(QObject *parent)
     : QObject(parent)
+    , api_(ircam::sharedApi())
 {
-    instance_ = this;
+    instance_.store(this, std::memory_order_release);
 }
 
 IrCaptureWorker::~IrCaptureWorker()
 {
-    if (instance_ == this) {
-        instance_ = nullptr;
-    }
+    // 只摘回调桥；绝不在这里 exit/unload SDK —— 后台线程可能仍在跑，
+    // FreeLibrary 会让残留回调跳到已卸载地址崩溃（dll_unloaded + 0xC0000005）。
+    instance_.store(nullptr, std::memory_order_release);
 }
 
 int __stdcall IrCaptureWorker::onFrame(ircam::FrameData *f)
 {
-    IrCaptureWorker *self = instance_;
+    IrCaptureWorker *self = instance_.load(std::memory_order_acquire);
     if (!self || !f || !f->frameSrcData || f->frameSrcDataLength <= 0) {
         return 0;
     }
@@ -102,7 +105,7 @@ int __stdcall IrCaptureWorker::onFrame(ircam::FrameData *f)
 
 int __stdcall IrCaptureWorker::onStatus(int s)
 {
-    IrCaptureWorker *self = instance_;
+    IrCaptureWorker *self = instance_.load(std::memory_order_acquire);
     if (self) {
         emit self->statusChanged(
             s == ircam::DeviceConnectOk
@@ -140,11 +143,16 @@ void IrCaptureWorker::run()
         emit statusChanged(QStringLiteral("__IR_STOPPED__"));
         return;
     }
-    if (api_.initial() <= 0) {
-        emit errorOccurred(QStringLiteral("[红外] guide_usb_initial 失败"));
-        api_.unload();
-        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
-        return;
+    // SDK 会话常驻：initial 整个进程只做一次，stop 时不再 exit/unload。
+    // 反复 initial/exit + FreeLibrary 是现场闪退（dll_unloaded）的根源。
+    static bool sdkInited = false;
+    if (!sdkInited) {
+        if (api_.initial() <= 0) {
+            emit errorOccurred(QStringLiteral("[红外] guide_usb_initial 失败"));
+            emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+            return;
+        }
+        sdkInited = true;
     }
     // 必须先注册 serial 回调，否则 sendcommand 没有回包
     api_.getserialdata(1, onSerial);
@@ -159,8 +167,7 @@ void IrCaptureWorker::run()
     const int r = api_.openstream(&devInfo, onFrame, onStatus);
     if (r != 0) {
         emit errorOccurred(QStringLiteral("[红外] openstream 失败（返回 %1）").arg(r));
-        api_.exit();
-        api_.unload();
+        // 不 exit/unload：SDK 后台线程可能仍在跑，卸载即崩。保持会话常驻。
         emit statusChanged(QStringLiteral("__IR_STOPPED__"));
         return;
     }
@@ -187,11 +194,11 @@ void IrCaptureWorker::run()
         QThread::msleep(33);
     }
 
-    // 关流 -> 等 SDK 线程收尾 -> exit -> 卸载，顺序错误会偶发崩溃
+    // 只关流、不 exit、不卸载 DLL。SDK 在 exit/卸载后仍有后台线程回调，
+    // 一旦 FreeLibrary 就会跳到已卸载地址（现场 dll_unloaded + 0xC0000005）。
+    // 多留一点时间让在途回调自然结束，DLL 保持映射到进程退出。
     api_.closestream();
-    QThread::msleep(250);
-    api_.exit();
-    api_.unload();
+    QThread::msleep(500);
     emit statusChanged(QStringLiteral("__IR_STOPPED__"));
 }
 
@@ -271,21 +278,30 @@ bool IrCameraController::start()
 void IrCameraController::stop()
 {
     if (!thread_.isRunning()) {
-        delete worker_;
-        worker_ = nullptr;
+        if (worker_) {
+            worker_->detachCallbacks();
+            delete worker_;
+            worker_ = nullptr;
+        }
         return;
     }
     if (worker_) {
         worker_->stopRequested.store(true, std::memory_order_release);
     }
-    // 关流要等 SDK 线程 250 ms + 循环 33 ms，给 800 ms 上限
+    // 关流要等 SDK 线程 500 ms + 循环 33 ms，给 1500 ms 上限
     thread_.quit();
-    if (!thread_.wait(800)) {
-        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 800 ms 内退出"));
+    if (!thread_.wait(1500)) {
+        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 1500 ms 内退出"));
         worker_ = nullptr;   // 线程还在跑，不能删它的对象
         return;
     }
-    delete worker_;
-    worker_ = nullptr;
+    if (worker_) {
+        // 先摘掉回调桥并留出在途回调的退出窗口，再删 worker，
+        // 防止 SDK 回调线程访问正在析构的对象（UAF）。
+        worker_->detachCallbacks();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        delete worker_;
+        worker_ = nullptr;
+    }
     running_.store(false, std::memory_order_release);
 }

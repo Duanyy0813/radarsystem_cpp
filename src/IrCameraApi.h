@@ -12,7 +12,10 @@
 //   · GuideUSB2LiveStream.dll 依赖 libusb0.dll：用 LoadLibraryEx 带
 //     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR，让加载器优先在 DLL 同目录找依赖。
 //   · 进程必须 64 位；32 位进程加载这个 DLL 会失败（错误 193）。
-//   · 关流后必须留 150~300 ms 给 SDK 线程收尾，再 exit/FreeLibrary，否则偶发崩溃。
+//   · 实测 SDK 在 closestream/exit 后仍有后台线程存活，FreeLibrary 会让这些
+//     残留回调跳到已卸载地址，触发 0xC0000005（故障模块显示
+//     GuideUSB2LiveStream.dll_unloaded）。因此 DLL 与会话进程级常驻：只 initial
+//     一次，关闭只 closestream，绝不 exit/FreeLibrary。
 
 #include <windows.h>
 #include <setupapi.h>
@@ -205,5 +208,13 @@ struct Api
         setpalette = nullptr;
     }
 };
+
+// 进程级单例：所有 worker 共享同一份函数表与 SDK 会话。加载后常驻到进程
+// 退出，不提供卸载接口（原因见文件顶部说明）。
+inline Api &sharedApi()
+{
+    static Api api;
+    return api;
+}
 
 } // namespace ircam

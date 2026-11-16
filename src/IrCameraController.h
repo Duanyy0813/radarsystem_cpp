@@ -44,16 +44,20 @@ signals:
 public:
     std::atomic<bool> stopRequested{false};
     std::atomic<qint64> framesSeen{0};   // 回调收到的总帧数（诊断用）
+    // 析构前先摘掉回调桥，给在途 SDK 回调留出退出窗口，避免回调线程
+    // 访问正在析构的 worker（即使不再卸载 DLL，也要防这个 UAF）。
+    void detachCallbacks() { instance_.store(nullptr, std::memory_order_release); }
 
 private:
     static int __stdcall onFrame(ircam::FrameData *f);
     static int __stdcall onStatus(int s);
     static int __stdcall onSerial(ircam::SerialData *s);
 
-    // 回调线程 -> worker 的桥：静态指针（单实例，与 RealSense 一致）
-    static IrCaptureWorker *instance_;
+    // 回调线程 -> worker 的桥：原子指针（SDK 回调线程与 UI 线程并发访问）
+    static std::atomic<IrCaptureWorker *> instance_;
 
-    ircam::Api api_;
+    // 指向进程级单例：DLL/会话常驻，stop 时不卸载（见 IrCameraApi.h）
+    ircam::Api &api_;
 
     // 回调线程写、run() 读：只保留最新一帧，mutex 保护
     QMutex frameMutex_;

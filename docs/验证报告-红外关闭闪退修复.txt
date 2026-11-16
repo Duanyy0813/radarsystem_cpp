@@ -1,0 +1,83 @@
+================================================================================
+验证报告：关闭红外热像时程序闪退的修复
+日期：2026-11-16
+关联提交：修复红外 SDK 卸载导致的关闭闪退（接在 989c2e6 红外接入之后）
+================================================================================
+
+一、现象
+--------------------------------------------------------------------------------
+现场运行 RadarSystemLite（发布包 bin/RadarSystemLiteCore.exe），打开红外热像
+后关闭，或直接退出程序时发生闪退。未打开红外的会话（如 21:38:28 那次）能正常
+退出并记录「程序退出，返回码 0」，可见闪退与红外一路强相关。
+
+二、根因（Windows 事件日志实证）
+--------------------------------------------------------------------------------
+应用程序日志 Application Error / Windows Error Reporting 给出决定性证据：
+
+  出错应用程序名称：RadarSystemLiteCore.exe
+  出错模块名称：GuideUSB2LiveStream.dll_unloaded   版本 2.0.0.2
+  异常代码：0xc0000005（Access Violation）
+  错误偏移：0x000000000001b9e7
+  第一次：2026-11-16 21:38:11
+  第二次：2026-11-16 21:40:36
+
+模块名带 "_unloaded" 后缀，含义是：崩溃发生在 DLL 已被 FreeLibrary 卸载之后，
+仍有线程（SDK 自己的后台回调线程）跳进该 DLL 的内存地址执行 —— 这块内存已
+随之失效，于是指令/数据访问触发 0xC0000005。
+
+对上业务日志的最后两行：
+  [21:40:34.760] [红外] 已关闭
+  [21:40:34.760] [红外] 设备断开（status=-1）
+  —— 随后进程崩溃，没有写出「程序退出，返回码」。
+
+对应旧代码 IrCameraController::run() 的关闭顺序：
+  closestream() → sleep(250ms) → exit() → unload()（= FreeLibrary）
+两个缺陷叠加：
+  (1) 只等 250 ms 不足以让 SDK 后台线程收尾，exit/unload 时回调线程仍在跑；
+  (2) 更根本的是不该卸载这个 SDK —— 它是进程级常驻资源，卸载后回调无处可去。
+此外回调桥 instance_ 是普通裸指针，stop() 删除 worker 与 SDK 回调线程访问它
+之间没有同步，存在 use-after-free 风险（即便不卸载 DLL 也需修）。
+
+三、修复
+--------------------------------------------------------------------------------
+1) DLL / SDK 会话改为进程级常驻，绝不卸载：
+   - src/IrCameraApi.h 新增 sharedApi()，返回函数内 static 的 Api 单例；
+     所有 worker 共用同一份函数表与 SDK 会话。
+   - run() 中 guide_usb_initial 整个进程只做一次（static sdkInited）；
+     openstream 失败分支也不再调 exit()/unload()。
+   - 正常收尾只做 closestream() + sleep(500ms)，删除 exit() 与 unload()。
+     DLL 保持映射到进程退出，由操作系统回收 —— 不会再出现 dll_unloaded。
+
+2) 回调桥原子化 + 析构前摘桥，消除 UAF：
+   - IrCaptureWorker::instance_ 改为 std::atomic<IrCaptureWorker *>，
+     onFrame/onStatus 用 acquire load 读取；析构/release store 置空。
+   - 新增 detachCallbacks()；stop() 在线程 wait 成功后先摘桥、
+     sleep 50 ms 给在途 SDK 回调留出退出窗口，再 delete worker。
+   - stop() 线程等待上限由 800 ms 放宽到 1500 ms（关流等待已增至 500 ms）。
+
+四、验证结果
+--------------------------------------------------------------------------------
+编译：ninja -C build_lite RadarSystemLiteCore.exe —— 通过（6/6）。
+
+真机回归（发布包 bin/RadarSystemLiteCore.exe，GUIDE mini212 / Mars 实机在线，
+DLL 从 bin/ 自动加载）：
+  --ir-selftest 4       退出码 0，115 帧，PASS
+  --ir-selftest 3  ×3   退出码均 0，86 / 86 / 84 帧，全部 PASS
+  每轮都完整走「开流 → 出帧 → 录制 infrared.raw → 关流 → 进程退出」，
+  即现场闪退的同一条路径；9 项自检全绿（伪彩图、定长帧字节数、15 列 sync.csv、
+  infrared 列非空、误差自洽等）。
+
+崩溃事件核对（修复前后各查一次 Application 日志 Id=1000）：
+  修复前最新一条：2026-11-16 21:40:36（GuideUSB2LiveStream.dll_unloaded）
+  修复后（21:44 起，共 4 轮开关流）：无任何新增 RadarSystemLiteCore 崩溃事件。
+
+发布包：bin/RadarSystemLiteCore.exe 已替换为修复版，
+md5 = f46305505c1213e96174435fc6bf4841（与 build_lite 一致）。
+
+五、现场结论与注意
+--------------------------------------------------------------------------------
+闪退已修复，红外可正常打开/关闭/反复开关。SDK DLL 现在常驻内存直到进程退出，
+这是规避该 SDK 卸载崩溃的稳定做法（卸载 SDK 并非必需，进程退出时 OS 会回收）。
+若现场仍复现崩溃，请重新取事件日志确认出错模块：只要不再是
+GuideUSB2LiveStream.dll_unloaded，就属于另一处问题，需按新的出错模块另行定位。
+================================================================================
