@@ -374,6 +374,8 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
     bool alignedOk = false;
     int dropBytes = 0;
     int alignAttempts = 0;
+    // 当前这一帧组装过程中是否补过零：补过零的帧相位不连续，算出来的 RD 是错的
+    bool gapFilledInFrame = false;
 
     QByteArray dgram;
     dgram.resize(2048);
@@ -406,9 +408,11 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                     // 帧都会整体错位（交接文档 4.4）。缺口大到超过一帧就当断流重来。
                     if (gap > 0 && gap * payload <= frameBytes) {
                         buf.append(QByteArray(int(gap) * payload, '\0'));
+                        gapFilledInFrame = true;
                     } else {
                         buf.clear();
                         packetsInFrame = 0;
+                        gapFilledInFrame = false;
                     }
                     expectedSeq = seq;
                 } else if (seq < quint32(expectedSeq)) {
@@ -458,7 +462,9 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                     ++winFrames;
                     const int inFrame = packetsInFrame;
                     packetsInFrame = 0;
-                    emit frameReady(frame, QDateTime::currentMSecsSinceEpoch(), inFrame);
+                    const bool gapFlag = gapFilledInFrame;
+                    gapFilledInFrame = false;
+                    emit frameReady(frame, QDateTime::currentMSecsSinceEpoch(), inFrame, gapFlag);
                 }
             }
         }
@@ -1024,9 +1030,10 @@ void Iwr6843Radar::onSerialError(const QString &text)
     emit errorOccurred(QStringLiteral("[IWR6843] 串口错误：%1").arg(text));
 }
 
-void Iwr6843Radar::onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame)
+void Iwr6843Radar::onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
+                                  bool gapFilled)
 {
-    emit frameReady(frame, tsMs, packetsInFrame);
+    emit frameReady(frame, tsMs, packetsInFrame, gapFilled);
 }
 
 void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,

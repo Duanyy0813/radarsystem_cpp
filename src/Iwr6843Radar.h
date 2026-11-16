@@ -117,8 +117,9 @@ public slots:
     void requestStop() { stop_.store(true, std::memory_order_release); }
 
 signals:
-    // frame 已按「流起点对齐」裁好，字节数恒等于 frameBytes
-    void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame);
+    // frame 已按「流起点对齐」裁好，字节数恒等于 frameBytes；
+    // gapFilled=true 表示组装这一帧时补过零（中途丢包），相位已不连续
+    void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void aligned(int dropSamples, double sharpness);
     void statsChanged(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
                       double fps, double mbps);
@@ -164,7 +165,7 @@ signals:
     void errorOccurred(const QString &text);
     void stateChanged(bool running);
     // 每一帧对齐后的原始 ADC（frameBytes 字节，chirp -> RX -> sample，I0 I1 Q0 Q1）
-    void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame);
+    void frameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void statsTextChanged(const QString &text);
     void aligned(int dropSamples, double sharpness);
 
@@ -172,7 +173,8 @@ private slots:
     void onCliData(const QByteArray &data, const QVector<ArrivalMark> &marks);
     void onSerialError(const QString &text);
     void onTimerStep();
-    void onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame);
+    void onReceiverFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
+                         bool gapFilled);
     void onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
                          double fps, double mbps);
     void onAligned(int dropSamples, double sharpness);

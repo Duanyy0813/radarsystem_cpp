@@ -89,6 +89,9 @@ def main():
     ap.add_argument("--noise", type=float, default=40.0,
                     help="噪声标准差（0 会让流起点对齐失去依据，别设 0）")
     ap.add_argument("--bind", default="192.168.33.30", help="源地址（必须是本机网卡 IP）")
+    ap.add_argument("--drop", type=int, default=0,
+                    help="每 N 个包故意少发 1 个（序号照跳，模拟丢包补零），0=不丢。"
+                         "每帧约 270 包，--drop 270 基本每帧缺 1 个")
     args = ap.parse_args()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -104,12 +107,17 @@ def main():
     assert len(frame) == FRAME_BYTES
 
     seq = 0
+    dropped = 0
     period = 1.0 / args.fps
     start = time.time()
     next_at = start
     frames = 0
     while time.time() - start < args.seconds:
         for off in range(0, FRAME_BYTES, PAYLOAD):
+            if args.drop and seq % args.drop == 0:
+                seq = (seq + 1) & 0xFFFFFFFF   # 序号照跳，让接收端看到缺口
+                dropped += 1
+                continue
             chunk = frame[off:off + PAYLOAD]
             header = struct.pack("<I", seq) + b"\x00" * 6
             sock.sendto(header + chunk, DCA_DATA)
@@ -119,7 +127,8 @@ def main():
         delay = next_at - time.time()
         if delay > 0:
             time.sleep(delay)
-    print(f"已发送 {frames} 帧 / {seq} 包（{frames * FRAME_BYTES / 1e6:.1f} MB）")
+    print(f"已发送 {frames} 帧 / {seq} 包（{frames * FRAME_BYTES / 1e6:.1f} MB）"
+          + (f"，故意丢了 {dropped} 包" if dropped else ""))
     # 上位机把 Q 取反摆正之后，距离就在第 rb 列（正值方向），多普勒在慢时间
     # FFT 的第 db 个 bin；显示时 64 个 bin 插值成 128 行、零速居中，
     # 所以行号 = (2*db + LOOPS) % (2*LOOPS)。

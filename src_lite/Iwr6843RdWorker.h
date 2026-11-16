@@ -6,6 +6,7 @@
 #include <QQueue>
 
 #include <complex>
+#include <atomic>
 #include <vector>
 
 #include "Iwr6843Radar.h"
@@ -28,8 +29,14 @@ public:
 
 public slots:
     void setParams(const Iwr6843Params &params);
-    void enqueueFrame(const QByteArray &frame, qint64 tsMs);
+    // gapFilled=true 表示这一帧的字节流里补过零（有丢包），相位已经不连续：
+    // 直接不出图，界面保持上一帧，避免整幅谱突然换脸那种「跳变」。
+    void enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled = false);
     void processPending();
+
+public:
+    // 因为补过零被跳过的帧数（界面状态栏显示用）
+    qint64 skippedGapFrames() const { return skippedGapFrames_.load(std::memory_order_relaxed); }
 
 signals:
     // 128（距离）× 128（多普勒）RGB32；零多普勒在中间行
@@ -39,7 +46,7 @@ signals:
     void rdPeakReady(int x, int y, double db, qint64 frameTsMs);
 
 private:
-    QImage buildRd(const QByteArray &frame, int *peakX, int *peakY, double *peakDb) const;
+    QImage buildRd(const QByteArray &frame, int *peakX, int *peakY, double *peakDb);
 
     QMutex mutex_;
     QQueue<QPair<QByteArray, qint64>> queue_;
@@ -51,4 +58,14 @@ private:
     std::vector<float> hannFast_;
     std::vector<float> hannSlow_;
     int dopplerBins_ = 128;
+
+    // 显示用的时域平滑（只作用于上屏的 dB，不动峰值判定与落盘数据）。
+    // 噪声底每帧会抖 ±1 dB 左右，加上 12 个通道累加后散斑逐帧随机，
+    // 不平滑时静场看起来像在「跳」；20 fps 下 2~3 帧的等效时间常数
+    // 既压住散斑，又不影响看人走动。
+    std::vector<float> dbSmooth_;
+    bool smoothValid_ = false;
+    static constexpr int kMaxGapSkipStreak = 5;   // 连续跳过上限，超过就放一张
+    int gapStreak_ = 0;
+    std::atomic<qint64> skippedGapFrames_{0};
 };

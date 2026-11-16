@@ -114,7 +114,7 @@ private slots:
     void refreshIwrPorts();
     void onIwrStartClicked();
     void onIwrStopClicked();
-    void onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame);
+    void onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void onIwrRdImage(const QImage &image, qint64 tsMs);
     void onIwrRdPeak(int x, int y, double db, qint64 tsMs);
     void onIwrStatsText(const QString &text);

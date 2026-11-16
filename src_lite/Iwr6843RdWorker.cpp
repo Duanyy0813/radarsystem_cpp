@@ -72,15 +72,31 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
         hannSlow_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numLoops));
     }
     queue_.clear();
+    dbSmooth_.clear();
+    smoothValid_ = false;
 }
 
-void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs)
+void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
 {
+    if (gapFilled) {
+        // 补过零的帧不能出图：实测在一个 chirp 中间补 1 个包（1456 B）的零，
+        // 慢时间就被污染成几条竖直亮线，>10 dB 的单元从 0.07% 涨到 3.6%，
+        // 看上去就是整幅谱「跳」了一下。真机正常采集是 0 丢包，所以代价很小。
+        ++skippedGapFrames_;
+        if (gapStreak_ >= kMaxGapSkipStreak) {
+            gapStreak_ = 0;   // 连续坏帧太多：放一张过去，别让画面彻底冻住
+        } else {
+            ++gapStreak_;
+            return;
+        }
+    } else {
+        gapStreak_ = 0;
+    }
     bool needSchedule = false;
     {
         QMutexLocker lock(&mutex_);
         // 处理跟不上时只留最新一帧：界面可以跳帧，但不能越拖越远
-        if (queue_.size() >= 2) {
+        if (queue_.size() >= 1) {
             queue_.clear();
         }
         queue_.enqueue(qMakePair(frame, tsMs));
@@ -104,6 +120,11 @@ void Iwr6843RdWorker::processPending()
                 scheduled_ = false;
                 return;
             }
+            // 队列里可能压着两帧（正在算的时候又来了一帧）：只算最新的那一帧。
+            // 老的那帧已经过期了，算完再显示只会多一层延迟。
+            while (queue_.size() > 1) {
+                queue_.dequeue();
+            }
             item = queue_.dequeue();
         }
         int px = -1;
@@ -118,7 +139,7 @@ void Iwr6843RdWorker::processPending()
 }
 
 QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
-                               double *peakDb) const
+                               double *peakDb)
 {
     Iwr6843Params p;
     std::vector<float> hf;
@@ -235,6 +256,16 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
 
     QImage img(n, dopplerBins_, QImage::Format_RGB32);
     img.fill(Qt::black);
+    // 上屏前做一次时域平滑（指数遗忘）。静场下噪声底每帧抖 ±1 dB、散斑逐帧
+    // 独立，画面看起来就像在随机跳；0.55/0.45 的混合在 20 fps 下等效约
+    // 2 帧时间常数，抖动压下去而人走动的轨迹仍然跟得上。
+    constexpr float kOldWeight = 0.55f;
+    constexpr float kNewWeight = 0.45f;
+    const size_t cells = size_t(n) * size_t(dopplerBins_);
+    if (dbSmooth_.size() != cells) {
+        dbSmooth_.assign(cells, 0.0f);
+        smoothValid_ = false;
+    }
     double bestDb = -1e9;
     int bestX = -1;
     int bestY = -1;
@@ -245,7 +276,14 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 continue; // 留黑
             }
             const double db = 10.0 * std::log10(std::max(row[k], 1e-12) / noise);
-            const double v = std::clamp(db / kDisplayMaxDb, 0.0, 1.0);
+            const size_t idx = size_t(rb) * size_t(dopplerBins_) + size_t(k);
+            float shown = float(db);
+            if (smoothValid_) {
+                shown = kOldWeight * dbSmooth_[idx] + kNewWeight * shown;
+            }
+            dbSmooth_[idx] = shown;
+            // 峰值判定用未平滑的原始值：自测要能逐格核对（平滑会把峰值压掉一点）
+            const double v = std::clamp(double(shown) / kDisplayMaxDb, 0.0, 1.0);
             const int y = (k + dopplerBins_ / 2) % dopplerBins_;
             img.setPixel(rb, y, jet(v));
             if (db > bestDb) {
@@ -255,6 +293,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
             }
         }
     }
+    smoothValid_ = true;
     if (peakX) {
         *peakX = bestX;
     }

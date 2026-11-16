@@ -70,6 +70,61 @@ QString describeCommandFrame(const QByteArray &bytes)
     }
     return label;
 }
+
+// 四个传感器画面：等宽、正方形、整体居中。
+//
+// 不用 layout 的 heightForWidth：行高富余时 QBoxLayout 会把子项拉高（sizePolicy
+// 允许伸展），四块就成了竖长条。这里自己算几何，边长取「等分宽度」和「可用高度」
+// 的较小值，四块必然一样大、也都是 1:1。
+class SquareViewRow : public QWidget
+{
+public:
+    explicit SquareViewRow(QWidget *parent = nullptr) : QWidget(parent) {}
+
+    void setViews(const QVector<QPair<QString, QLabel *>> &views)
+    {
+        views_ = views;
+        for (const auto &v : views_) {
+            auto *cap = new QLabel(v.first, this);
+            cap->setStyleSheet(QStringLiteral("color:#444; font-weight:bold;"));
+            caps_.append(cap);
+            v.second->setParent(this);
+            v.second->show();
+        }
+        relayout();
+    }
+
+    QSize sizeHint() const override { return QSize(4 * 260 + 3 * kGap, 260 + kCaptionH); }
+    QSize minimumSizeHint() const override { return QSize(4 * 150 + 3 * kGap, 150 + kCaptionH); }
+
+protected:
+    void resizeEvent(QResizeEvent *) override { relayout(); }
+
+private:
+    static constexpr int kGap = 8;       // 块间距
+    static constexpr int kCaptionH = 20; // 标题行高
+
+    void relayout()
+    {
+        const int n = views_.size();
+        if (n <= 0) {
+            return;
+        }
+        const int side = std::max(80, std::min((width() - kGap * (n - 1)) / n,
+                                               height() - kCaptionH));
+        const int rowW = side * n + kGap * (n - 1);
+        int x = (width() - rowW) / 2;
+        const int y = std::max(0, (height() - kCaptionH - side) / 2);
+        for (int i = 0; i < n; ++i) {
+            caps_.at(i)->setGeometry(x, y, side, kCaptionH);
+            views_.at(i).second->setGeometry(x, y + kCaptionH, side, side);
+            x += side + kGap;
+        }
+    }
+
+    QVector<QPair<QString, QLabel *>> views_;
+    QVector<QLabel *> caps_;
+};
 } // namespace
 
 LiteMainWindow::LiteMainWindow(QWidget *parent)
@@ -255,6 +310,13 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
     connect(iwr_, &Iwr6843Radar::aligned, this, &LiteMainWindow::onIwrAligned);
     connect(iwr_, &Iwr6843Radar::frameReady, this, &LiteMainWindow::onIwrFrame);
+    // RD 直接从收包线程送进 RD 线程：不经过主线程，少一次 393 KB 拷贝和一次
+    // 事件循环中转。主线程只在 onIwrFrame 里把帧转给落盘线程。
+    connect(iwr_, &Iwr6843Radar::frameReady, iwrRdWorker_,
+            [w = iwrRdWorker_](const QByteArray &frame, qint64 tsMs, int, bool gapFilled) {
+                w->enqueueFrame(frame, tsMs, gapFilled);
+            },
+            Qt::QueuedConnection);
     connect(iwrRdWorker_, &Iwr6843RdWorker::rdImageReady, this, &LiteMainWindow::onIwrRdImage,
             Qt::QueuedConnection);
     connect(iwrRdWorker_, &Iwr6843RdWorker::rdPeakReady, this, &LiteMainWindow::onIwrRdPeak,
@@ -514,55 +576,40 @@ void LiteMainWindow::buildUi()
     capRow->addWidget(recStatusLabel_, 1);
     root->addWidget(capBox);
 
-    // ---- 显示区：四路画面同一行（RGB / 深度 / 华为 RD / IWR6843 RD）----
-    // 四块都按 KeepAspectRatio 缩放，各自黑底居中；给的最小尺寸只保证不塌成
-    // 一条缝，实际大小由窗口宽度按下面的 stretch 分。
+    // ---- 显示区：四路画面同一行，等宽正方形（RGB / 深度 / 华为 RD / IWR6843 RD）----
+    // 四块都由 SquareViewRow 手动摆位，边长相同；画面本身按 KeepAspectRatio 居中
+    // 缩放，所以 16:9 的视频在正方形面板里会上下留黑，不会被拉扁。
     auto makeView = [center](const QString &text) {
         auto *label = new QLabel(center);
         label->setAlignment(Qt::AlignCenter);
         label->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
         label->setText(text);
-        // sizeHint 由 pixmap 决定，若参与布局会在窗口拉伸时反馈放大，
-        // 这里让它完全听 layout 的
+        // 几何由 SquareViewRow 直接给，这里不要再留最小尺寸，否则小块拉不回去
+        label->setMinimumSize(0, 0);
         label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         return label;
     };
 
     videoLabel_ = makeView(QStringLiteral("RGB 视频（等待摄像头）"));
-    videoLabel_->setMinimumSize(200, 120);
     videoLabel_->setToolTip(QStringLiteral("彩色视频；RealSense 源下与深度图同一时刻"));
 
     depthLabel_ = makeView(QStringLiteral("深度图（选择 RealSense 视频源）"));
-    depthLabel_->setMinimumSize(180, 140);
     depthLabel_->setToolTip(QStringLiteral("RealSense Z16 伪彩，近蓝远红"));
 
     rdMapLabel_ = makeView(QStringLiteral("华为雷达 RD 谱（等待雷达帧）"));
-    rdMapLabel_->setMinimumSize(180, 180);
     rdMapLabel_->setToolTip(QStringLiteral("华为雷达的距离-多普勒功率图"));
 
     iwrRdLabel_ = makeView(QStringLiteral("IWR6843 RD 谱"));
-    iwrRdLabel_->setMinimumSize(180, 180);
     iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
 
-    // 每块显示都带一行小标题，否则有画面之后就分不清哪边是什么
-    auto makeTitled = [center](const QString &title, QLabel *content) {
-        auto *box = new QVBoxLayout();
-        box->setSpacing(2);
-        auto *caption = new QLabel(title, center);
-        caption->setStyleSheet(QStringLiteral("color:#444; font-weight:bold;"));
-        box->addWidget(caption);
-        box->addWidget(content, 1);
-        return box;
-    };
-
-    auto *displayRow = new QHBoxLayout();
-    displayRow->setSpacing(8);
-    // 视频是 16:9、深度 4:3、两张 RD 都是方的：按 4:3:3:3 分，缩放后各块高度接近
-    displayRow->addLayout(makeTitled(QStringLiteral("① RGB 视频"), videoLabel_), 4);
-    displayRow->addLayout(makeTitled(QStringLiteral("② 深度图（近蓝远红）"), depthLabel_), 3);
-    displayRow->addLayout(makeTitled(QStringLiteral("③ 华为雷达 RD 谱"), rdMapLabel_), 3);
-    displayRow->addLayout(makeTitled(QStringLiteral("④ IWR6843 RD 谱"), iwrRdLabel_), 3);
-    root->addLayout(displayRow, 1);
+    auto *viewRow = new SquareViewRow(center);
+    viewRow->setViews({
+        {QStringLiteral("① RGB 视频"), videoLabel_},
+        {QStringLiteral("② 深度图（近蓝远红）"), depthLabel_},
+        {QStringLiteral("③ 华为雷达 RD 谱"), rdMapLabel_},
+        {QStringLiteral("④ IWR6843 RD 谱"), iwrRdLabel_},
+    });
+    root->addWidget(viewRow, 1);
 
     // ---- 状态与日志 ----
     auto *statusRow = new QHBoxLayout();
@@ -2245,15 +2292,15 @@ void LiteMainWindow::onIwrStopClicked()
     }
 }
 
-void LiteMainWindow::onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame)
+void LiteMainWindow::onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame,
+                                bool gapFilled)
 {
     if (iwrRecorder_->isRecording()) {
         iwrRecorder_->saveFrame(frame, tsMs, packetsInFrame);
     }
-    // RD 是纯展示：处理不过来时 worker 内部只留最新一帧，绝不反压采集
-    QMetaObject::invokeMethod(
-        iwrRdWorker_, [w = iwrRdWorker_, frame, tsMs]() { w->enqueueFrame(frame, tsMs); },
-        Qt::QueuedConnection);
+    // RD 图由构造函数里那条 radar -> worker 的直连负责（不经主线程），
+    // 这里只管落盘；gapFilled 的帧 worker 会自己跳过。
+    Q_UNUSED(gapFilled)
 }
 
 void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
@@ -2274,7 +2321,14 @@ void LiteMainWindow::onIwrRdPeak(int x, int y, double db, qint64 tsMs)
 
 void LiteMainWindow::onIwrStatsText(const QString &text)
 {
-    iwrStatusLabel_->setText(text);
+    const qint64 skipped = iwrRdWorker_ ? iwrRdWorker_->skippedGapFrames() : 0;
+    if (skipped > 0) {
+        // 跳过的是「补过零」的坏帧：告诉用户画面为什么偶尔停一下
+        iwrStatusLabel_->setText(
+            QStringLiteral("%1 · 跳过 %2 帧(丢包)").arg(text).arg(skipped));
+    } else {
+        iwrStatusLabel_->setText(text);
+    }
 }
 
 void LiteMainWindow::onIwrAligned(int dropSamples, double sharpness)
