@@ -30,6 +30,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QSerialPortInfo>
 #include <QSpinBox>
 #include <QTextCursor>
@@ -246,8 +247,9 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         iwrPortCombo_->setEnabled(!running);
         iwrRefreshButton_->setEnabled(!running);
         if (!running) {
+            lastIwrRdImage_ = QImage();
             iwrRdLabel_->setPixmap(QPixmap());
-            iwrRdLabel_->setText(QStringLiteral("IWR6843\nRD 谱"));
+            iwrRdLabel_->setText(QStringLiteral("IWR6843 RD 谱"));
         }
     });
     connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
@@ -337,13 +339,23 @@ LiteMainWindow::~LiteMainWindow()
 // ---------------------------------------------------------------------------
 void LiteMainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RadarSystem Lite — 视频 + RD 谱采集"));
-    resize(1320, 880);
+    setWindowTitle(QStringLiteral("RadarSystem Lite — RGB / 深度 / 华为雷达 / IWR6843 四路采集"));
+    // 四路画面并排后横向变宽、纵向反而更紧。默认尺寸按可用桌面收一下：
+    // 125% 缩放的 1080p 桌面上逻辑高度只有 864，写死 940 会顶到屏幕外面。
+    const QRect avail = screen() ? screen()->availableGeometry() : QRect(0, 0, 1440, 900);
+    resize(qBound(1180, int(avail.width() * 0.94), 1720),
+           qBound(720, int(avail.height() * 0.92), 1000));
 
     auto *center = new QWidget(this);
     auto *root = new QVBoxLayout(center);
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
+
+    // 控制区排成两行（每行两个分组），把纵向空间尽量留给下面的四路画面
+    auto *ctrlTopRow = new QHBoxLayout();
+    ctrlTopRow->setSpacing(6);
+    auto *ctrlMidRow = new QHBoxLayout();
+    ctrlMidRow->setSpacing(6);
 
     // ---- 串口 ----
     auto *serialBox = new QGroupBox(QStringLiteral("雷达串口"), center);
@@ -369,7 +381,7 @@ void LiteMainWindow::buildUi()
     serialRow->addWidget(connectButton_);
     serialRow->addWidget(disconnectButton_);
     serialRow->addStretch(1);
-    root->addWidget(serialBox);
+    ctrlTopRow->addWidget(serialBox, 1);
 
     // ---- 雷达参数配置 ----
     auto *cfgBox = new QGroupBox(QStringLiteral("雷达参数配置"), center);
@@ -390,7 +402,8 @@ void LiteMainWindow::buildUi()
     cfgRow->addWidget(continueCmdButton_);
     cfgRow->addSpacing(12);
     cfgRow->addWidget(cfgStatusLabel_, 1);
-    root->addWidget(cfgBox);
+    ctrlTopRow->addWidget(cfgBox, 1);
+    root->addLayout(ctrlTopRow);
 
     // ---- 摄像头 ----
     auto *camBox = new QGroupBox(QStringLiteral("摄像头"), center);
@@ -408,19 +421,20 @@ void LiteMainWindow::buildUi()
     camRow->addWidget(cameraButton_);
     camRow->addSpacing(12);
     camRow->addWidget(cameraStatusLabel_, 1);
-    root->addWidget(camBox);
+    ctrlMidRow->addWidget(camBox, 1);
 
     // ---- IWR6843（TI + DCA1000）----
     // 与上面的华为雷达是两个独立通道：配置走 CLI 串口、数据走 UDP，
-    // 所以能同时采集，互不干扰。
+    // 所以能同时采集，互不干扰。RD 图已经挪到下面和另外三路并排，
+    // 这个分组只放操作项。
     auto *iwrBox = new QGroupBox(
         QStringLiteral("IWR6843（TI IWR6843 + DCA1000EVM，可与华为雷达同时采集）"), center);
-    auto *iwrOuter = new QHBoxLayout(iwrBox);
-    iwrOuter->setContentsMargins(8, 6, 8, 6);
-    auto *iwrCol = new QVBoxLayout();
+    auto *iwrCol = new QVBoxLayout(iwrBox);
+    iwrCol->setContentsMargins(8, 6, 8, 6);
     iwrCol->setSpacing(4);
 
     auto *iwrRow = new QHBoxLayout();
+    iwrRow->setSpacing(6);
     iwrPortCombo_ = new QComboBox(iwrBox);
     iwrPortCombo_->setMinimumWidth(120);
     iwrPortCombo_->setToolTip(QStringLiteral("XDS110 的 Application/User UART（MI_00）才是 mmwDemo CLI 口"));
@@ -431,35 +445,30 @@ void LiteMainWindow::buildUi()
         "随后把整帧原始 ADC 落盘（约 7.9 MB/s，注意磁盘）"));
     iwrStopButton_ = new QPushButton(QStringLiteral("停止"), iwrBox);
     iwrStopButton_->setEnabled(false);
-    iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存原始 ADC"), iwrBox);
-    iwrSaveCheck_->setChecked(true);
-    iwrSaveCheck_->setToolTip(QStringLiteral(
-        "iwr6843_adc.bin：每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时）"));
     iwrRow->addWidget(new QLabel(QStringLiteral("CLI:"), iwrBox));
     iwrRow->addWidget(iwrPortCombo_);
     iwrRow->addWidget(iwrRefreshButton_);
     iwrRow->addWidget(iwrStartButton_);
     iwrRow->addWidget(iwrStopButton_);
-    iwrRow->addWidget(iwrSaveCheck_);
     iwrRow->addStretch(1);
     iwrCol->addLayout(iwrRow);
 
+    auto *iwrRow2 = new QHBoxLayout();
+    iwrRow2->setSpacing(6);
+    iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存原始 ADC"), iwrBox);
+    iwrSaveCheck_->setChecked(true);
+    iwrSaveCheck_->setToolTip(QStringLiteral(
+        "iwr6843_adc.bin：每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时）"));
     iwrStatusLabel_ = new QLabel(QStringLiteral("IWR6843: 未启动"), iwrBox);
     iwrStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
     iwrStatusLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    iwrCol->addWidget(iwrStatusLabel_);
-    iwrCol->addStretch(1);
+    iwrRow2->addWidget(iwrSaveCheck_);
+    iwrRow2->addSpacing(8);
+    iwrRow2->addWidget(iwrStatusLabel_, 1);
+    iwrCol->addLayout(iwrRow2);
 
-    iwrRdLabel_ = new QLabel(iwrBox);
-    iwrRdLabel_->setFixedSize(180, 180);
-    iwrRdLabel_->setAlignment(Qt::AlignCenter);
-    iwrRdLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    iwrRdLabel_->setText(QStringLiteral("IWR6843\nRD 谱"));
-    iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
-
-    iwrOuter->addLayout(iwrCol, 1);
-    iwrOuter->addWidget(iwrRdLabel_);
-    root->addWidget(iwrBox);
+    ctrlMidRow->addWidget(iwrBox, 1);
+    root->addLayout(ctrlMidRow);
 
     // ---- 采集 ----
     auto *capBox = new QGroupBox(QStringLiteral("数据采集"), center);
@@ -505,24 +514,35 @@ void LiteMainWindow::buildUi()
     capRow->addWidget(recStatusLabel_, 1);
     root->addWidget(capBox);
 
-    // ---- 显示区：视频 + RD 谱 ----
-    videoLabel_ = new QLabel(center);
-    videoLabel_->setMinimumSize(640, 360);
-    videoLabel_->setAlignment(Qt::AlignCenter);
-    videoLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    videoLabel_->setText(QStringLiteral("视频（等待摄像头）"));
+    // ---- 显示区：四路画面同一行（RGB / 深度 / 华为 RD / IWR6843 RD）----
+    // 四块都按 KeepAspectRatio 缩放，各自黑底居中；给的最小尺寸只保证不塌成
+    // 一条缝，实际大小由窗口宽度按下面的 stretch 分。
+    auto makeView = [center](const QString &text) {
+        auto *label = new QLabel(center);
+        label->setAlignment(Qt::AlignCenter);
+        label->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
+        label->setText(text);
+        // sizeHint 由 pixmap 决定，若参与布局会在窗口拉伸时反馈放大，
+        // 这里让它完全听 layout 的
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        return label;
+    };
 
-    rdMapLabel_ = new QLabel(center);
-    rdMapLabel_->setMinimumSize(360, 360);
-    rdMapLabel_->setAlignment(Qt::AlignCenter);
-    rdMapLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    rdMapLabel_->setText(QStringLiteral("RD 谱（等待雷达帧）"));
+    videoLabel_ = makeView(QStringLiteral("RGB 视频（等待摄像头）"));
+    videoLabel_->setMinimumSize(200, 120);
+    videoLabel_->setToolTip(QStringLiteral("彩色视频；RealSense 源下与深度图同一时刻"));
 
-    depthLabel_ = new QLabel(center);
-    depthLabel_->setMinimumSize(360, 270);
-    depthLabel_->setAlignment(Qt::AlignCenter);
-    depthLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-    depthLabel_->setText(QStringLiteral("深度图（选择 RealSense 视频源）"));
+    depthLabel_ = makeView(QStringLiteral("深度图（选择 RealSense 视频源）"));
+    depthLabel_->setMinimumSize(180, 140);
+    depthLabel_->setToolTip(QStringLiteral("RealSense Z16 伪彩，近蓝远红"));
+
+    rdMapLabel_ = makeView(QStringLiteral("华为雷达 RD 谱（等待雷达帧）"));
+    rdMapLabel_->setMinimumSize(180, 180);
+    rdMapLabel_->setToolTip(QStringLiteral("华为雷达的距离-多普勒功率图"));
+
+    iwrRdLabel_ = makeView(QStringLiteral("IWR6843 RD 谱"));
+    iwrRdLabel_->setMinimumSize(180, 180);
+    iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
 
     // 每块显示都带一行小标题，否则有画面之后就分不清哪边是什么
     auto makeTitled = [center](const QString &title, QLabel *content) {
@@ -537,10 +557,11 @@ void LiteMainWindow::buildUi()
 
     auto *displayRow = new QHBoxLayout();
     displayRow->setSpacing(8);
-    displayRow->addLayout(makeTitled(QStringLiteral("视频"), videoLabel_), 3);
-    displayRow->addLayout(makeTitled(QStringLiteral("RD 谱（距离-多普勒功率图）"), rdMapLabel_), 2);
-    displayRow->addLayout(makeTitled(QStringLiteral("深度图（RealSense Z16 伪彩，近蓝远红）"),
-                                     depthLabel_), 3);
+    // 视频是 16:9、深度 4:3、两张 RD 都是方的：按 4:3:3:3 分，缩放后各块高度接近
+    displayRow->addLayout(makeTitled(QStringLiteral("① RGB 视频"), videoLabel_), 4);
+    displayRow->addLayout(makeTitled(QStringLiteral("② 深度图（近蓝远红）"), depthLabel_), 3);
+    displayRow->addLayout(makeTitled(QStringLiteral("③ 华为雷达 RD 谱"), rdMapLabel_), 3);
+    displayRow->addLayout(makeTitled(QStringLiteral("④ IWR6843 RD 谱"), iwrRdLabel_), 3);
     root->addLayout(displayRow, 1);
 
     // ---- 状态与日志 ----
@@ -2006,6 +2027,17 @@ void LiteMainWindow::paintDepth()
                                        Qt::FastTransformation));
 }
 
+void LiteMainWindow::paintIwrRd()
+{
+    if (lastIwrRdImage_.isNull() || !iwrRdLabel_) {
+        return;
+    }
+    // 128x128 放大到面板宽度，和华为 RD 谱一样用平滑插值
+    iwrRdLabel_->setPixmap(QPixmap::fromImage(lastIwrRdImage_)
+                               .scaled(iwrRdLabel_->size(), Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation));
+}
+
 void LiteMainWindow::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event);
@@ -2013,6 +2045,7 @@ void LiteMainWindow::resizeEvent(QResizeEvent *event)
     paintRd();
     paintVideo();
     paintDepth();
+    paintIwrRd();
 }
 
 void LiteMainWindow::updateStatus()
@@ -2228,8 +2261,7 @@ void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
     Q_UNUSED(tsMs)
     lastIwrRdImage_ = image;
     ++iwrRdFrames_;
-    iwrRdLabel_->setPixmap(QPixmap::fromImage(
-        image.scaled(iwrRdLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation)));
+    paintIwrRd();
 }
 
 void LiteMainWindow::onIwrRdPeak(int x, int y, double db, qint64 tsMs)

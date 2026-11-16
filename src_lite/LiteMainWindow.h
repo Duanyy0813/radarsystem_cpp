@@ -139,6 +139,7 @@ private:
     void paintVideo();
     void paintRd();
     void paintDepth();
+    void paintIwrRd();
     // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
     bool startRealSense();
 
