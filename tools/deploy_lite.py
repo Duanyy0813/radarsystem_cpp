@@ -131,6 +131,12 @@ DATA_FILES = [
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
 ]
 
+# 验证报告随包分发（docs/ 下所有「验证报告-*.txt」，逐个映射到包根）。
+# 在 main() 里动态展开，避免每加一份报告都要改这里。
+def validation_reports():
+    docs = Path(__file__).resolve().parent.parent / "docs"
+    return [(p.as_posix(), p.name) for p in sorted(docs.glob("验证报告-*.txt"))]
+
 # qt.conf 放在 bin/（主程序同目录）。Qt 以 exe 所在目录为基准解析这里的相对
 # 路径，所以 ../plugins 指回包根的 plugins/。没有它 Qt 会去 Qt 安装目录或
 # exe 目录下找插件，两种都不存在于发布包。
@@ -355,15 +361,33 @@ def main():
     if bad:
         sys.exit("以下 DLL 不在启动器的搜索目录内，程序会起不来：%s" % bad)
 
-    # ---- 数据文件 ----
+    # ---- 数据文件（含所有验证报告） ----
     data_copied = []
-    for rel, name in DATA_FILES:
+    all_data = list(DATA_FILES) + validation_reports()
+    for rel, name in all_data:
         src = repo / rel
         if src.is_file():
             shutil.copy2(src, out / name)
             data_copied.append(name)
         else:
             print("  [警告] 缺少数据文件: %s" % rel)
+
+    # ---- 红外热像驱动 + 一键安装脚本 ----
+    # 摄像头内核驱动 libusb0.sys 每台新电脑要装一次（绿色程序本身不装驱动）。
+    # 整目录拷到包根「红外驱动/」，现场右键 bat 管理员运行即可，不必翻手册。
+    ir_src = repo / "tools" / "ir_driver"
+    ir_dst_name = "红外驱动"
+    ir_copied = []
+    if ir_src.is_dir():
+        ir_dst = out / ir_dst_name
+        ir_dst.mkdir(parents=True, exist_ok=True)
+        for f in sorted(ir_src.iterdir()):
+            if f.is_file():
+                shutil.copy2(f, ir_dst / f.name)
+                ir_copied.append(f.name)
+        print("  红外驱动 %d 个: %s/" % (len(ir_copied), ir_dst_name))
+    else:
+        print("  [警告] 缺少红外驱动目录: %s" % ir_src)
 
     # ---- 报告 ----
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 1048576.0

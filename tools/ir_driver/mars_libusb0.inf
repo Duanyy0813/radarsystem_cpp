@@ -1,0 +1,47 @@
+[Version]
+Signature="$Windows NT$"
+Class=USB
+ClassGUID={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%PROVIDER%
+CatalogFile=mars_libusb0.cat
+DriverVer=01/17/2012,1.2.6.0
+PnpLockdown=1
+
+[SourceDisksNames]
+1=%DISK%
+
+[SourceDisksFiles]
+libusb0.sys=1
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[Manufacturer]
+%PROVIDER%=DeviceList,NTamd64
+
+[DeviceList.NTamd64]
+%DEVICE%=Install, USB\VID_04B4&PID_F7F7
+
+[Install]
+CopyFiles=@libusb0.sys
+AddReg=InstAddReg
+
+[InstAddReg]
+HKR,,DevLoader,,*ntkern
+HKR,,NTMPDriver,,libusb0.sys
+
+[Install.Services]
+AddService=libusb0mars,0x00000002,ServiceInstall
+
+[ServiceInstall]
+DisplayName=%SERVICE%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\libusb0.sys
+
+[Strings]
+PROVIDER="libusb-win32"
+DEVICE="Mars thermal camera (libusb-win32)"
+SERVICE="libusb0 Mars camera"
+DISK="libusb-win32 driver disk"

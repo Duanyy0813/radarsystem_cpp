@@ -153,6 +153,10 @@ Windows 媒体框架拿到的帧时间戳（QVideoFrame::startTime），再用�
   · 必须是 64 位程序（SDK 只有 x64）；驱动为 libusb-win32，服务名 libusb0mars。
   · SDK 依赖 libusb0.dll，两个 DLL 必须在一起。发布包已经把它们放进 bin/；
     换机自己调试时可用环境变量 RADAR_IR_DLL 指向 GuideUSB2LiveStream.dll。
+  · 换到新电脑：程序本身绿色免安装，但摄像头内核驱动要装一次 —— 发布包根目录
+    「红外驱动/」里有 libusb0.sys 和一键脚本，右键「安装红外驱动.bat」→
+    以管理员身份运行即可（自动信任证书 + pnputil 装驱动 + 自检）。详细步骤与
+    常见问题见该目录下的「红外驱动安装说明.txt」。32 位系统用不了。
   · 开流前程序用 SetupAPI 检查设备是否在线，没插设备不会开流（SDK 在没设备时
     开流可能返回成功、随后关流崩溃）。
   · 出 256×192 int16 原始 A/D，约 31 fps；数值偏置约 3600，不是温度。

@@ -1,0 +1,42 @@
+================================================================================
+Mars 红外热像（GUIDE mini212）—— 新电脑安装说明
+================================================================================
+
+程序本身（RadarSystem Lite + GuideUSB2LiveStream.dll + libusb0.dll）是绿色免
+安装的，拷过去就能跑。但摄像头的内核驱动 libusb0.sys 必须在每台新电脑装一次
+——设备没有 Windows 标准类驱动，不装驱动点「打开红外」会提示"未检测到模组"。
+
+【一键安装（推荐）】
+  1. 把整个发布包解压到任意目录（路径最好不含中文和空格）。
+  2. 进入「红外驱动」目录，右键「安装红外驱动.bat」→ 以管理员身份运行。
+     - 会弹 UAC 就点"是"；脚本自动：信任签名证书 → 装驱动 → 自检。
+  3. 看到「安装完成」后，插上摄像头（装之前插上也可以），打开 RadarSystem Lite，
+     点「打开红外」，约 1~2 秒出图。
+  4. 若画面左右与真实场景相反：设环境变量 RADAR_IR_MIRROR=0 后重启程序。
+
+【手动安装（一键脚本失败时）】
+  管理员 PowerShell，在本目录执行：
+    Import-Certificate -FilePath .\mars.cer -CertStoreLocation Cert:\LocalMachine\Root
+    Import-Certificate -FilePath .\mars.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+    pnputil /add-driver .\mars_libusb0.inf /install
+  自检：
+    sc query libusb0mars        （应 RUNNING）
+    设备管理器里 "Mars thermal camera (libusb-win32)" 无感叹号
+
+【常见问题】
+  · 提示"服务已标记为删除"：本机以前手工建过名为 libusb0 的服务。重启电脑后
+    重跑脚本即可（本 INF 用的是 libusb0mars，不受影响）。
+  · 提示"驱动包缺失或无效"：确认 libusb0.sys / .cat / .inf 三个文件都在本目录，
+    且是完整拷贝（不要单独复制 inf）。
+  · 必须 64 位 Windows；32 位系统加载不了 SDK。
+  · 换 USB 口后若设备异常，重新插拔或重启一次。
+
+【文件清单】
+  libusb0.sys          内核驱动（libusb-win32 1.2.6.0 amd64，厂商签名）
+  libusb0.dll          用户态库（程序运行时用，发布包 bin/ 里也有一份）
+  mars_libusb0.inf     驱动 INF（匹配 VID_04B4&PID_F7F7，AddService=libusb0mars）
+  mars_libusb0.cat     目录签名
+  mars.cer             自签名证书公钥（CN=Mars Local Driver）
+  安装红外驱动.bat      一键安装入口（自动提权）
+  install_ir_driver.ps1 实际安装逻辑
+================================================================================
