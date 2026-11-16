@@ -201,6 +201,9 @@ def main():
                     help="realsense2.dll 路径；不传则自动探测 SDK 安装目录。"
                          "它是运行时 LoadLibrary 加载的，不出现在导入表里，"
                          "所以必须由本脚本显式复制；找不到就跳过（程序运行时仍会自行搜索）")
+    ap.add_argument("--netsetup", default=None,
+                    help="DCA1000 网口配置工具 exe；提供则复制到包根 "
+                         "DcaNetworkSetup.exe")
     args = ap.parse_args()
 
     exe = Path(args.exe)
@@ -232,6 +235,13 @@ def main():
     # ---- 启动器（根目录，用户双击/命令行调用的入口） ----
     root_exe_name = "RadarSystemLite.exe"
     shutil.copy2(launcher, out / root_exe_name)
+
+    # ---- DCA 网口配置工具（独立 exe，和主程序权限解耦） ----
+    if args.netsetup:
+        netsetup = Path(args.netsetup)
+        if not netsetup.is_file():
+            sys.exit("找不到 DCA 网口配置工具: %s" % netsetup)
+        shutil.copy2(netsetup, out / "DcaNetworkSetup.exe")
 
     # ---- 主程序进 bin/ ----
     bin_dir = out / "bin"

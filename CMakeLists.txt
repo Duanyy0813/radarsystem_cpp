@@ -164,3 +164,16 @@ if(MINGW)
     # 就能跑起来，所以一个外部依赖都不能有。
     target_link_options(RadarSystemLauncher PRIVATE -static)
 endif()
+
+# DCA1000 网口配置工具：随发布包分发的独立小程序，和主程序权限解耦。
+# 双击时自己申请管理员权限，把接 DCA 的网卡设成 192.168.33.30/24；
+# --list 只枚举网卡。静态链接，拷到新电脑即可运行。
+add_executable(DcaNetworkSetup tools/network_setup/dca_network_setup.cpp)
+set_target_properties(DcaNetworkSetup PROPERTIES
+    OUTPUT_NAME DcaNetworkSetup
+    WIN32_EXECUTABLE ON
+)
+target_link_libraries(DcaNetworkSetup PRIVATE iphlpapi shell32 user32 advapi32 ws2_32)
+if(MINGW)
+    target_link_options(DcaNetworkSetup PRIVATE -static)
+endif()
