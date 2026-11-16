@@ -108,6 +108,14 @@ int main(int argc, char *argv[])
             const int seconds = (listenIdx + 1 < args.size()) ? args.at(listenIdx + 1).toInt() : 6;
             window.startIwrListenSelfTest(seconds > 0 ? seconds : 6);
         }
+        // 四路会话自测：--session-selftest [秒数]，同样用 fake_dca.py 的合成数据，
+        // 但走一遍「开始采集 -> 四路会话目录 -> 自动收尾」，核对 TI 是否落在
+        // 同一目录、csv 的 sessionOffsetMs 是否以 session.json 的 t0 为基准
+        const int sessIdx = args.indexOf(QStringLiteral("--session-selftest"));
+        if (sessIdx >= 0) {
+            const int seconds = (sessIdx + 1 < args.size()) ? args.at(sessIdx + 1).toInt() : 6;
+            window.startSessionSelfTest(seconds > 0 ? seconds : 6);
+        }
     }
 
     const int rc = app.exec();

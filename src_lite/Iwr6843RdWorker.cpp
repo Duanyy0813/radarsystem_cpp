@@ -72,8 +72,6 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
         hannSlow_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numLoops));
     }
     queue_.clear();
-    dbSmooth_.clear();
-    smoothValid_ = false;
 }
 
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
@@ -256,16 +254,13 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
 
     QImage img(n, dopplerBins_, QImage::Format_RGB32);
     img.fill(Qt::black);
-    // 上屏前做一次时域平滑（指数遗忘）。静场下噪声底每帧抖 ±1 dB、散斑逐帧
-    // 独立，画面看起来就像在随机跳；0.55/0.45 的混合在 20 fps 下等效约
-    // 2 帧时间常数，抖动压下去而人走动的轨迹仍然跟得上。
-    constexpr float kOldWeight = 0.55f;
-    constexpr float kNewWeight = 0.45f;
-    const size_t cells = size_t(n) * size_t(dopplerBins_);
-    if (dbSmooth_.size() != cells) {
-        dbSmooth_.assign(cells, 0.0f);
-        smoothValid_ = false;
-    }
+    // 上屏就是这一帧的实测 dB，不做时域平滑。
+    //
+    // 之前这里做过 0.55/0.45 的指数遗忘，那是为了掩盖「补零坏帧」造成的整幅跳变；
+    // 现在坏帧在 enqueueFrame 里直接不出图，剩下的逐帧起伏是传感器的真实噪声，
+    // 抹平它等于把数据改了：静止目标的功率、缓慢移动目标的多普勒都会被人为压低，
+    // 而且读数永远落后真实值半个时间常数。画面要稳就靠把读取做稳（不丢包、
+    // 不补零、不排队），不靠滤波。
     double bestDb = -1e9;
     int bestX = -1;
     int bestY = -1;
@@ -276,14 +271,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 continue; // 留黑
             }
             const double db = 10.0 * std::log10(std::max(row[k], 1e-12) / noise);
-            const size_t idx = size_t(rb) * size_t(dopplerBins_) + size_t(k);
-            float shown = float(db);
-            if (smoothValid_) {
-                shown = kOldWeight * dbSmooth_[idx] + kNewWeight * shown;
-            }
-            dbSmooth_[idx] = shown;
-            // 峰值判定用未平滑的原始值：自测要能逐格核对（平滑会把峰值压掉一点）
-            const double v = std::clamp(double(shown) / kDisplayMaxDb, 0.0, 1.0);
+            const double v = std::clamp(db / kDisplayMaxDb, 0.0, 1.0);
             const int y = (k + dopplerBins_ / 2) % dopplerBins_;
             img.setPixel(rb, y, jet(v));
             if (db > bestDb) {
@@ -293,7 +281,6 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
             }
         }
     }
-    smoothValid_ = true;
     if (peakX) {
         *peakX = bestX;
     }

@@ -354,7 +354,9 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
         emit finished();
         return;
     }
-    // 7.9 MB/s 的突发很容易把默认 64 KB 缓冲打满，收缓冲直接要 16 MB
+    // 7.9 MB/s 的突发很容易把默认 64 KB 缓冲打满，收缓冲直接要 16 MB。
+    // 这里只能"要"，Windows 会在策略上限处静默截断；真被截断了，丢包率会在
+    // 状态栏的「丢包 x%」上如实反映出来，而不是靠代码里补零掩盖。
     sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16 * 1024 * 1024);
 
     SimpleFft fft(numSamples);
@@ -365,6 +367,7 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
     qint64 frames = 0;
     qint64 packets = 0;
     qint64 lost = 0;
+    qint64 gapFrames = 0;   // 补过零的坏帧（丢包被填平）——落盘能查、RD 不出图
     qint64 bytes = 0;
     qint64 winStart = QDateTime::currentMSecsSinceEpoch();
     qint64 winFrames = 0;
@@ -464,6 +467,9 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
                     packetsInFrame = 0;
                     const bool gapFlag = gapFilledInFrame;
                     gapFilledInFrame = false;
+                    if (gapFlag) {
+                        ++gapFrames;
+                    }
                     emit frameReady(frame, QDateTime::currentMSecsSinceEpoch(), inFrame, gapFlag);
                 }
             }
@@ -474,14 +480,14 @@ void Iwr6843UdpReceiver::run(const QString &bindIp, int port, qint64 frameBytes,
         if (span >= 1000) {
             const double fps = double(winFrames) * 1000.0 / double(span);
             const double mbps = double(winBytes) / (double(span) / 1000.0) / 1e6;
-            emit statsChanged(frames, packets, lost, bytes, fps, mbps);
+            emit statsChanged(frames, packets, lost, bytes, fps, mbps, gapFrames);
             winStart = now;
             winFrames = 0;
             winBytes = 0;
         }
     }
 
-    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0);
+    emit statsChanged(frames, packets, lost, bytes, 0.0, 0.0, gapFrames);
     emit finished();
 }
 
@@ -513,7 +519,10 @@ Iwr6843Radar::Iwr6843Radar(QObject *parent)
     connect(receiver_, &Iwr6843UdpReceiver::errorOccurred, this,
             &Iwr6843Radar::errorOccurred, Qt::QueuedConnection);
     udpThread_.setObjectName(QStringLiteral("iwr6843-udp"));
-    udpThread_.start();
+    // 收包线程抬到高优先级：20 Hz × 270 包 = 每秒 5400 次 readDatagram，一旦被
+    // 视频缩放/写盘抢占，socket 缓冲会在几十毫秒内被 DCA 打满，表现出来就是
+    // 「丢包 → 补零 → RD 跳变」。线程里只做 memcpy 与组帧，优先级抬高不会饿死界面。
+    udpThread_.start(QThread::HighPriority);
 
     stepTimer_ = new QTimer(this);
     stepTimer_->setInterval(kLineGapMs);
@@ -1037,7 +1046,7 @@ void Iwr6843Radar::onReceiverFrame(const QByteArray &frame, qint64 tsMs, int pac
 }
 
 void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, qint64 bytes,
-                                   double fps, double mbps)
+                                   double fps, double mbps, qint64 gapFrames)
 {
     stats_.frames = frames;
     stats_.packets = packets;
@@ -1045,6 +1054,7 @@ void Iwr6843Radar::onReceiverStats(qint64 frames, qint64 packets, qint64 lost, q
     stats_.bytes = bytes;
     stats_.fps = fps;
     stats_.mbps = mbps;
+    stats_.gapFrames = gapFrames;
     emit statsTextChanged(statsText());
 }
 
@@ -1066,10 +1076,11 @@ QString Iwr6843Radar::statsText() const
     const double lossPct = (stats_.packets + stats_.lost) > 0
                                ? 100.0 * double(stats_.lost) / double(stats_.packets + stats_.lost)
                                : 0.0;
-    return QStringLiteral("IWR6843: %1 fps · %2 MB/s · 丢包 %3% · 帧 %4 · 对齐 %5")
+    return QStringLiteral("IWR6843: %1 fps · %2 MB/s · 丢包 %3% · 帧 %4 · 坏帧 %5 · 对齐 %6")
         .arg(stats_.fps, 0, 'f', 1)
         .arg(stats_.mbps, 0, 'f', 2)
         .arg(lossPct, 0, 'f', 2)
         .arg(stats_.frames)
+        .arg(stats_.gapFrames)
         .arg(stats_.aligned ? QString::number(stats_.offsetSamples) : QStringLiteral("未锁定"));
 }

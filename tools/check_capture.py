@@ -265,6 +265,46 @@ def check_iwr(report, dirpath, meta, rows, adc_path, csv_path):
            else f"{bad} 的 ADC 几乎全零，写盘或组帧可能错位")
 
 
+def check_session(report, dirpath, iwr_dir):
+    """四路会话对账：session.json 的 t0 是否与各路 csv 的时间戳同源。"""
+    path = os.path.join(dirpath, "session.json")
+    if not os.path.isfile(path):
+        return
+    print("\n-- session.json（四路共同时基）--")
+    s = json.load(open(path, encoding="utf-8"))
+    t0 = int(s.get("t0Ms", 0))
+    streams = s.get("streams", {})
+    enabled = [k for k, v in streams.items() if v.get("enabled")]
+    print(f"  t0={t0} ({s.get('t0Iso')}) | 时长 {s.get('durationSec')} s | "
+          f"启用 {enabled}")
+    report(OK if t0 > 0 else WARN, "t0Ms 有效")
+
+    # 华为那套：frames.csv 的 radarTsMs 应 ≥ t0（录制窗口内的帧）
+    csv_path = os.path.join(dirpath, "frames.csv")
+    if os.path.isfile(csv_path):
+        rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
+        rt = [int(r["radarTsMs"]) for r in rows if r.get("radarTsMs")]
+        if rt:
+            report(OK if min(rt) >= t0 else WARN,
+                   f"华为雷达帧时间戳都在 t0 之后（最早 {min(rt) - t0:+d} ms）")
+
+    # TI 那套：sessionOffsetMs 必须等于 tsMs - t0
+    iwr_csv = os.path.join(iwr_dir, "iwr6843_frames.csv")
+    if os.path.isfile(iwr_csv):
+        rows = list(csv.DictReader(open(iwr_csv, encoding="utf-8")))
+        ok = bool(rows) and all(int(r["sessionOffsetMs"]) == int(r["tsMs"]) - t0
+                                for r in rows if "sessionOffsetMs" in r)
+        if rows:
+            first = int(rows[0]["sessionOffsetMs"])
+            last = int(rows[-1]["sessionOffsetMs"])
+            print(f"  TI 帧相对 t0：首帧 {first:+d} ms，末帧 {last:+d} ms")
+            report(OK if ok else WARN, "TI 的 sessionOffsetMs = tsMs - t0（同一基准）")
+        gaps = [r for r in rows if r.get("gapFilled", "0") not in ("0", "")]
+        report(OK if not gaps else WARN,
+               "TI 没有补零坏帧" if not gaps
+               else f"TI 有 {len(gaps)} 帧丢包补零（gapFilled=1，离线处理请跳过）")
+
+
 def check(dirpath):
     print("=" * 78)
     print(dirpath)
@@ -287,21 +327,29 @@ def check(dirpath):
     avi_path = os.path.join(dirpath, "camera.avi")
 
     # ---- IWR6843 目录：另一条链路，产物名与华为那套完全不同，单独走一套检查 ----
-    iwr_csv = os.path.join(dirpath, "iwr6843_frames.csv")
-    iwr_adc = os.path.join(dirpath, "iwr6843_adc.bin")
+    # 四路同步采集时它在 <会话目录>/iwr6843/ 下，与视频/深度/华为雷达同处一个会话；
+    # 单独推流 + 自测时仍是 captures/iwr6843_<时间戳>/ 这个独立目录。
+    iwr_dir = os.path.join(dirpath, "iwr6843")
+    if not os.path.isdir(iwr_dir):
+        iwr_dir = dirpath
+    iwr_csv = os.path.join(iwr_dir, "iwr6843_frames.csv")
+    iwr_adc = os.path.join(iwr_dir, "iwr6843_adc.bin")
     if os.path.isfile(iwr_csv) or os.path.isfile(iwr_adc):
-        meta = json.load(open(meta_path, encoding="utf-8")) if os.path.isfile(meta_path) else {}
         if not os.path.isfile(iwr_csv):
             report(WARN, "缺少 iwr6843_frames.csv（只有 adc.bin：写盘中断？）")
-            return warn
-        if not os.path.isfile(iwr_adc):
+        elif not os.path.isfile(iwr_adc):
             report(WARN, "缺少 iwr6843_adc.bin（只落帧索引、没存原始数据？）")
-            return warn
-        rows = list(csv.DictReader(open(iwr_csv, encoding="utf-8")))
-        if not meta:
-            report(WARN, "缺少 metadata.json")
-        check_iwr(report, dirpath, meta, rows, iwr_adc, iwr_csv)
-        return warn
+        else:
+            iwr_meta_path = os.path.join(iwr_dir, "metadata.json")
+            iwr_meta = (json.load(open(iwr_meta_path, encoding="utf-8"))
+                        if os.path.isfile(iwr_meta_path) else {})
+            if not iwr_meta:
+                report(WARN, "缺少 IWR6843 的 metadata.json")
+            rows = list(csv.DictReader(open(iwr_csv, encoding="utf-8")))
+            check_iwr(report, iwr_dir, iwr_meta, rows, iwr_adc, iwr_csv)
+            check_session(report, dirpath, iwr_dir)
+            if iwr_dir == dirpath:
+                return warn   # 独立目录：只有 TI 这一路，没有华为那套可核
 
     if not os.path.isfile(csv_path):
         report(WARN, "缺少 frames.csv")
@@ -406,6 +454,12 @@ def check(dirpath):
         return warn
     print("\n-- raw_serial.dat --")
     raw = scan_raw(raw_path)
+    if raw["bytes"] == 0:
+        # 四路会话里没有接华为雷达时就会这样（TI 那路照常存），不算异常
+        print("  0 B（本次没有华为雷达字节）")
+        report(OK, "空文件不进帧边界检查")
+        check_depth(report, dirpath, meta, avi_path)
+        return warn
     print(f"  {raw['bytes']} B | 有效包 {raw['bags']} | payloadLen {raw['payload_lens']} | "
           f"包头前导 {raw['head_bytes']} B / 尾部残余 {raw['tail_bytes']} B")
     report(OK if raw["bad_tail"] == 0 else WARN,

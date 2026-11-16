@@ -59,12 +59,10 @@ private:
     std::vector<float> hannSlow_;
     int dopplerBins_ = 128;
 
-    // 显示用的时域平滑（只作用于上屏的 dB，不动峰值判定与落盘数据）。
-    // 噪声底每帧会抖 ±1 dB 左右，加上 12 个通道累加后散斑逐帧随机，
-    // 不平滑时静场看起来像在「跳」；20 fps 下 2~3 帧的等效时间常数
-    // 既压住散斑，又不影响看人走动。
-    std::vector<float> dbSmooth_;
-    bool smoothValid_ = false;
+    // 上屏的 dB 直接取本帧实测值，不做任何时域滤波：画面/数值就是这一帧
+    // 传感器读到的数据。想让画面稳，唯一正确的方向是把「读」做稳（不丢包、
+    // 不补零），而不是把看起来抖动的数据抹平 —— 平滑会把真实变化也一起抹掉，
+    // 静止目标与缓慢移动的目标分不出来。
     static constexpr int kMaxGapSkipStreak = 5;   // 连续跳过上限，超过就放一张
     int gapStreak_ = 0;
     std::atomic<qint64> skippedGapFrames_{0};

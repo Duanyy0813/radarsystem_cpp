@@ -76,6 +76,11 @@ public:
     // 只听模式自测（--iwr-listen <秒>）：不配置雷达、不发 DCA 命令，只收 UDP，
     // 配 tools/fake_dca.py 的合成数据验证组帧/对齐/RD/落盘，雷达不在位也能跑。
     void startIwrListenSelfTest(int seconds);
+    // 四路会话自测（--session-selftest <秒>）：只听模式收合成数据，然后走一遍
+    // 「开始采集」，核对 TI 数据是否落进同一会话目录、csv 的 sessionOffsetMs
+    // 是否以 session.json 的 t0 为基准。没有相机/华为雷达时这是唯一能跑的
+    // 端到端验证。
+    void startSessionSelfTest(int seconds);
 
 private slots:
     void refreshPorts();
@@ -147,6 +152,17 @@ private:
     QString resolveIwrConfigPath() const;
     void tickIwrSelfTest();
     void verifyIwrSelfTest(const QString &dirPath, int frames, qint64 bytes);
+    // 四路同步采集：IWR6843 跟着「开始采集 / 停止采集」起停，产物落在同一个
+    // captures/capture_<时间戳>/ 会话里（子目录 iwr6843/），并写 session.json
+    // 记录四路共同时基 t0。
+    void startIwrSessionRecording();
+    void finishIwrSessionRecording(const QString &reason);
+    void writeSessionJson(const QString &dirPath, qint64 t0Ms, int durationSec);
+    // 状态栏文字 = 统计行 + 本帧实测峰值（20 Hz 更新，读的是传感器当帧的数）
+    void refreshIwrStatusLabel();
+    // 四路会话自测的采样阶段与校验
+    void tickSessionSelfTest();
+    void verifySessionSelfTest(const QString &iwrDirPath, int frames, qint64 bytes);
 
     // ---- 串口与命令 ----
     SerialManager *serialManager_ = nullptr;
@@ -286,6 +302,7 @@ private:
     QCheckBox *iwrSaveCheck_ = nullptr;
     QLabel *iwrStatusLabel_ = nullptr;
     QLabel *iwrRdLabel_ = nullptr;
+    QString iwrStatsText_;       // 最近一次统计行（峰值要叠加在它后面，别互相覆盖）
     QImage lastIwrRdImage_;
     qint64 iwrRdFrames_ = 0;     // 收到的 RD 图数量（自测核对用）
     int iwrPeakX_ = -1;          // 最近一帧 RD 的最强单元（由 worker 直接报，不从像素反推）
@@ -298,6 +315,12 @@ private:
     qint64 iwrSelfTestStartMs_ = 0;
     qint64 iwrSelfTestEndMs_ = 0;
     QTimer iwrSelfTestTimer_;
+    // 四路会话自测（--session-selftest）
+    bool sessionSelfTest_ = false;
+    bool sessionSelfTestStarted_ = false;   // 采集是否已经开起来
+    int sessionSelfTestSeconds_ = 6;
+    qint64 sessionSelfTestStartMs_ = 0;
+    QTimer sessionSelfTestTimer_;
 
     // ---- 统计与节流 ----
     QTimer rateTimer_;    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;

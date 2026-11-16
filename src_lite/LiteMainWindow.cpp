@@ -305,6 +305,10 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
             lastIwrRdImage_ = QImage();
             iwrRdLabel_->setPixmap(QPixmap());
             iwrRdLabel_->setText(QStringLiteral("IWR6843 RD 谱"));
+            // 停流后别把最后一帧的读数留在状态栏上，会让人以为还在更新。
+            // 峰值字段不清：自测要在停流之后才核对它（清掉就把校验结果变成 -1）
+            iwrStatsText_.clear();
+            iwrStatusLabel_->setText(QStringLiteral("IWR6843: 已停止"));
         }
     });
     connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
@@ -335,11 +339,14 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
                                .arg(dir));
                 if (iwrSelfTest_) {
                     verifyIwrSelfTest(dir, frames, bytes);
+                } else if (sessionSelfTest_) {
+                    verifySessionSelfTest(dir, frames, bytes);
                 }
             });
 
     iwrSelfTestTimer_.setInterval(500);
     connect(&iwrSelfTestTimer_, &QTimer::timeout, this, [this]() { tickIwrSelfTest(); });
+    connect(&sessionSelfTestTimer_, &QTimer::timeout, this, [this]() { tickSessionSelfTest(); });
 
     iwrConfigPath_ = resolveIwrConfigPath();
     refreshIwrPorts();
@@ -490,7 +497,7 @@ void LiteMainWindow::buildUi()
     // 所以能同时采集，互不干扰。RD 图已经挪到下面和另外三路并排，
     // 这个分组只放操作项。
     auto *iwrBox = new QGroupBox(
-        QStringLiteral("IWR6843（TI IWR6843 + DCA1000EVM，可与华为雷达同时采集）"), center);
+        QStringLiteral("IWR6843（TI + DCA1000EVM）"), center);
     auto *iwrCol = new QVBoxLayout(iwrBox);
     iwrCol->setContentsMargins(8, 6, 8, 6);
     iwrCol->setSpacing(4);
@@ -501,11 +508,12 @@ void LiteMainWindow::buildUi()
     iwrPortCombo_->setMinimumWidth(120);
     iwrPortCombo_->setToolTip(QStringLiteral("XDS110 的 Application/User UART（MI_00）才是 mmwDemo CLI 口"));
     iwrRefreshButton_ = new QPushButton(QStringLiteral("刷新"), iwrBox);
-    iwrStartButton_ = new QPushButton(QStringLiteral("开始推流并采集"), iwrBox);
+    iwrStartButton_ = new QPushButton(QStringLiteral("开始推流"), iwrBox);
     iwrStartButton_->setToolTip(QStringLiteral(
-        "下发 config 里的 mmwDemo 配置 → sensorStart → 初始化 DCA1000 → RECORD_START，\n"
-        "随后把整帧原始 ADC 落盘（约 7.9 MB/s，注意磁盘）"));
-    iwrStopButton_ = new QPushButton(QStringLiteral("停止"), iwrBox);
+        "下发 config 里的 mmwDemo 配置 → sensorStart → 初始化 DCA1000 → RECORD_START。\n"
+        "这一步只让雷达开始出数（RD 谱实时刷新），并不落盘；\n"
+        "落盘由下面的「开始采集」统一控制，四路一起起停。"));
+    iwrStopButton_ = new QPushButton(QStringLiteral("停止推流"), iwrBox);
     iwrStopButton_->setEnabled(false);
     iwrRow->addWidget(new QLabel(QStringLiteral("CLI:"), iwrBox));
     iwrRow->addWidget(iwrPortCombo_);
@@ -517,15 +525,13 @@ void LiteMainWindow::buildUi()
 
     auto *iwrRow2 = new QHBoxLayout();
     iwrRow2->setSpacing(6);
-    iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存原始 ADC"), iwrBox);
-    iwrSaveCheck_->setChecked(true);
-    iwrSaveCheck_->setToolTip(QStringLiteral(
-        "iwr6843_adc.bin：每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时）"));
     iwrStatusLabel_ = new QLabel(QStringLiteral("IWR6843: 未启动"), iwrBox);
     iwrStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
     iwrStatusLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    iwrRow2->addWidget(iwrSaveCheck_);
-    iwrRow2->addSpacing(8);
+    // 这一行会随统计变长（fps/丢包/帧/坏帧/峰值/对齐），按文本宽度算最小宽会把
+    // 整个中间行顶宽，小窗口下四路画面就被挤出窗口。允许它被压缩（宁可截断），
+    // 完整内容看日志或把窗口拉宽。
+    iwrStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     iwrRow2->addWidget(iwrStatusLabel_, 1);
     iwrCol->addLayout(iwrRow2);
 
@@ -536,17 +542,27 @@ void LiteMainWindow::buildUi()
     auto *capBox = new QGroupBox(QStringLiteral("数据采集"), center);
     auto *capRow = new QHBoxLayout(capBox);
     capRow->setContentsMargins(8, 6, 8, 6);
-    saveVideoCheck_ = new QCheckBox(QStringLiteral("保存视频 (camera.avi)"), capBox);
+    saveVideoCheck_ = new QCheckBox(QStringLiteral("保存视频"), capBox);
     saveVideoCheck_->setChecked(true);
-    saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据 (raw_serial.dat)"), capBox);
+    saveVideoCheck_->setToolTip(QStringLiteral("camera.avi：相机原始分辨率的 MJPEG，帧率 = 相机帧率"));
+    saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据"), capBox);
     saveRadarCheck_->setChecked(true);
-    saveDepthCheck_ = new QCheckBox(QStringLiteral("保存深度 (depth_u16.raw)"), capBox);
+    saveRadarCheck_->setToolTip(QStringLiteral("raw_serial.dat：华为雷达的串口字节，只含完整帧，可回放"));
+    saveDepthCheck_ = new QCheckBox(QStringLiteral("保存深度"), capBox);
     saveDepthCheck_->setChecked(true);
     // 只有 RealSense 源才有深度帧；普通 USB 摄像头下灰掉，避免勾了却没文件
     saveDepthCheck_->setEnabled(false);
     saveDepthCheck_->setToolTip(QStringLiteral(
         "仅在选择 RealSense 视频源时可用。保存 uint16 原始深度序列 + "
         "depth_frames.csv 索引，帧号与 camera.avi 一一对应；需同时保存视频。"));
+    // TI 雷达也由这次「开始采集」统一起停，产物落在同一会话目录的 iwr6843/ 下，
+    // 与视频/深度/华为雷达共用一个 t0（session.json），这才是四路同步采集。
+    iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存 TI 雷达 ADC"), capBox);
+    iwrSaveCheck_->setChecked(true);
+    iwrSaveCheck_->setToolTip(QStringLiteral(
+        "随本次采集一起起停，写进同一会话目录的 iwr6843/ 子目录。\n"
+        "每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时，注意磁盘）。\n"
+        "需要先在「IWR6843」分组里点「开始推流」。"));
     speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
     speechCheck_->setChecked(true);
     speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
@@ -566,6 +582,7 @@ void LiteMainWindow::buildUi()
     capRow->addWidget(saveVideoCheck_);
     capRow->addWidget(saveRadarCheck_);
     capRow->addWidget(saveDepthCheck_);
+    capRow->addWidget(iwrSaveCheck_);
     capRow->addWidget(speechCheck_);
     capRow->addSpacing(10);
     capRow->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
@@ -725,6 +742,9 @@ void LiteMainWindow::buildDataPipeline()
                                .arg(framesSaved)
                                .arg(rawBytes / (1024.0 * 1024.0), 0, 'f', 2)
                                .arg(QDir::toNativeSeparators(dirPath)));
+                // 自动到时（倒计时结束）走的也是这里：TI 雷达必须跟着同一次收尾，
+                // 否则它会一直写下去，下次采集就对不齐了
+                finishIwrSessionRecording(QStringLiteral("auto"));
                 // 收尾耗时：从点「停止」到文件全部关好。自动到时收尾没有点击时刻，
                 // 用 0 表示（跳过这条）。
                 if (captureStopClickMs_ > 0) {
@@ -1825,6 +1845,8 @@ void LiteMainWindow::onRecordClicked()
         logMessage(QStringLiteral("[采集][时序] 点击停止 t=%1（距开录 %2 ms）")
                        .arg(captureStopClickMs_)
                        .arg(captureClickMs_ > 0 ? captureStopClickMs_ - captureClickMs_ : 0));
+        // TI 雷达先收尾（它有自己的写线程），再收华为那套；两边都保留已采内容
+        finishIwrSessionRecording(QStringLiteral("manual"));
         recorder_->stop(); // 提前停止也会完整落盘
         return;
     }
@@ -1839,12 +1861,18 @@ void LiteMainWindow::onRecordClicked()
     const bool camWanted = saveVideoCheck_->isChecked();
     const bool radarWanted = saveRadarCheck_->isChecked();
     const bool serialReady = serialManager_ && serialManager_->isOpen();
+    const bool iwrWanted = iwrSaveCheck_->isChecked();
+    const bool iwrStreaming = iwr_ && iwr_->isRunning();
 
     if (camWanted && !camRunning) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存视频，但摄像头没打开 —— 本次不会有 camera.avi"));
     }
     if (radarWanted && !serialReady) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存雷达数据，但串口没连 —— 本次不会有 raw_serial.dat"));
+    }
+    if (iwrWanted && !iwrStreaming) {
+        logMessage(QStringLiteral("[采集] 注意：勾了保存 TI 雷达 ADC，但 IWR6843 没在推流 —— "
+                                  "先在「IWR6843」分组点「开始推流」，本次不会有 iwr6843/"));
     }
 
     RecordSaveOptions opt;
@@ -1868,7 +1896,8 @@ void LiteMainWindow::onRecordClicked()
         QMessageBox::information(this, QStringLiteral("无可保存内容"),
                                  QStringLiteral("至少要保存一项：\n"
                                                 "· 保存视频：需要先打开摄像头\n"
-                                                "· 保存雷达数据：需要先连接串口"));
+                                                "· 保存雷达数据：需要先连接串口\n"
+                                                "TI 雷达 ADC 跟着这次采集一起存，不能单独成为一次采集"));
         return;
     }
 
@@ -1911,6 +1940,16 @@ void LiteMainWindow::onRecordClicked()
     // 下一个雷达帧收齐（帧周期 ~63 ms）+ 对齐等待（~30 ms），见 firstFrameSaved 那条日志。
     logMessage(QStringLiteral("[采集][时序] 录制窗口打开 +%1 ms（此后到达的帧全部落盘）")
                    .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_));
+
+    // 四路同步：TI 雷达跟着同一次点击开始落盘，写进同一会话目录的 iwr6843/，
+    // 时间戳共用主机墙钟，t0 与华为那套的录制窗口起点完全一致。
+    startIwrSessionRecording();
+    writeSessionJson(recorder_->dirPath(), recorder_->windowStartMs(),
+                     captureSecondsSpin_->value());
+    logMessage(QStringLiteral("[采集][时序] 四路会话就绪 +%1 ms（TI 雷达 %2）")
+                   .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_)
+                   .arg(iwrRecorder_->isRecording() ? QStringLiteral("已接入")
+                                                    : QStringLiteral("未接入")));
 
     // 播报与采集同时进行，不等它念完：精简版只录 MJPEG 视频、没有音轨，
     // 提示语不会混进录像；而"开始采集"要念一秒多，等它等于每次采集都白白
@@ -2272,20 +2311,26 @@ void LiteMainWindow::onIwrStartClicked()
     iwrPeakY_ = -1;
     iwrPeakDb_ = 0.0;
 
-    if (iwrSaveCheck_->isChecked()) {
+    // 推流本身不落盘：四路同步采集由「开始采集」统一起停（见 onRecordClicked），
+    // 只有无人值守自测自己管自己的落盘窗口
+    if (iwrSelfTest_) {
         QString recErr;
         if (!iwrRecorder_->start(params, true, &recErr)) {
-            logMessage(QStringLiteral("[IWR6843] 落盘启动失败：%1").arg(recErr));
-        } else {
-            logMessage(QStringLiteral("[IWR6843] 开始落盘：%1").arg(iwrRecorder_->dirPath()));
+            logMessage(QStringLiteral("[IWR6843] 自测落盘启动失败：%1").arg(recErr));
         }
     }
+    logMessage(QStringLiteral("[IWR6843] 推流已启动（约 7.9 MB/s）；"
+                              "点「开始采集」后才会把 ADC 写进会话目录"));
 }
 
 void LiteMainWindow::onIwrStopClicked()
 {
     iwr_->stop();
     if (iwrRecorder_->isRecording()) {
+        // 采集还没停就先把推流掐了：这次会话的 TI 数据只覆盖到这一步，明确告警，
+        // 免得事后以为四路是齐的
+        logMessage(QStringLiteral("[IWR6843] 警告：采集尚未结束就停了推流，"
+                                  "本次会话的 iwr6843_adc.bin 提前截断"));
         QJsonObject meta = iwr_->params().toJson();
         meta["stopReason"] = QStringLiteral("manual");
         iwrRecorder_->finish(meta);
@@ -2296,11 +2341,10 @@ void LiteMainWindow::onIwrFrame(const QByteArray &frame, qint64 tsMs, int packet
                                 bool gapFilled)
 {
     if (iwrRecorder_->isRecording()) {
-        iwrRecorder_->saveFrame(frame, tsMs, packetsInFrame);
+        iwrRecorder_->saveFrame(frame, tsMs, packetsInFrame, gapFilled);
     }
     // RD 图由构造函数里那条 radar -> worker 的直连负责（不经主线程），
-    // 这里只管落盘；gapFilled 的帧 worker 会自己跳过。
-    Q_UNUSED(gapFilled)
+    // 这里只管落盘；gapFilled 的帧 worker 会自己跳过（也不出图）。
 }
 
 void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
@@ -2317,18 +2361,143 @@ void LiteMainWindow::onIwrRdPeak(int x, int y, double db, qint64 tsMs)
     iwrPeakX_ = x;
     iwrPeakY_ = y;
     iwrPeakDb_ = db;
+    // 每帧都刷：这一行显示的就是传感器当前这帧读到的峰值，不攒一秒、不做平均
+    refreshIwrStatusLabel();
 }
 
 void LiteMainWindow::onIwrStatsText(const QString &text)
 {
+    iwrStatsText_ = text;
+    refreshIwrStatusLabel();
+}
+
+void LiteMainWindow::refreshIwrStatusLabel()
+{
+    if (!iwrStatusLabel_) {
+        return;
+    }
+    QString line = iwrStatsText_.isEmpty() ? QStringLiteral("IWR6843: —") : iwrStatsText_;
     const qint64 skipped = iwrRdWorker_ ? iwrRdWorker_->skippedGapFrames() : 0;
     if (skipped > 0) {
         // 跳过的是「补过零」的坏帧：告诉用户画面为什么偶尔停一下
-        iwrStatusLabel_->setText(
-            QStringLiteral("%1 · 跳过 %2 帧(丢包)").arg(text).arg(skipped));
-    } else {
-        iwrStatusLabel_->setText(text);
+        line += QStringLiteral(" · 跳过 %1").arg(skipped);
     }
+    if (iwrPeakX_ >= 0) {
+        line += QStringLiteral(" · 峰值 R%1/D%2 %3 dB")
+                    .arg(iwrPeakX_)
+                    .arg(iwrPeakY_)
+                    .arg(iwrPeakDb_, 0, 'f', 1);
+    }
+    if (iwrStatusLabel_->text() != line) {
+        iwrStatusLabel_->setText(line);
+    }
+}
+
+void LiteMainWindow::startIwrSessionRecording()
+{
+    if (!iwrRecorder_ || iwrRecorder_->isRecording() || !iwr_ || !iwr_->isRunning()) {
+        return;
+    }
+    if (!iwrSaveCheck_->isChecked()) {
+        return;
+    }
+    // 与华为那套同目录：captures/capture_<时间戳>/iwr6843/
+    const QString dir = recorder_->dirPath() + QStringLiteral("/iwr6843");
+    QString err;
+    if (!iwrRecorder_->startIn(dir, recorder_->windowStartMs(), iwr_->params(), true, &err)) {
+        logMessage(QStringLiteral("[IWR6843] 本会话落盘启动失败：%1（本次没有 TI 数据）").arg(err));
+        return;
+    }
+    logMessage(QStringLiteral("[IWR6843] 已接入本次采集：%1（t0 与另外三路相同）")
+                   .arg(QDir::toNativeSeparators(dir)));
+}
+
+void LiteMainWindow::finishIwrSessionRecording(const QString &reason)
+{
+    if (!iwrRecorder_ || !iwrRecorder_->isRecording()) {
+        return;
+    }
+    QJsonObject meta = iwr_->params().toJson();
+    meta["stopReason"] = reason;
+    meta["sensor"] = QStringLiteral("TI IWR6843 + DCA1000EVM");
+    meta["sessionT0Ms"] = double(recorder_ ? recorder_->windowStartMs() : 0);
+    meta["sessionDir"] = recorder_ ? recorder_->dirPath() : QString();
+    iwrRecorder_->finish(meta);
+    // 帧数由写线程收尾后回报（见构造里 finished 的日志），这里还没关完文件，
+    // 报 framesSaved() 会读到上一次的旧值
+    logMessage(QStringLiteral("[IWR6843] 本会话收尾（%1），正在关文件…").arg(reason));
+}
+
+void LiteMainWindow::writeSessionJson(const QString &dirPath, qint64 t0Ms, int durationSec)
+{
+    if (dirPath.isEmpty() || t0Ms <= 0) {
+        return;
+    }
+    const bool camOn = cameraSync_ && cameraSync_->isRunning() && saveVideoCheck_->isChecked();
+    const bool depthOn = camOn && realSenseMode_ && realSense_ && realSense_->isRunning()
+                         && saveDepthCheck_->isChecked();
+    const bool huaweiOn = serialManager_ && serialManager_->isOpen() && saveRadarCheck_->isChecked();
+    const bool iwrOn = iwrRecorder_ && iwrRecorder_->isRecording();
+
+    QJsonObject rgb;
+    rgb["sensor"] = QStringLiteral("彩色相机");
+    rgb["enabled"] = camOn;
+    rgb["file"] = camOn ? QStringLiteral("camera.avi") : QString();
+    rgb["index"] = QStringLiteral("frames.csv 的 camFrameIdx 列");
+    rgb["format"] = camOn ? cameraSync_->activeFormatText() : QString();
+
+    QJsonObject depth;
+    depth["sensor"] = QStringLiteral("RealSense 深度");
+    depth["enabled"] = depthOn;
+    depth["file"] = depthOn ? QStringLiteral("depth_u16.raw") : QString();
+    depth["index"] = QStringLiteral("depth_frames.csv（frameIdx = camera.avi 帧号）");
+
+    QJsonObject huawei;
+    huawei["sensor"] = QStringLiteral("华为毫米波雷达");
+    huawei["enabled"] = huaweiOn;
+    huawei["file"] = huaweiOn ? QStringLiteral("raw_serial.dat") : QString();
+    huawei["index"] = QStringLiteral("frames.csv 的 radarTsMs 列");
+
+    QJsonObject ti;
+    ti["sensor"] = QStringLiteral("TI IWR6843 + DCA1000EVM");
+    ti["enabled"] = iwrOn;
+    ti["dir"] = iwrOn ? QStringLiteral("iwr6843") : QString();
+    ti["file"] = iwrOn ? QStringLiteral("iwr6843/iwr6843_adc.bin") : QString();
+    ti["index"] = QStringLiteral("iwr6843/iwr6843_frames.csv 的 sessionOffsetMs 列");
+    ti["frameBytes"] = iwrOn ? double(iwr_->params().frameBytes()) : 0.0;
+
+    QJsonObject streams;
+    streams["rgb"] = rgb;
+    streams["depth"] = depth;
+    streams["huaweiRadar"] = huawei;
+    streams["tiRadar"] = ti;
+
+    QJsonObject root;
+    root["session"] = QFileInfo(dirPath).fileName();
+    root["t0Ms"] = double(t0Ms);
+    root["t0Iso"] = QDateTime::fromMSecsSinceEpoch(t0Ms).toString(Qt::ISODateWithMs);
+    root["durationSec"] = durationSec;
+    root["createdAt"] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
+    root["timeBase"] = QStringLiteral(
+        "四路时间戳都是主机墙钟毫秒（QDateTime::currentMSecsSinceEpoch），"
+        "减 t0Ms 即为相对本次采集起点的偏移，可直接互相插值对齐");
+    root["note"] = QStringLiteral(
+        "各路帧率/丢包/时长在各自的 metadata.json 里（华为那套在本目录，TI 在 iwr6843/ 下）");
+    root["streams"] = streams;
+
+    QFile file(QDir(dirPath).filePath(QStringLiteral("session.json")));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        logMessage(QStringLiteral("[采集] session.json 写入失败：%1").arg(file.errorString()));
+        return;
+    }
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.close();
+    logMessage(QStringLiteral("[采集] session.json 已写：t0=%1，四路（RGB %2 / 深度 %3 / 华为 %4 / TI %5）")
+                   .arg(t0Ms)
+                   .arg(camOn ? QStringLiteral("开") : QStringLiteral("关"))
+                   .arg(depthOn ? QStringLiteral("开") : QStringLiteral("关"))
+                   .arg(huaweiOn ? QStringLiteral("开") : QStringLiteral("关"))
+                   .arg(iwrOn ? QStringLiteral("开") : QStringLiteral("关")));
 }
 
 void LiteMainWindow::onIwrAligned(int dropSamples, double sharpness)
@@ -2399,6 +2568,206 @@ void LiteMainWindow::startIwrListenSelfTest(int seconds)
     std::printf("IWR-LISTEN: 只听模式，录 %d 秒（等 tools/fake_dca.py 的合成数据）\n",
                 iwrSelfTestSeconds_);
     std::fflush(stdout);
+}
+
+// ---------------------------------------------------------------------------
+// 四路会话自测（--session-selftest <秒>）
+//
+// 没有相机、没有华为雷达、也没有真 TI 雷达时，唯一能端到端验证「四路同步采集」
+// 的办法：用 tools/fake_dca.py 往 4098 灌合成 ADC，走一遍
+// 「出帧 → 开始采集 → TI 落进会话目录 → 到时自动收尾 → 核对 csv 的 t0 基准」。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startSessionSelfTest(int seconds)
+{
+    sessionSelfTest_ = true;
+    sessionSelfTestStarted_ = false;
+    sessionSelfTestSeconds_ = seconds > 0 ? seconds : 6;
+    sessionSelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    sessionSelfTestTimer_.setInterval(200);
+    sessionSelfTestTimer_.start();
+
+    headless_ = true;
+    Iwr6843Params params;
+    QString err;
+    if (!parseIwr6843Config(iwrConfigPath_, &params, &err)) {
+        std::printf("SESSION-SELFTEST: 配置解析失败 —— %s\n", err.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    QMetaObject::invokeMethod(
+        iwrRdWorker_, [w = iwrRdWorker_, params]() { w->setParams(params); },
+        Qt::QueuedConnection);
+    if (!iwr_->startListenOnly(iwrConfigPath_, QStringLiteral("192.168.33.30"), &err)) {
+        std::printf("SESSION-SELFTEST: UDP 启动失败 —— %s\n", err.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    std::printf("SESSION-SELFTEST: 等合成数据出帧（tools/fake_dca.py），"
+                "出帧后开始 %d 秒会话\n",
+                sessionSelfTestSeconds_);
+    std::fflush(stdout);
+}
+
+void LiteMainWindow::tickSessionSelfTest()
+{
+    if (!sessionSelfTest_) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!sessionSelfTestStarted_) {
+        if (iwr_->stats().frames < 2) {
+            if (now - sessionSelfTestStartMs_ > 30000) {
+                std::printf("SESSION-SELFTEST: FAIL —— 30 秒内没有出帧（fake_dca.py 没起？）\n");
+                std::fflush(stdout);
+                sessionSelfTest_ = false;
+                sessionSelfTestTimer_.stop();
+                QCoreApplication::exit(3);
+            }
+            return;
+        }
+        // 会话只跑 TI 这一路：没有相机、没有华为串口，另两路本来就是空的。
+        // 这里借 saveRadar 把会话窗口开起来（无字节进来，raw_serial.dat 为空），
+        // 目的是验证「TI 落进同一目录 + 共用 t0 + 一起收尾」这条新链路。
+        RecordSaveOptions opt;
+        opt.savePoints = false;
+        opt.saveVideo = false;
+        opt.saveRadar = true;
+        opt.saveDepth = false;
+        captureClickMs_ = now;
+        recorder_->setClickTimestamp(now);
+        if (!recorder_->start(sessionSelfTestSeconds_,
+                              QStringList{QStringLiteral("session-selftest")}, opt)) {
+            std::printf("SESSION-SELFTEST: FAIL —— 会话启动失败\n");
+            std::fflush(stdout);
+            sessionSelfTest_ = false;
+            sessionSelfTestTimer_.stop();
+            QCoreApplication::exit(3);
+            return;
+        }
+        startIwrSessionRecording();
+        writeSessionJson(recorder_->dirPath(), recorder_->windowStartMs(),
+                         sessionSelfTestSeconds_);
+        sessionSelfTestStarted_ = true;
+        std::printf("SESSION-SELFTEST: 会话已开 %d 秒，目录 %s\n", sessionSelfTestSeconds_,
+                    recorder_->dirPath().toLocal8Bit().constData());
+        std::fflush(stdout);
+        return;
+    }
+    if (now - sessionSelfTestStartMs_ > (sessionSelfTestSeconds_ + 40) * 1000LL) {
+        std::printf("SESSION-SELFTEST: FAIL —— 会话迟迟没有收尾（写盘卡住？）\n");
+        std::fflush(stdout);
+        sessionSelfTest_ = false;
+        sessionSelfTestTimer_.stop();
+        QCoreApplication::exit(3);
+    }
+}
+
+void LiteMainWindow::verifySessionSelfTest(const QString &iwrDirPath, int frames, qint64 bytes)
+{
+    sessionSelfTestTimer_.stop();
+    const Iwr6843Params p = iwr_->params();
+    const QString sessionDir = recorder_ ? recorder_->dirPath() : QString();
+    const qint64 t0 = recorder_ ? recorder_->windowStartMs() : 0;
+    bool ok = true;
+    auto check = [&ok](bool cond, const char *what) {
+        std::printf("  [%s] %s\n", cond ? " ok " : "FAIL", what);
+        std::fflush(stdout);
+        if (!cond) {
+            ok = false;
+        }
+    };
+
+    std::printf("SESSION-SELFTEST: 会话目录 %s\n", sessionDir.toLocal8Bit().constData());
+    std::printf("SESSION-SELFTEST: TI 目录   %s\n", iwrDirPath.toLocal8Bit().constData());
+
+    // 1) 目录关系：TI 必须在会话目录的 iwr6843/ 下
+    check(!sessionDir.isEmpty(), "会话目录非空");
+    check(iwrDirPath == sessionDir + QStringLiteral("/iwr6843"),
+          "TI 数据落在同一会话目录的 iwr6843/ 子目录（不是另起一个 captures/iwr6843_*）");
+
+    // 2) session.json
+    QJsonObject session;
+    {
+        QFile f(QDir(sessionDir).filePath(QStringLiteral("session.json")));
+        if (f.open(QIODevice::ReadOnly)) {
+            session = QJsonDocument::fromJson(f.readAll()).object();
+        }
+    }
+    check(!session.isEmpty(), "session.json 存在且是合法 JSON");
+    check(qint64(session.value("t0Ms").toDouble()) == t0, "session.json 的 t0Ms = 录制窗口起点");
+    const QJsonObject ti = session.value("streams").toObject().value("tiRadar").toObject();
+    check(ti.value("enabled").toBool(), "session.json 标记 tiRadar 已启用");
+    check(ti.value("file").toString() == QStringLiteral("iwr6843/iwr6843_adc.bin"),
+          "session.json 指向 iwr6843/iwr6843_adc.bin");
+
+    // 3) 落盘内容
+    const qint64 adcSize =
+        QFileInfo(QDir(iwrDirPath).filePath(QStringLiteral("iwr6843_adc.bin"))).size();
+    check(frames > 0, "TI 帧数 > 0");
+    check(adcSize == qint64(frames) * p.frameBytes(), "adc.bin 字节数 = 帧数 × 每帧字节");
+
+    QVector<qint64> ts;
+    QVector<qint64> offsets;
+    int gapRows = 0;
+    {
+        QFile csv(QDir(iwrDirPath).filePath(QStringLiteral("iwr6843_frames.csv")));
+        if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            bool first = true;
+            while (!csv.atEnd()) {
+                const QString line = QString::fromUtf8(csv.readLine()).trimmed();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                if (first) {
+                    first = false;
+                    check(line.contains(QStringLiteral("sessionOffsetMs"))
+                              && line.contains(QStringLiteral("gapFilled")),
+                          "csv 表头含 sessionOffsetMs / gapFilled");
+                    continue;
+                }
+                const QStringList f = line.split(QLatin1Char(','));
+                if (f.size() >= 7) {
+                    ts.append(f.at(1).toLongLong());
+                    offsets.append(f.at(2).toLongLong());
+                    if (f.at(6).toInt() != 0) {
+                        ++gapRows;
+                    }
+                }
+            }
+        }
+    }
+    check(ts.size() == frames, "csv 行数 = metadata.frames");
+    bool offsetOk = !offsets.isEmpty();
+    for (int i = 0; i < offsets.size(); ++i) {
+        if (offsets.at(i) != ts.at(i) - t0) {
+            offsetOk = false;
+        }
+    }
+    check(offsetOk, "每行 sessionOffsetMs = tsMs - t0（与另外三路同一基准）");
+    if (!offsets.isEmpty()) {
+        std::printf("  首帧相对 t0 %+lld ms，末帧 %+lld ms，坏帧 %d 行\n",
+                    static_cast<long long>(offsets.first()),
+                    static_cast<long long>(offsets.last()), gapRows);
+        std::fflush(stdout);
+    }
+
+    // 4) metadata 里的会话字段
+    QJsonObject meta;
+    {
+        QFile f(QDir(iwrDirPath).filePath(QStringLiteral("metadata.json")));
+        if (f.open(QIODevice::ReadOnly)) {
+            meta = QJsonDocument::fromJson(f.readAll()).object();
+        }
+    }
+    check(qint64(meta.value("sessionStartMs").toDouble()) == t0, "TI metadata 记下了同一个 t0");
+    check(qint64(meta.value("adcBytes").toDouble()) == bytes, "TI metadata.adcBytes = 实写字节");
+
+    std::printf("SESSION-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    sessionSelfTest_ = false;
+    QCoreApplication::exit(ok ? 0 : 4);
 }
 
 void LiteMainWindow::tickIwrSelfTest()

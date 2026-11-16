@@ -198,6 +198,11 @@ public:
     ~RecordingManager() override;
 
     bool isRecording() const;
+    // 本次采集目录（captures/capture_<时间戳>）。四路同步采集时，IWR6843 的
+    // 落盘目录与 session.json 都挂在这下面，所以要在 start() 之后取。
+    QString dirPath() const { return dirPath_; }
+    // 录制窗口起点（墙钟 ms）：四路共同时基 t0。早于它的帧不进本次采集。
+    qint64 windowStartMs() const { return windowStartMs_; }
 
     // 记下"点击开始采集"的墙钟时刻（ms），只进 metadata，用于事后核对
     // 点击 → 录制窗口打开 → 首帧落盘 这条延迟链。0 表示非按钮触发（自测）。
