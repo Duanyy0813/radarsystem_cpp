@@ -70,9 +70,9 @@ def rd_of_frame(cube, loops, tx, mti=True):
     acc = np.zeros((n, loops), dtype=np.float64)
     for t in range(tx):
         slow = x[t::tx, :, :][:loops]              # (loops, rx, n)
-        slow = slow * ws[:, None, None]
-        if mti:                                    # 4. 脉冲维均值 MTI（加窗之后、FFT 之前）
+        if mti:                                    # 3. 脉冲维均值 MTI（加窗之前）
             slow = slow - np.mean(slow, axis=0, keepdims=True)
+        slow = slow * ws[:, None, None]            # 4. 脉冲维窗
         dop = np.fft.fft(slow, axis=0)             # 5. dopplerFFT
         dop = np.fft.fftshift(dop, axes=0)         # 6. fftshift
         acc += np.sum(np.abs(dop) ** 2, axis=1).T   # 7. 通道非相干累加 → (range, doppler)

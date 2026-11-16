@@ -194,16 +194,15 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         }
     }
 
-    // ---- 3/4/5/6. 慢时间：Hann → 均值 MTI → loops 点 dopplerFFT → fftshift → 非相干累加 ----
+    // ---- 3/4/5/6. 慢时间：均值 MTI → Hann → loops 点 dopplerFFT → fftshift → 非相干累加 ----
     //
     // TDM MIMO 下 TX 轮流发，每个 TX 各自是一条慢时间序列（chirp 序 c = k*tx+t），
     // 所以按 TX 分别做多普勒 FFT，再把 numTx×numRx 个虚拟通道的功率直接相加。
     //
-    // MTI 放在**加窗之后、FFT 之前**：脉冲维减复均值，频域上就是把零速 bin 置零，
-    // 静止目标和静止杂波被抑制，只留运动目标。位置是有讲究的 ——
-    // 先加窗再减均值，减掉的是"加窗后序列"的直流分量；先减均值再加窗减掉的是
-    // 原始序列的直流，两者差一个窗内加权，残留形状不一样。这里按交接约定的
-    // 顺序：加窗 → 减均值 → FFT。
+    // MTI 放在**加窗之前**：先把原始慢时间序列的复均值减掉，再乘 Hann 窗做 FFT。
+    // 减掉的是信号本身的直流（静止目标+静止杂波的恒定相位分量），加窗只是对
+    // 剩下的起伏量做变迹，不会把"窗函数的直流"混进来 —— 顺序反过来的话，
+    // 减掉的是加窗后序列的加权均值，会多留一层窗引起的肩部。
     //
     // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + loops/2) % loops 行，
     // 零速正好在中间行（loops/2）。不做 shift 的话零速在第 0 行，卷到图的上下
@@ -215,14 +214,13 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                 std::complex<float> mean(0.0f, 0.0f);
                 for (int k = 0; k < loops; ++k) {
                     const int c = k * tx + t;
-                    const std::complex<float> v =
-                        cube[size_t((qint64(c) * rx + r) * n + rb)] * hs[size_t(k)];
+                    const std::complex<float> v = cube[size_t((qint64(c) * rx + r) * n + rb)];
                     buf[size_t(k)] = v;
                     mean += v;
                 }
                 mean /= float(loops);
                 for (int k = 0; k < loops; ++k) {
-                    buf[size_t(k)] -= mean;
+                    buf[size_t(k)] = (buf[size_t(k)] - mean) * hs[size_t(k)];
                 }
                 dopplerFft_.forward(buf.data());
                 double *dst = power.data() + size_t(rb) * size_t(loops);
