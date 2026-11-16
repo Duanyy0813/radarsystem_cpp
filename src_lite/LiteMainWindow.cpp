@@ -21,6 +21,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QJsonDocument>
@@ -51,6 +52,15 @@ const QByteArray kCmdTrailer = QByteArray::fromHex("04030201");
 bool isRadarCommandFrame(const QByteArray &bytes)
 {
     return bytes.size() >= 10 && bytes.startsWith(kCmdHeader) && bytes.endsWith(kCmdTrailer);
+}
+
+// 小屏布局验证用：不插摄像头也能灌一段与 RealSense 运行时等长的状态串
+QString diagnosticLongCamText()
+{
+    return QStringLiteral(
+        "Cam: RealSense 双流 1920x1080@30 + Z16 深度 | 30 fps | 缓冲 3 帧 | "
+        "对齐≤17 ms | 预览延迟 45 ms | 落盘对齐 +3 ms | 深度中心 1.23 m | "
+        "RGB/深度时差 8 ms | SDK 交付 1234 / 处理 1230（积压 4） | 深度滞后 2 帧");
 }
 
 // 日志用的命令描述，例如 cmd=0x0012 sub=0x0001
@@ -164,7 +174,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         portCombo_->setEnabled(!opened);
         baudCombo_->setEnabled(!opened);
         if (!opened) {
-            cfgStatusLabel_->setText(QStringLiteral("串口: 未连接"));
+            setStatusText(cfgStatusLabel_, QStringLiteral("串口: 未连接"));
         }
     });
 
@@ -185,7 +195,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(&commandSequencer_, &CommandSequencer::itemStarted, this,
             [this](int index, const QString &label) {
                 logMessage(QStringLiteral("[CFG] -> #%1 %2").arg(index + 1).arg(label));
-                cfgStatusLabel_->setText(QStringLiteral("配置中: #%1 / %2")
+                setStatusText(cfgStatusLabel_, QStringLiteral("配置中: #%1 / %2")
                                              .arg(index + 1)
                                              .arg(pendingCommands_.size()));
                 // 命令是 ACK 锁步的，串口若按推流阶段那样每 8 ms 才交一批，
@@ -213,7 +223,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
                 // 这里复位解析器，把缓冲里的 ACK 字节和配置前的半帧清掉
                 QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
                 setSerialLowLatency(false);
-                cfgStatusLabel_->setText(QStringLiteral("配置完成: 成功 %1 / 失败 %2").arg(sent).arg(failed));
+                setStatusText(cfgStatusLabel_, QStringLiteral("配置完成: 成功 %1 / 失败 %2").arg(sent).arg(failed));
                 logMessage(QStringLiteral("[CFG] 配置下发完成（成功 %1 / 失败 %2），解析器已复位，"
                                           "等待数据流（固定帧长 %3 chirps）")
                                .arg(sent)
@@ -303,7 +313,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(iwr_, &Iwr6843Radar::info, this, &LiteMainWindow::logMessage);
     connect(iwr_, &Iwr6843Radar::errorOccurred, this, [this](const QString &text) {
         logMessage(text);
-        iwrStatusLabel_->setText(QStringLiteral("IWR6843: %1").arg(text));
+        setStatusText(iwrStatusLabel_, QStringLiteral("IWR6843: %1").arg(text));
     });
     connect(iwr_, &Iwr6843Radar::stateChanged, this, [this](bool running) {
         iwrStartButton_->setEnabled(!running);
@@ -318,7 +328,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
             // 停流后别把最后一帧的读数留在状态栏上，会让人以为还在更新。
             // 峰值字段不清：自测要在停流之后才核对它（清掉就把校验结果变成 -1）
             iwrStatsText_.clear();
-            iwrStatusLabel_->setText(QStringLiteral("IWR6843: 已停止"));
+            setStatusText(iwrStatusLabel_, QStringLiteral("IWR6843: 已停止"));
         }
     });
     connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
@@ -427,14 +437,63 @@ LiteMainWindow::~LiteMainWindow()
 // ---------------------------------------------------------------------------
 // 界面
 // ---------------------------------------------------------------------------
+// 状态标签统一入口：完整文本留作 tooltip，界面上按当前宽度省略成 "…"。
+// 这些串在运行时会不断变长（摄像头尤其明显），若按全文算 sizeHint，
+// 小屏幕会被一点一点顶宽，最后整行控件跑到屏幕外。
+void LiteMainWindow::setStatusText(QLabel *label, const QString &text)
+{
+    if (!label) {
+        return;
+    }
+    statusTexts_.insert(label, text);
+    label->setToolTip(text);
+    const int available = label->contentsRect().width() - 2;
+    label->setText(available >= 24
+                       ? label->fontMetrics().elidedText(text, Qt::ElideRight, available)
+                       : text);
+}
+
+// 窗口缩放后文本可用宽度变了，重算省略位置；全文仍存在 statusTexts_ 里。
+void LiteMainWindow::refreshStatusTexts()
+{
+    for (auto it = statusTexts_.constBegin(); it != statusTexts_.constEnd(); ++it) {
+        QLabel *label = it.key();
+        const int available = label->contentsRect().width() - 2;
+        label->setText(available >= 24
+                           ? label->fontMetrics().elidedText(it.value(), Qt::ElideRight, available)
+                           : it.value());
+    }
+}
+
 void LiteMainWindow::buildUi()
 {
     setWindowTitle(QStringLiteral("RadarSystem Lite — RGB / 深度 / 华为雷达 / IWR6843 四路采集"));
     // 四路画面并排后横向变宽、纵向反而更紧。默认尺寸按可用桌面收一下：
     // 125% 缩放的 1080p 桌面上逻辑高度只有 864，写死 940 会顶到屏幕外面。
     const QRect avail = screen() ? screen()->availableGeometry() : QRect(0, 0, 1440, 900);
-    resize(qBound(1180, int(avail.width() * 0.94), 1720),
-           qBound(720, int(avail.height() * 0.92), 1000));
+    // 下限不能再写死 1180/720：1080x720 的屏幕上这两个数本身就已经超出
+    // 可用区域（任务栏还要占一条），窗口一启动就有一截在屏幕外。
+    // 先按桌面比例取目标尺寸，再用可用区域做硬上限。
+    int winW = qMin(1720, qMax(900, int(avail.width() * 0.94)));
+    int winH = qMin(1000, qMax(600, int(avail.height() * 0.92)));
+    winW = qMin(winW, qMax(320, avail.width() - 8));
+    winH = qMin(winH, qMax(240, avail.height() - 8));
+    // 现场复现小屏布局：RADAR_UI_SIZE=1015x662（仅覆盖初始尺寸，不改布局）
+    const QByteArray sizeOverride = qgetenv("RADAR_UI_SIZE");
+    if (!sizeOverride.isEmpty()) {
+        const QList<QByteArray> wh = sizeOverride.split('x');
+        if (wh.size() == 2) {
+            bool okW = false;
+            bool okH = false;
+            const int tw = wh.at(0).toInt(&okW);
+            const int th = wh.at(1).toInt(&okH);
+            if (okW && okH && tw >= 320 && th >= 240) {
+                winW = tw;
+                winH = th;
+            }
+        }
+    }
+    resize(winW, winH);
 
     auto *center = new QWidget(this);
     auto *root = new QVBoxLayout(center);
@@ -452,7 +511,7 @@ void LiteMainWindow::buildUi()
     auto *serialRow = new QHBoxLayout(serialBox);
     serialRow->setContentsMargins(8, 6, 8, 6);
     portCombo_ = new QComboBox(serialBox);
-    portCombo_->setMinimumWidth(120);
+    portCombo_->setMinimumWidth(70);
     baudCombo_ = new QComboBox(serialBox);
     baudCombo_->addItems({QStringLiteral("115200"), QStringLiteral("256000"),
                           QStringLiteral("460800"), QStringLiteral("921600")});
@@ -475,42 +534,65 @@ void LiteMainWindow::buildUi()
 
     // ---- 雷达参数配置 ----
     auto *cfgBox = new QGroupBox(QStringLiteral("雷达参数配置"), center);
-    auto *cfgRow = new QHBoxLayout(cfgBox);
-    cfgRow->setContentsMargins(8, 6, 8, 6);
-    officialConfigButton_ = new QPushButton(QStringLiteral("一键雷达配置"), cfgBox);
-    officialConfigButton_->setToolTip(QStringLiteral("按官方完整序列逐条下发（ACK 锁步，含寄存器生效等待）"));
-    loadCmdButton_ = new QPushButton(QStringLiteral("加载命令文件..."), cfgBox);
-    sendCmdButton_ = new QPushButton(QStringLiteral("下发已加载序列"), cfgBox);
-    stopCmdButton_ = new QPushButton(QStringLiteral("暂停雷达"), cfgBox);
-    continueCmdButton_ = new QPushButton(QStringLiteral("继续雷达"), cfgBox);
+    auto *cfgCol = new QVBoxLayout(cfgBox);
+    cfgCol->setContentsMargins(8, 6, 8, 6);
+    cfgCol->setSpacing(4);
+    auto *cfgRow = new QHBoxLayout();
+    cfgRow->setSpacing(6);
+    // 按钮文字压到最短：这五个按钮连同串口那组并排时，文字长度直接决定
+    // 顶部行的 minimumSizeHint。以前写全名时该行要 1083 px，1080 宽屏放不下。
+    // 完整含义放 tooltip，分组标题已经说明是「雷达参数配置」。
+    officialConfigButton_ = new QPushButton(QStringLiteral("一键配置"), cfgBox);
+    officialConfigButton_->setToolTip(QStringLiteral("一键雷达配置：按官方完整序列逐条下发（ACK 锁步，含寄存器生效等待）"));
+    loadCmdButton_ = new QPushButton(QStringLiteral("加载命令"), cfgBox);
+    loadCmdButton_->setToolTip(QStringLiteral("加载命令文件...：从 txt/csv 读取十六进制配置序列"));
+    sendCmdButton_ = new QPushButton(QStringLiteral("下发序列"), cfgBox);
+    sendCmdButton_->setToolTip(QStringLiteral("下发已加载序列"));
+    stopCmdButton_ = new QPushButton(QStringLiteral("暂停"), cfgBox);
+    stopCmdButton_->setToolTip(QStringLiteral("暂停雷达推流"));
+    continueCmdButton_ = new QPushButton(QStringLiteral("继续"), cfgBox);
+    continueCmdButton_->setToolTip(QStringLiteral("继续雷达推流"));
     cfgStatusLabel_ = new QLabel(QStringLiteral("串口: 未连接"), cfgBox);
     cfgStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    cfgStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    cfgStatusLabel_->setMinimumWidth(0);
     cfgRow->addWidget(officialConfigButton_);
     cfgRow->addWidget(loadCmdButton_);
     cfgRow->addWidget(sendCmdButton_);
     cfgRow->addWidget(stopCmdButton_);
     cfgRow->addWidget(continueCmdButton_);
-    cfgRow->addSpacing(12);
-    cfgRow->addWidget(cfgStatusLabel_, 1);
+    // 状态串独占第二行：按钮右侧只剩几十像素时它会被压成空白，
+    // 独占一行则既能显示完整信息，又不会按全文把整行顶宽。
+    cfgCol->addLayout(cfgRow);
+    cfgCol->addWidget(cfgStatusLabel_);
     ctrlTopRow->addWidget(cfgBox, 1);
     root->addLayout(ctrlTopRow);
 
     // ---- 摄像头 ----
     auto *camBox = new QGroupBox(QStringLiteral("摄像头"), center);
-    auto *camRow = new QHBoxLayout(camBox);
-    camRow->setContentsMargins(8, 6, 8, 6);
+    auto *camCol = new QVBoxLayout(camBox);
+    camCol->setContentsMargins(8, 6, 8, 6);
+    camCol->setSpacing(4);
+    auto *camRow = new QHBoxLayout();
+    camRow->setSpacing(6);
     cameraCombo_ = new QComboBox(camBox);
     cameraCombo_->setMinimumWidth(200);
     cameraRefreshButton_ = new QPushButton(QStringLiteral("刷新"), camBox);
     cameraButton_ = new QPushButton(QStringLiteral("打开摄像头"), camBox);
     cameraStatusLabel_ = new QLabel(QStringLiteral("Cam: 未开启"), camBox);
     cameraStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    // 状态串运行时会变很长（格式/fps/缓冲/对齐/延迟/SDK 计数…），
+    // 绝不能让它按全文算 sizeHint 把摄像头这一行顶宽。
+    cameraStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    cameraStatusLabel_->setMinimumWidth(0);
     camRow->addWidget(new QLabel(QStringLiteral("设备:"), camBox));
-    camRow->addWidget(cameraCombo_);
+    camRow->addWidget(cameraCombo_, 1);
     camRow->addWidget(cameraRefreshButton_);
     camRow->addWidget(cameraButton_);
-    camRow->addSpacing(12);
-    camRow->addWidget(cameraStatusLabel_, 1);
+    // 摄像头状态串最长（格式/fps/缓冲/对齐/延迟/SDK 计数…），
+    // 独占第二行才不会被按钮挤成空白，也不会按全文把窗口顶宽。
+    camCol->addLayout(camRow);
+    camCol->addWidget(cameraStatusLabel_);
     ctrlMidRow->addWidget(camBox, 1);
 
     // ---- IWR6843（TI + DCA1000）----
@@ -526,7 +608,7 @@ void LiteMainWindow::buildUi()
     auto *iwrRow = new QHBoxLayout();
     iwrRow->setSpacing(6);
     iwrPortCombo_ = new QComboBox(iwrBox);
-    iwrPortCombo_->setMinimumWidth(120);
+    iwrPortCombo_->setMinimumWidth(90);
     iwrPortCombo_->setToolTip(QStringLiteral("XDS110 的 Application/User UART（MI_00）才是 mmwDemo CLI 口"));
     iwrRefreshButton_ = new QPushButton(QStringLiteral("刷新"), iwrBox);
     iwrStartButton_ = new QPushButton(QStringLiteral("开始推流"), iwrBox);
@@ -600,6 +682,8 @@ void LiteMainWindow::buildUi()
     recCountdownLabel_->setMinimumWidth(52);
     recStatusLabel_ = new QLabel(QStringLiteral("REC: idle"), capBox);
     recStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    recStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    recStatusLabel_->setMinimumWidth(0);
 
     capRow->addWidget(saveVideoCheck_);
     capRow->addWidget(saveRadarCheck_);
@@ -674,6 +758,31 @@ void LiteMainWindow::buildUi()
     root->addWidget(logText_);
 
     setCentralWidget(center);
+
+    // 初始文本也走统一入口，保证 tooltip 与后面运行时更新一致
+    setStatusText(cfgStatusLabel_, cfgStatusLabel_->text());
+    setStatusText(cameraStatusLabel_, cameraStatusLabel_->text());
+    setStatusText(recStatusLabel_, recStatusLabel_->text());
+    setStatusText(iwrStatusLabel_, iwrStatusLabel_->text());
+
+    // 没有摄像头也要能复现长串：RADAR_UI_FAKE_CAM_TEXT=1 灌一段真实长度的
+    // RealSense 状态串，用来核对 1080x720 下是否省略且不撑宽布局
+    if (!qgetenv("RADAR_UI_FAKE_CAM_TEXT").isEmpty()) {
+        setStatusText(cameraStatusLabel_, diagnosticLongCamText());
+    }
+
+    // 现场排查小屏溢出：RADAR_UI_GEOMETRY=1 打印实际/最小尺寸
+    if (!qgetenv("RADAR_UI_GEOMETRY").isEmpty()) {
+        std::fprintf(stdout, "[UI] actual=%dx%d minimumSizeHint=%dx%d sizeHint=%dx%d\n",
+                     width(), height(), minimumSizeHint().width(), minimumSizeHint().height(),
+                     sizeHint().width(), sizeHint().height());
+        std::fprintf(stdout,
+                     "[UI] layout min widths: root=%d top=%d mid=%d cap=%d status=%d view=%d\n",
+                     root->minimumSize().width(), ctrlTopRow->minimumSize().width(),
+                     ctrlMidRow->minimumSize().width(), capRow->minimumSize().width(),
+                     statusRow->minimumSize().width(), viewRow->minimumSizeHint().width());
+        std::fflush(stdout);
+    }
 
     // 日志：界面与文件同源（LogManager 一次写入两处）
     connect(&LogManager::instance(), &LogManager::lineWritten, this,
@@ -762,7 +871,7 @@ void LiteMainWindow::buildDataPipeline()
     connect(recorder_, &RecordingManager::recordingFinished, this,
             [this](const QString &dirPath, int framesSaved, qint64 rawBytes) {
                 recordButton_->setText(QStringLiteral("开始采集"));
-                recStatusLabel_->setText(QStringLiteral("REC: %1 帧").arg(framesSaved));
+                setStatusText(recStatusLabel_, QStringLiteral("REC: %1 帧").arg(framesSaved));
                 recCountdownLabel_->setText(QStringLiteral("--"));
                 recCountdownLabel_->setStyleSheet(
                     QStringLiteral("font-size:22px; font-weight:bold; color:#2c3e50;"));
@@ -812,7 +921,7 @@ void LiteMainWindow::buildDataPipeline()
         logMessage(QStringLiteral("[Camera] 错误: %1").arg(text));
         if (cameraSync_ && !cameraSync_->isRunning()) {
             cameraButton_->setText(QStringLiteral("打开摄像头"));
-            cameraStatusLabel_->setText(QStringLiteral("Cam: 错误"));
+            setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 错误"));
         }
     });
     connect(cameraSync_, &CameraSyncController::cameraInfo, this, &LiteMainWindow::logMessage);
@@ -850,7 +959,7 @@ void LiteMainWindow::buildDataPipeline()
                 logMessage(QStringLiteral("[Camera] %1").arg(text));
                 if (realSenseMode_ && realSense_ && !realSense_->isRunning()) {
                     stopVideoSource();
-                    cameraStatusLabel_->setText(QStringLiteral("Cam: RealSense 错误"));
+                    setStatusText(cameraStatusLabel_, QStringLiteral("Cam: RealSense 错误"));
                 }
             });
     // 实际生效的档位（可能是自动降速后的）：状态栏和日志都要用真的那个
@@ -859,7 +968,7 @@ void LiteMainWindow::buildDataPipeline()
                 if (cameraSync_) {
                     cameraSync_->setExternalFormat(text);
                 }
-                cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(text));
+                setStatusText(cameraStatusLabel_, QStringLiteral("Cam: %1").arg(text));
                 logMessage(QStringLiteral("[Camera] 实际采集档位 %1").arg(text));
             });
 
@@ -897,7 +1006,7 @@ void LiteMainWindow::onConnectClicked()
     }
     logMessage(QStringLiteral("[Serial] 已打开 %1 @ %2")
                    .arg(portCombo_->currentText(), baudCombo_->currentText()));
-    cfgStatusLabel_->setText(QStringLiteral("串口: %1 @ %2")
+    setStatusText(cfgStatusLabel_, QStringLiteral("串口: %1 @ %2")
                                  .arg(portCombo_->currentText(), baudCombo_->currentText()));
     // 换了雷达/换了配置，之前缓冲里的半帧一律作废
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
@@ -1298,10 +1407,14 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
         }
         setCaptureMode(true);
         recordButton_->setText(QStringLiteral("停止采集"));
-        recStatusLabel_->setText(QStringLiteral("REC: selftest"));
+        setStatusText(recStatusLabel_, QStringLiteral("REC: selftest"));
 
         // 采集跑起来后截一张界面图，方便无人值守时确认布局与内容
         QTimer::singleShot(1200, this, [this]() {
+            // 布局验证模式：截图前再灌一次长串，避免采集流程把它重置掉
+            if (!qgetenv("RADAR_UI_FAKE_CAM_TEXT").isEmpty()) {
+                setStatusText(cameraStatusLabel_, diagnosticLongCamText());
+            }
             const QString path = AppPaths::rootDir() + QStringLiteral("/selftest_ui.png");
             if (grab().save(path)) {
                 std::printf("SELFTEST: 界面截图 %s\n", path.toLocal8Bit().constData());
@@ -1398,7 +1511,7 @@ void LiteMainWindow::startAlignSelfTest(const QString &datPath, int captureSecon
             return;
         }
         setCaptureMode(true);
-        recStatusLabel_->setText(QStringLiteral("REC: align-selftest"));
+        setStatusText(recStatusLabel_, QStringLiteral("REC: align-selftest"));
         startIwrSessionRecording();
         writeSessionJson(recorder_->dirPath(), recorder_->windowStartMs(), captureSeconds);
         std::printf("ALIGN-SELFTEST: 会话已开 %d 秒，目录 %s\n", captureSeconds,
@@ -2117,7 +2230,7 @@ void LiteMainWindow::stopVideoSource()
         saveDepthCheck_->setEnabled(false);
     }
     cameraButton_->setText(QStringLiteral("打开摄像头"));
-    cameraStatusLabel_->setText(QStringLiteral("Cam: 未开启"));
+    setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 未开启"));
     lastCamImage_ = QImage();
     lastPaintedCamTsMs_ = 0;
     lastCamFrames_ = 0;
@@ -2214,7 +2327,7 @@ void LiteMainWindow::onCameraStartClicked()
         saveDepthCheck_->setEnabled(false);
     }
     if (!ok) {
-        cameraStatusLabel_->setText(QStringLiteral("Cam: 打开失败"));
+        setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 打开失败"));
         return;
     }
     // 换了设备/重启了流：上一轮的时间戳与帧计数作废，否则第一屏的
@@ -2227,7 +2340,7 @@ void LiteMainWindow::onCameraStartClicked()
     lastPaintedDepthTsMs_ = 0;
     cameraButton_->setText(QStringLiteral("关闭摄像头"));
     const QString fmt = cameraSync_->activeFormatText();
-    cameraStatusLabel_->setText(QStringLiteral("Cam: %1").arg(fmt));
+    setStatusText(cameraStatusLabel_, QStringLiteral("Cam: %1").arg(fmt));
     logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(fmt));
 }
 
@@ -2361,7 +2474,7 @@ void LiteMainWindow::onRecordClicked()
     if (!recorder_->start(captureSecondsSpin_->value(), notes, opt)) {
         setCaptureMode(false);
         recordButton_->setText(QStringLiteral("开始采集"));
-        recStatusLabel_->setText(QStringLiteral("REC: 启动失败"));
+        setStatusText(recStatusLabel_, QStringLiteral("REC: 启动失败"));
         return;
     }
     // 到这里录制窗口已经打开，后续来一帧就落一帧。真正的首帧数据要等
@@ -2387,7 +2500,7 @@ void LiteMainWindow::onRecordClicked()
     }
 
     recordButton_->setText(QStringLiteral("停止采集"));
-    recStatusLabel_->setText(QStringLiteral("REC: running"));
+    setStatusText(recStatusLabel_, QStringLiteral("REC: running"));
     logMessage(QStringLiteral("[采集] 开始：时长 %1 s，保存 %2")
                    .arg(captureSecondsSpin_->value())
                    .arg(QStringList{opt.saveVideo ? QStringLiteral("视频") : QString(),
@@ -2405,7 +2518,7 @@ void LiteMainWindow::onCaptureCountdown(int remainingSec, int totalSec)
         remainingSec <= 5
             ? QStringLiteral("font-size:22px; font-weight:bold; color:#c0392b;")
             : QStringLiteral("font-size:22px; font-weight:bold; color:#2c3e50;"));
-    recStatusLabel_->setText(QStringLiteral("REC: 剩余 %1 / %2 s").arg(remainingSec).arg(totalSec));
+    setStatusText(recStatusLabel_, QStringLiteral("REC: 剩余 %1 / %2 s").arg(remainingSec).arg(totalSec));
 }
 
 // ---------------------------------------------------------------------------
@@ -2546,6 +2659,8 @@ void LiteMainWindow::paintIwrRd()
 void LiteMainWindow::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event);
+    // 状态栏宽度变了，按新宽度重新省略；完整文本仍在 tooltip / 缓存里
+    refreshStatusTexts();
     // 缩放后旧 pixmap 会被拉伸得模糊，用缓存的最后一帧按新尺寸重画
     paintRd();
     paintVideo();
@@ -2620,7 +2735,7 @@ void LiteMainWindow::updateCameraStatus()
             text += QStringLiteral(" | 深度滞后 %1 帧").arg(realSense_->staleDepthFrames());
         }
     }
-    cameraStatusLabel_->setText(text);
+    setStatusText(cameraStatusLabel_, text);
 
     // 每 10 秒往日志里落一条，现场只拿到 logs/ 也能判断链路是否健康：
     // fps 掉没掉、预览延迟是不是在慢慢上涨（上涨=有队列在堆积）。
@@ -2687,7 +2802,7 @@ void LiteMainWindow::refreshIwrPorts()
     }
     if (!iwr_->isRunning()) {
         const bool cfgOk = QFile::exists(iwrConfigPath_);
-        iwrStatusLabel_->setText(QStringLiteral("IWR6843: %1 · 配置 %2")
+        setStatusText(iwrStatusLabel_, QStringLiteral("IWR6843: %1 · 配置 %2")
                                      .arg(ports.isEmpty() ? QStringLiteral("未检测到 CLI 口")
                                                           : ports.join(QLatin1Char('/')))
                                      .arg(cfgOk ? QFileInfo(iwrConfigPath_).fileName()
@@ -2712,7 +2827,7 @@ void LiteMainWindow::onIwrStartClicked()
     QString err;
     if (!parseIwr6843Config(iwrConfigPath_, &params, &err)) {
         logMessage(QStringLiteral("[IWR6843] 配置解析失败：%1").arg(err));
-        iwrStatusLabel_->setText(QStringLiteral("IWR6843: 配置解析失败 — %1").arg(err));
+        setStatusText(iwrStatusLabel_, QStringLiteral("IWR6843: 配置解析失败 — %1").arg(err));
         return;
     }
     // RD worker 的参数必须在它自己的线程里设置（FFT 计划在 setParams 里重建）
@@ -2722,7 +2837,7 @@ void LiteMainWindow::onIwrStartClicked()
 
     if (!iwr_->start(port, iwrConfigPath_, QStringLiteral("192.168.33.30"), &err)) {
         logMessage(QStringLiteral("[IWR6843] 启动失败：%1").arg(err));
-        iwrStatusLabel_->setText(QStringLiteral("IWR6843: 启动失败 — %1").arg(err));
+        setStatusText(iwrStatusLabel_, QStringLiteral("IWR6843: 启动失败 — %1").arg(err));
         return;
     }
     iwrRdFrames_ = 0;
@@ -2812,7 +2927,7 @@ void LiteMainWindow::refreshIwrStatusLabel()
         }
     }
     if (iwrStatusLabel_->text() != line) {
-        iwrStatusLabel_->setText(line);
+        setStatusText(iwrStatusLabel_, line);
     }
 }
 

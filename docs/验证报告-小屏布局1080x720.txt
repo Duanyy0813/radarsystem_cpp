@@ -1,0 +1,72 @@
+RadarSystem Lite 1080x720 小屏布局验证报告
+日期：2026-11-16
+
+一、现象
+用户把程序拷到笔记本（1080x720 屏幕）后，启动界面超出屏幕；
+打开摄像头后更明显：摄像头配置区出现一长串状态文本，整行被顶宽。
+
+二、根因（两处叠加）
+1. 初始窗口尺寸下限写死：
+   buildUi() 原来写 resize(qBound(1180, 桌面宽*0.94, 1720),
+                          qBound(720, 桌面高*0.92, 1000))。
+   1080 宽 / 720 高的屏幕上，1180 和 720 两个下限本身就已经超出可用区域，
+   窗口一启动就有一截在屏幕外。
+
+2. 摄像头状态串按全文计算尺寸：
+   updateCameraStatus() 每帧拼出
+   "Cam: <格式> | <fps> | 缓冲 N 帧 | 对齐≤N ms | 预览延迟 N ms | ..."
+   RealSense 模式还会追加 "深度中心 / RGB-深度时差 / SDK 交付 / 处理 / 积压"，
+   长度远超摄像头分组按钮行的剩余空间。
+   QLabel 默认 sizePolicy=Preferred，sizeHint 按全文算，camRow → camBox →
+   ctrlMidRow → 主窗口被逐级顶宽。启动摄像头后串一变长就溢出。
+
+三、修改
+1. 初始尺寸改为按可用区域比例取值，再用 avail.width()-8 / avail.height()-8
+   做硬上限，去掉 1180/720 死下限。
+2. 新增状态标签统一入口 setStatusText()：
+   - 完整文本存 statusTexts_ 并设为 tooltip；
+   - 界面文本用 QFontMetrics::elidedText 按当前宽度省略成 "…"；
+   - resizeEvent() 里重算省略位置。
+   所有摄像头/雷达配置/录制/IWR 状态标签的 23 处 setText 全部改走该入口。
+3. cfgStatusLabel_ / cameraStatusLabel_ / recStatusLabel_ 设为
+   QSizePolicy::Ignored + minimumWidth(0)，不再参与宽度 hint
+   （iwrStatusLabel_ 原本已有 Ignored）。
+4. 雷达配置按钮文字压短，完整说明移到 tooltip：
+   一键雷达配置→一键配置、加载命令文件...→加载命令、
+   下发已加载序列→下发序列、暂停雷达→暂停、继续雷达→继续。
+   串口/IWR 的 COM 下拉最小宽度 120→90/70。
+5. 摄像头分组与雷达配置分组改为两行：操作按钮一行、状态串独占第二行。
+   这样长串有整行宽度可显示，也不会被按钮挤成空白。
+6. 保留三个诊断开关，便于现场复现：
+   RADAR_UI_SIZE=WxH         覆盖初始窗口尺寸（仅验证用）
+   RADAR_UI_GEOMETRY=1       打印 actual / minimumSizeHint / 各布局最小宽
+   RADAR_UI_FAKE_CAM_TEXT=1  不插摄像头也灌一段等长的 RealSense 状态串
+
+四、验证
+构建：cmake --build build_lite -j 4，通过。
+
+按 1080x720 的可用区域换算（宽 1015 = 1080*0.94，高 662），强制灌入
+最长状态串后运行 --selftest：
+
+  [UI] actual=1015x662 minimumSizeHint=989x575 sizeHint=1080x745
+  [UI] layout min widths: root=989 top=973 mid=831 cap=849 status=391 view=624
+  SELFTEST: 帧数=59  sync.csv=59 行  raw=48936960 B
+  SELFTEST: PASS
+
+对照修改前（同一尺寸、短状态串）：
+  minimumSizeHint=1099x555，其中顶部行 top=1083 —— 比 1015 还宽，
+  这就是小屏上窗口被顶出屏幕的直接数值证据。
+
+截图（selftest_ui.png，1015x662 + 强制长串）：
+  · 摄像头分组第二行显示 "Cam: RealSense 双流 1920x1080@30 + Z16 深度 |
+    30 fps | 缓冲 3 帧 | 对齐≤17 ms |…"，一行省略、没有换行、没有撑宽；
+  · 雷达参数配置第二行显示 "串口: 未连接"；
+  · 四路画面与日志区都在窗口内，无控件越界；
+  · 完整文本鼠标悬停可在 tooltip 查看。
+
+回归：--selftest 59 帧 / sync 59 行 PASS，RD 谱 128x128，
+落盘与对齐逻辑未改。
+
+五、结论
+1080x720 下窗口可完整显示且可继续缩小；摄像头长串不再顶宽界面。
+发布包已用最新代码重打。

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QMainWindow>
 #include <QQueue>
 #include <QThread>
@@ -142,6 +143,12 @@ private slots:
 private:
     void buildUi();
     void buildDataPipeline();
+    // 状态栏长文本统一入口：完整文本放 tooltip，界面上按当前宽度省略显示。
+    // 配合 QSizePolicy::Ignored，避免「启动摄像头后状态串变长 → 控件 sizeHint
+    // 把整行撑宽 → 窗口超出 1080x720 屏幕」。
+    void setStatusText(QLabel *label, const QString &text);
+    void refreshStatusTexts();
+    QHash<QLabel *, QString> statusTexts_;
     void logMessage(const QString &text);
     bool loadCommandFile(const QString &filePath);
     void setSerialLowLatency(bool on);
