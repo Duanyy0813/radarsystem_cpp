@@ -148,6 +148,7 @@ clickToFirstFrameMs，可直接用于事后核对。
     RadarSystemLite.exe --selftest <raw_serial.dat> 3
 - 需要把串口原始字节也写进运行日志（排查命令/帧格式）时加 --log-serial，
   日志体积会明显增大。
+- IWR6843 那条链路另有 --iwr-selftest <秒> / --iwr-listen <秒>，见第十四节。
 - 程序没有独立控制台，自测结果请重定向到文件后查看（在有控制台的终端里
   直接运行也能看到，只是 cmd 不会等它结束）：
     RadarSystemLite.exe --selftest D:\data\RadarData_1.dat 5 > selftest.log 2>&1
@@ -404,3 +405,70 @@ requests）。要 30fps 只能让相机换到真正的 USB3 口：本机根端�
 整帧丢弃，界面上的雷达帧率会明显低于链路实际帧率。这是既有现象，与相机、
 与本次换口无关（换口前后比例相同），要提升需要改成「允许缺少量 chirp」的
 宽松帧判定——那会改变下游 RD 处理的数据完整性语义，需单独确认后再做。
+
+十四、IWR6843（TI IWR6843 + DCA1000EVM）采集
+--------------------------------------------
+和华为那一套完全独立，可以同时开：华为雷达是串口 + 每帧 3072 chirp；IWR6843
+是「XDS110 的 CLI 串口下配置 + DCA1000 的 UDP 收数据」，两条链路各有自己的
+收包线程、写盘线程、RD 线程，产物分别落在 captures\capture_<ts>\ 和
+captures\iwr6843_<ts>\ 下，互不影响。
+
+硬件怎么接：
+  · 雷达板经 LVDS 排线接 DCA1000EVM，DCA 用网线直连本机网口；
+  · 本机该网口固定 192.168.33.30/24（DCA 出厂地址 192.168.33.180）；
+  · USB 只接雷达板上的 XDS110。它枚举出两个 CDC：MI_00 是 CLI（115200 8N1），
+    MI_03 是辅助口。程序按注册表里的 MI_00 精确定位端口，不看设备描述——
+    Windows 给两个口的描述都是「USB 串行设备」，按描述挑会挑到 MI_03，
+    表现出来就是 31 条命令全部超时。
+
+界面怎么用：
+  1. 「IWR6843」分组里选 CLI 口（一般不用动，点「刷新」可重扫）→ 点
+     「开始推流并采集」；
+  2. 日志依次出现：31 条命令各自 OK、`Init Calibration Status = 0x1ffe`、
+     `DCA 命令 0x0009 ACK` … `0x000b ACK`、`DCA1000 已启动记录`、
+     `流起点对齐：丢弃 N 个样本（锐度 …）`。随后右侧 180×180 的 RD 缩略图刷新；
+  3. 勾「保存原始 ADC」则整帧落盘；点「停止」收尾（会先发 RECORD_STOP 再
+     sensorStop，最后才关 CLI 口）。
+
+产物 captures\iwr6843_yyyyMMdd_HHmmss\：
+  iwr6843_adc.bin     每帧 393216 字节的原始 ADC，逐帧连续追加、无文件头
+  iwr6843_frames.csv  frameIdx,tsMs,byteOffset,bytes,dcaPackets
+  metadata.json       参数 + 帧数 + 实测帧率 + rawLayout（字节布局也写进去了）
+
+字节布局（自己写解析时最容易踩的一条）：每复采样点 4 B（I/Q 各 int16 小端），
+但字节流是 8 B 一组 = I0 I1 Q0 Q1，不是常见的 I0 Q0 I1 Q1；样本排列是
+chirp → RX → sample；硬件 Q 的符号与上位机约定相反，做距离谱前要取反，而且
+必须取反在**输入样本**上。取反 FFT 输出的虚部只等于把相位共轭，幅度谱一点
+不变——结果是距离不镜像、多普勒镜像，两个维度的符号约定会打架（这个坑踩过，
+合成数据一验就露）。
+
+参数从 config\iwr6843_config.txt 读（31 条有效命令），当前这套是
+128 采样 × 64 脉冲 × 4RX × 3TX、1 GHz 带宽、ΔR 0.15 m、帧周期 50 ms、
+不模糊距离 19.2 m、数据率 7.86 MB/s。改配置后重启程序即可（启动时读一次）。
+
+命令行自测（不需要摄像头）：
+  RadarSystemLite.exe --iwr-selftest 5   真机：配置 → DCA → 收帧 → 落盘 → RD 校验
+  RadarSystemLite.exe --iwr-listen 8     只听：不碰雷达，只等 UDP 数据
+没有雷达或 DCA 时，先用 tools\fake_dca.py 灌合成数据，就能把「组帧 → 流起点
+对齐 → RD → 落盘」整条链路验证掉，还能用 IWR_EXPECT_PEAK 指定亮点应该在哪，
+把距离/多普勒的符号方向一起验了：
+
+  python tools\fake_dca.py --rb 60 --db 6 --fps 20 --seconds 12
+  set IWR_EXPECT_PEAK=60,76
+  RadarSystemLite.exe --iwr-listen 8 > listen.log 2>&1
+
+  期望结果：帧数字节数/csv 行数全部一致、RD 最强单元 (60,76)、末尾 PASS。
+  加 IWR_RD_DUMP=rd.png 可以把最后一帧 RD 存成图片看。
+
+已知坑：
+  · XDS110 的 CDC 在运行中反复关/开串口会卡死，之后连 `mmwDemo:/>` 都收不到，
+    只能给雷达断电重上电。所以程序正常停止时不关 CLI 口，只在进程退出时关。
+  · DCA1000 屏蔽 ICMP，ping 不通不代表不在线：看 ARP 里有没有 192.168.33.180，
+    或者直接看 DCA 命令有没有 ACK（没有 ACK 会当场报错停下）。
+  · DCA 链路实测丢包 0~0.9%（每帧 270 包丢 0~3 个）。丢包按等长补零占位，
+    字节位置不会整体错位，帧数不受影响；缺口超过一帧才清缓冲重新对齐。
+  · RD 上的 dB 是相对「噪声中值」的数值、映射 0~20 dB 到 jet 彩，是展示用的
+    相对标度，不能当绝对功率/RCS 用。
+  · 流起点对齐的偏移只能是偶数个样本：8 字节一组里靠 lane 区分奇偶样本，
+    丢奇数个样本会把 I/Q 读串。实测线上真实数据的锐度在 5 万量级、错误偏移
+    只有几百，判据很稳；合成数据（单音）锐度曲线接近平，属于合成数据的特性。

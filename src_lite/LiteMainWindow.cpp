@@ -2,6 +2,9 @@
 
 #include "CameraSync.h"
 #include "CountdownAnnouncer.h"
+#include "Iwr6843Radar.h"
+#include "Iwr6843RdWorker.h"
+#include "Iwr6843Recorder.h"
 #include "LogManager.h"
 #include "ParseWorker.h"
 #include "RdWorker.h"
@@ -220,6 +223,63 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
 
     connect(&dataFeedTimer_, &QTimer::timeout, this, &LiteMainWindow::feedLoadedData);
 
+    // ---- IWR6843 通道（与华为雷达并行，互不依赖）----
+    iwr_ = new Iwr6843Radar(this);
+    iwrRecorder_ = new Iwr6843Recorder(this);
+    iwrRdWorker_ = new Iwr6843RdWorker();
+    iwrRdWorker_->moveToThread(&iwrRdThread_);
+    connect(&iwrRdThread_, &QThread::finished, iwrRdWorker_, &QObject::deleteLater);
+    iwrRdThread_.setObjectName(QStringLiteral("iwr6843-rd"));
+    iwrRdThread_.start(QThread::HighPriority);
+
+    connect(iwrRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshIwrPorts);
+    connect(iwrStartButton_, &QPushButton::clicked, this, &LiteMainWindow::onIwrStartClicked);
+    connect(iwrStopButton_, &QPushButton::clicked, this, &LiteMainWindow::onIwrStopClicked);
+    connect(iwr_, &Iwr6843Radar::info, this, &LiteMainWindow::logMessage);
+    connect(iwr_, &Iwr6843Radar::errorOccurred, this, [this](const QString &text) {
+        logMessage(text);
+        iwrStatusLabel_->setText(QStringLiteral("IWR6843: %1").arg(text));
+    });
+    connect(iwr_, &Iwr6843Radar::stateChanged, this, [this](bool running) {
+        iwrStartButton_->setEnabled(!running);
+        iwrStopButton_->setEnabled(running);
+        iwrPortCombo_->setEnabled(!running);
+        iwrRefreshButton_->setEnabled(!running);
+        if (!running) {
+            iwrRdLabel_->setPixmap(QPixmap());
+            iwrRdLabel_->setText(QStringLiteral("IWR6843\nRD 谱"));
+        }
+    });
+    connect(iwr_, &Iwr6843Radar::statsTextChanged, this, &LiteMainWindow::onIwrStatsText);
+    connect(iwr_, &Iwr6843Radar::aligned, this, &LiteMainWindow::onIwrAligned);
+    connect(iwr_, &Iwr6843Radar::frameReady, this, &LiteMainWindow::onIwrFrame);
+    connect(iwrRdWorker_, &Iwr6843RdWorker::rdImageReady, this, &LiteMainWindow::onIwrRdImage,
+            Qt::QueuedConnection);
+    connect(iwrRdWorker_, &Iwr6843RdWorker::rdPeakReady, this, &LiteMainWindow::onIwrRdPeak,
+            Qt::QueuedConnection);
+    connect(iwrRecorder_, &Iwr6843Recorder::progress, this, [this](int frames, qint64 bytes) {
+        iwrStatusLabel_->setToolTip(QStringLiteral("已落盘 %1 帧 / %2 MB")
+                                        .arg(frames)
+                                        .arg(double(bytes) / 1e6, 0, 'f', 1));
+    });
+    connect(iwrRecorder_, &Iwr6843Recorder::errorOccurred, this, &LiteMainWindow::logMessage);
+    connect(iwrRecorder_, &Iwr6843Recorder::finished, this,
+            [this](const QString &dir, int frames, qint64 bytes) {
+                logMessage(QStringLiteral("[IWR6843] 采集完成：%1 帧 / %2 MB → %3")
+                               .arg(frames)
+                               .arg(double(bytes) / 1e6, 0, 'f', 1)
+                               .arg(dir));
+                if (iwrSelfTest_) {
+                    verifyIwrSelfTest(dir, frames, bytes);
+                }
+            });
+
+    iwrSelfTestTimer_.setInterval(500);
+    connect(&iwrSelfTestTimer_, &QTimer::timeout, this, [this]() { tickIwrSelfTest(); });
+
+    iwrConfigPath_ = resolveIwrConfigPath();
+    refreshIwrPorts();
+
     refreshPorts();
     refreshCameras();
 
@@ -244,6 +304,16 @@ LiteMainWindow::~LiteMainWindow()
     }
     if (cameraSync_) {
         cameraSync_->stop();
+    }
+    if (iwrRecorder_ && iwrRecorder_->isRecording()) {
+        iwrRecorder_->finish(QJsonObject()); // 已采的内容不丢
+    }
+    if (iwr_) {
+        iwr_->stop();
+    }
+    if (iwrRdThread_.isRunning()) {
+        iwrRdThread_.quit();
+        iwrRdThread_.wait();
     }
     if (serialManager_) {
         serialManager_->close();
@@ -339,6 +409,57 @@ void LiteMainWindow::buildUi()
     camRow->addSpacing(12);
     camRow->addWidget(cameraStatusLabel_, 1);
     root->addWidget(camBox);
+
+    // ---- IWR6843（TI + DCA1000）----
+    // 与上面的华为雷达是两个独立通道：配置走 CLI 串口、数据走 UDP，
+    // 所以能同时采集，互不干扰。
+    auto *iwrBox = new QGroupBox(
+        QStringLiteral("IWR6843（TI IWR6843 + DCA1000EVM，可与华为雷达同时采集）"), center);
+    auto *iwrOuter = new QHBoxLayout(iwrBox);
+    iwrOuter->setContentsMargins(8, 6, 8, 6);
+    auto *iwrCol = new QVBoxLayout();
+    iwrCol->setSpacing(4);
+
+    auto *iwrRow = new QHBoxLayout();
+    iwrPortCombo_ = new QComboBox(iwrBox);
+    iwrPortCombo_->setMinimumWidth(120);
+    iwrPortCombo_->setToolTip(QStringLiteral("XDS110 的 Application/User UART（MI_00）才是 mmwDemo CLI 口"));
+    iwrRefreshButton_ = new QPushButton(QStringLiteral("刷新"), iwrBox);
+    iwrStartButton_ = new QPushButton(QStringLiteral("开始推流并采集"), iwrBox);
+    iwrStartButton_->setToolTip(QStringLiteral(
+        "下发 config 里的 mmwDemo 配置 → sensorStart → 初始化 DCA1000 → RECORD_START，\n"
+        "随后把整帧原始 ADC 落盘（约 7.9 MB/s，注意磁盘）"));
+    iwrStopButton_ = new QPushButton(QStringLiteral("停止"), iwrBox);
+    iwrStopButton_->setEnabled(false);
+    iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存原始 ADC"), iwrBox);
+    iwrSaveCheck_->setChecked(true);
+    iwrSaveCheck_->setToolTip(QStringLiteral(
+        "iwr6843_adc.bin：每帧 393,216 B，20 Hz 下约 7.9 MB/s（28 GB/小时）"));
+    iwrRow->addWidget(new QLabel(QStringLiteral("CLI:"), iwrBox));
+    iwrRow->addWidget(iwrPortCombo_);
+    iwrRow->addWidget(iwrRefreshButton_);
+    iwrRow->addWidget(iwrStartButton_);
+    iwrRow->addWidget(iwrStopButton_);
+    iwrRow->addWidget(iwrSaveCheck_);
+    iwrRow->addStretch(1);
+    iwrCol->addLayout(iwrRow);
+
+    iwrStatusLabel_ = new QLabel(QStringLiteral("IWR6843: 未启动"), iwrBox);
+    iwrStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    iwrStatusLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    iwrCol->addWidget(iwrStatusLabel_);
+    iwrCol->addStretch(1);
+
+    iwrRdLabel_ = new QLabel(iwrBox);
+    iwrRdLabel_->setFixedSize(180, 180);
+    iwrRdLabel_->setAlignment(Qt::AlignCenter);
+    iwrRdLabel_->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
+    iwrRdLabel_->setText(QStringLiteral("IWR6843\nRD 谱"));
+    iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
+
+    iwrOuter->addLayout(iwrCol, 1);
+    iwrOuter->addWidget(iwrRdLabel_);
+    root->addWidget(iwrBox);
 
     // ---- 采集 ----
     auto *capBox = new QGroupBox(QStringLiteral("数据采集"), center);
@@ -1980,4 +2101,349 @@ void LiteMainWindow::logMessage(const QString &message)
 {
     // 落文件 + 显示界面，由 LogManager 一次完成
     LogManager::instance().write(QStringLiteral("APP"), message);
+    // 无界面自测时把日志也打到标准输出：CLI 每行命令的回应、DCA 的 ACK 都在
+    // 这里，不镜像的话只能事后去翻 logs\，排查要多绕一圈
+    if (headless_) {
+        std::printf("    %s\n", message.toStdString().c_str());
+        std::fflush(stdout);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWR6843（TI IWR6843 + DCA1000EVM）—— 与华为雷达并行的第二条采集通道
+// ---------------------------------------------------------------------------
+QString LiteMainWindow::resolveIwrConfigPath() const
+{
+    // 与 commond_official.txt 同一套查找顺序：程序根目录优先，其次源码里的 config/
+    const QString root = AppPaths::rootDir();
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        QDir(root).filePath(QStringLiteral("config/iwr6843_config.txt")),
+        QDir(root).filePath(QStringLiteral("iwr6843_config.txt")),
+        QDir(exeDir).filePath(QStringLiteral("iwr6843_config.txt")),
+        QDir(exeDir).filePath(QStringLiteral("../config/iwr6843_config.txt")),
+    };
+    for (const QString &c : candidates) {
+        if (QFile::exists(c)) {
+            return c;
+        }
+    }
+    return candidates.first();
+}
+
+void LiteMainWindow::refreshIwrPorts()
+{
+    const QString prev = iwrPortCombo_->currentText();
+    iwrPortCombo_->clear();
+    const QStringList ports = Iwr6843Radar::listCliPorts();
+    if (ports.isEmpty()) {
+        iwrPortCombo_->addItem(QStringLiteral("未检测到 XDS110"));
+        iwrStartButton_->setEnabled(false);
+    } else {
+        iwrPortCombo_->addItems(ports);
+        iwrStartButton_->setEnabled(true);
+        const int idx = iwrPortCombo_->findText(prev);
+        if (idx >= 0) {
+            iwrPortCombo_->setCurrentIndex(idx);
+        }
+    }
+    if (!iwr_->isRunning()) {
+        const bool cfgOk = QFile::exists(iwrConfigPath_);
+        iwrStatusLabel_->setText(QStringLiteral("IWR6843: %1 · 配置 %2")
+                                     .arg(ports.isEmpty() ? QStringLiteral("未检测到 CLI 口")
+                                                          : ports.join(QLatin1Char('/')))
+                                     .arg(cfgOk ? QFileInfo(iwrConfigPath_).fileName()
+                                                : QStringLiteral("缺失（%1）").arg(iwrConfigPath_)));
+        if (!cfgOk) {
+            iwrStartButton_->setEnabled(false);
+        }
+    }
+}
+
+void LiteMainWindow::onIwrStartClicked()
+{
+    if (iwr_->isRunning()) {
+        return;
+    }
+    const QString port = iwrPortCombo_->currentText();
+    if (port.isEmpty() || port.startsWith(QStringLiteral("未检测到"))) {
+        logMessage(QStringLiteral("[IWR6843] 没有可用的 CLI 串口（XDS110 Application/User UART）"));
+        return;
+    }
+    Iwr6843Params params;
+    QString err;
+    if (!parseIwr6843Config(iwrConfigPath_, &params, &err)) {
+        logMessage(QStringLiteral("[IWR6843] 配置解析失败：%1").arg(err));
+        iwrStatusLabel_->setText(QStringLiteral("IWR6843: 配置解析失败 — %1").arg(err));
+        return;
+    }
+    // RD worker 的参数必须在它自己的线程里设置（FFT 计划在 setParams 里重建）
+    QMetaObject::invokeMethod(
+        iwrRdWorker_, [w = iwrRdWorker_, params]() { w->setParams(params); },
+        Qt::QueuedConnection);
+
+    if (!iwr_->start(port, iwrConfigPath_, QStringLiteral("192.168.33.30"), &err)) {
+        logMessage(QStringLiteral("[IWR6843] 启动失败：%1").arg(err));
+        iwrStatusLabel_->setText(QStringLiteral("IWR6843: 启动失败 — %1").arg(err));
+        return;
+    }
+    iwrRdFrames_ = 0;
+    iwrPeakX_ = -1;
+    iwrPeakY_ = -1;
+    iwrPeakDb_ = 0.0;
+
+    if (iwrSaveCheck_->isChecked()) {
+        QString recErr;
+        if (!iwrRecorder_->start(params, true, &recErr)) {
+            logMessage(QStringLiteral("[IWR6843] 落盘启动失败：%1").arg(recErr));
+        } else {
+            logMessage(QStringLiteral("[IWR6843] 开始落盘：%1").arg(iwrRecorder_->dirPath()));
+        }
+    }
+}
+
+void LiteMainWindow::onIwrStopClicked()
+{
+    iwr_->stop();
+    if (iwrRecorder_->isRecording()) {
+        QJsonObject meta = iwr_->params().toJson();
+        meta["stopReason"] = QStringLiteral("manual");
+        iwrRecorder_->finish(meta);
+    }
+}
+
+void LiteMainWindow::onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame)
+{
+    if (iwrRecorder_->isRecording()) {
+        iwrRecorder_->saveFrame(frame, tsMs, packetsInFrame);
+    }
+    // RD 是纯展示：处理不过来时 worker 内部只留最新一帧，绝不反压采集
+    QMetaObject::invokeMethod(
+        iwrRdWorker_, [w = iwrRdWorker_, frame, tsMs]() { w->enqueueFrame(frame, tsMs); },
+        Qt::QueuedConnection);
+}
+
+void LiteMainWindow::onIwrRdImage(const QImage &image, qint64 tsMs)
+{
+    Q_UNUSED(tsMs)
+    lastIwrRdImage_ = image;
+    ++iwrRdFrames_;
+    iwrRdLabel_->setPixmap(QPixmap::fromImage(
+        image.scaled(iwrRdLabel_->size(), Qt::KeepAspectRatio, Qt::FastTransformation)));
+}
+
+void LiteMainWindow::onIwrRdPeak(int x, int y, double db, qint64 tsMs)
+{
+    Q_UNUSED(tsMs)
+    iwrPeakX_ = x;
+    iwrPeakY_ = y;
+    iwrPeakDb_ = db;
+}
+
+void LiteMainWindow::onIwrStatsText(const QString &text)
+{
+    iwrStatusLabel_->setText(text);
+}
+
+void LiteMainWindow::onIwrAligned(int dropSamples, double sharpness)
+{
+    if (dropSamples < 0) {
+        logMessage(QStringLiteral("[IWR6843] 流起点对齐失败（锐度不足），"
+                                  "按 0 起点接收 —— RD 图可能出现梳状条纹，建议重跑"));
+        return;
+    }
+    logMessage(QStringLiteral("[IWR6843] 流起点对齐：丢弃 %1 个样本（锐度 %2）")
+                   .arg(dropSamples)
+                   .arg(sharpness, 0, 'f', 1));
+}
+
+// ---------------------------------------------------------------------------
+// IWR6843 真机自测（--iwr-selftest <秒>）
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startIwr6843SelfTest(int seconds)
+{
+    iwrSelfTest_ = true;
+    headless_ = true;
+    iwrSelfTestSeconds_ = seconds > 0 ? seconds : 8;
+    iwrSelfTestPhase_ = 0;
+    iwrSelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    iwrSelfTestEndMs_ = 0;
+    iwrSelfTestTimer_.start();
+    std::printf("IWR-SELFTEST: CLI/配置定位，准备启动（录制 %d 秒）\n", iwrSelfTestSeconds_);
+    std::fflush(stdout);
+    onIwrStartClicked();
+}
+
+void LiteMainWindow::startIwrListenSelfTest(int seconds)
+{
+    iwrSelfTest_ = true;
+    headless_ = true;
+    iwrSelfTestSeconds_ = seconds > 0 ? seconds : 6;
+    iwrSelfTestPhase_ = 0;
+    iwrSelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    iwrSelfTestEndMs_ = 0;
+    iwrSelfTestTimer_.start();
+    iwrRdFrames_ = 0;
+    iwrPeakX_ = -1;
+    iwrPeakY_ = -1;
+    iwrPeakDb_ = 0.0;
+
+    Iwr6843Params params;
+    QString err;
+    if (!parseIwr6843Config(iwrConfigPath_, &params, &err)) {
+        std::printf("IWR-LISTEN: 配置解析失败 —— %s\n", err.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    QMetaObject::invokeMethod(
+        iwrRdWorker_, [w = iwrRdWorker_, params]() { w->setParams(params); },
+        Qt::QueuedConnection);
+    if (!iwr_->startListenOnly(iwrConfigPath_, QStringLiteral("192.168.33.30"), &err)) {
+        std::printf("IWR-LISTEN: 启动失败 —— %s\n", err.toLocal8Bit().constData());
+        std::fflush(stdout);
+        QCoreApplication::exit(2);
+        return;
+    }
+    QString recErr;
+    if (!iwrRecorder_->start(params, true, &recErr)) {
+        std::printf("IWR-LISTEN: 落盘启动失败 —— %s\n", recErr.toLocal8Bit().constData());
+        std::fflush(stdout);
+    }
+    std::printf("IWR-LISTEN: 只听模式，录 %d 秒（等 tools/fake_dca.py 的合成数据）\n",
+                iwrSelfTestSeconds_);
+    std::fflush(stdout);
+}
+
+void LiteMainWindow::tickIwrSelfTest()
+{
+    if (!iwrSelfTest_) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (iwrSelfTestPhase_ == 0) {
+        if (iwr_->stats().frames >= 2) {
+            iwrSelfTestPhase_ = 1;
+            iwrSelfTestEndMs_ = now + qint64(iwrSelfTestSeconds_) * 1000;
+            std::printf("IWR-SELFTEST: 已出帧，开始 %d 秒采样（当前 %lld 帧）\n",
+                        iwrSelfTestSeconds_,
+                        static_cast<long long>(iwr_->stats().frames));
+            std::fflush(stdout);
+        } else if (!iwr_->isRunning()) {
+            // CLI 无回应 / DCA 命令被拒时会立刻 teardown，这时候不用再等 25 秒；
+            // 具体原因在上面几行日志里（比如 "CLI 无回应" 就是 XDS110 卡死，要断电复位）
+            std::printf("IWR-SELFTEST: FAIL —— 采集已提前停止，原因见上一条日志\n");
+            std::fflush(stdout);
+            iwrSelfTest_ = false;
+            iwrSelfTestTimer_.stop();
+            QCoreApplication::exit(3);
+        } else if (now - iwrSelfTestStartMs_ > 25000) {
+            std::printf("IWR-SELFTEST: FAIL —— 25 秒内没有出帧"
+                        "（检查 DCA1000 供电/网线、192.168.33.30、sensorStart 是否 Done）\n");
+            std::fflush(stdout);
+            iwrSelfTest_ = false;
+            iwrSelfTestTimer_.stop();
+            QCoreApplication::exit(3);
+        }
+        return;
+    }
+    if (iwrSelfTestPhase_ == 1 && now >= iwrSelfTestEndMs_) {
+        iwrSelfTestPhase_ = 2;
+        std::printf("IWR-SELFTEST: 采样结束，收尾（RECORD_STOP + 关文件）\n");
+        std::fflush(stdout);
+        iwr_->stop();
+        if (iwrRecorder_->isRecording()) {
+            QJsonObject meta = iwr_->params().toJson();
+            meta["stopReason"] = QStringLiteral("selftest");
+            iwrRecorder_->finish(meta);
+        }
+        return;
+    }
+    if (iwrSelfTestPhase_ == 2 && now - iwrSelfTestEndMs_ > 20000) {
+        std::printf("IWR-SELFTEST: FAIL —— 收尾超过 20 秒没有完成（写盘卡住？）\n");
+        std::fflush(stdout);
+        iwrSelfTest_ = false;
+        iwrSelfTestTimer_.stop();
+        QCoreApplication::exit(3);
+    }
+}
+
+void LiteMainWindow::verifyIwrSelfTest(const QString &dirPath, int frames, qint64 bytes)
+{
+    iwrSelfTestTimer_.stop();
+    const Iwr6843Params p = iwr_->params();
+    const Iwr6843Stats st = iwr_->stats();
+    const double periodMs = p.framePeriodMs > 0 ? p.framePeriodMs : 50.0;
+    const int expected = int(iwrSelfTestSeconds_ * 1000.0 / periodMs);
+
+    const qint64 adcSize = QFileInfo(QDir(dirPath).filePath(QStringLiteral("iwr6843_adc.bin"))).size();
+    int csvLines = 0;
+    {
+        QFile csv(QDir(dirPath).filePath(QStringLiteral("iwr6843_frames.csv")));
+        if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!csv.atEnd()) {
+                csv.readLine();
+                ++csvLines;
+            }
+        }
+    }
+    const bool sizeOk = adcSize == qint64(frames) * p.frameBytes();
+    const bool csvOk = csvLines == frames + 1; // 含表头
+    const bool countOk = frames >= int(expected * 0.8);
+    // RD 图不该是全黑：用 worker 直接上报的最强单元。不从像素反推颜色，因为
+    // jet 彩在高亮端饱和，r+g+b 的最大值不在峰值处（实测能把第 76 行读成第 73 行）。
+    const int peakX = iwrPeakX_;
+    const int peakY = iwrPeakY_;
+    const bool rdOk = iwrRdFrames_ > 0 && iwrPeakDb_ > 6.0;
+    // 用 tools/fake_dca.py 灌合成数据时，可以在环境变量里写明亮点应该在哪，
+    // 这样就顺带验证了「距离/多普勒的符号方向」有没有摆对（镜像是最容易犯又
+    // 最不容易看出来的一种错）。没有硬件时这是唯一的自动判据。
+    bool expectOk = true;
+    QString expectText = QStringLiteral("未指定");
+    const QByteArray expectEnv = qgetenv("IWR_EXPECT_PEAK");
+    if (!expectEnv.isEmpty()) {
+        const QStringList parts = QString::fromLatin1(expectEnv).split(QLatin1Char(','));
+        if (parts.size() == 2) {
+            const int ex = parts.at(0).trimmed().toInt();
+            const int ey = parts.at(1).trimmed().toInt();
+            expectOk = qAbs(peakX - ex) <= 1 && qAbs(peakY - ey) <= 1;
+            expectText = QStringLiteral("expect=(%1,%2) actual=(%3,%4) delta=(%5,%6)")
+                             .arg(ex).arg(ey).arg(peakX).arg(peakY)
+                             .arg(peakX - ex).arg(peakY - ey);
+        }
+    }
+    const bool ok = sizeOk && csvOk && countOk && rdOk && expectOk && frames > 0;
+
+    std::printf("IWR-SELFTEST: %s\n", dirPath.toLocal8Bit().constData());
+    std::printf("IWR-SELFTEST: 帧 %d（期望约 %d）  字节 %lld（每帧 %lld，文件 %lld）  "
+                "csv %d 行  RD 出图 %lld\n",
+                frames, expected,
+                static_cast<long long>(bytes),
+                static_cast<long long>(p.frameBytes()),
+                static_cast<long long>(adcSize),
+                csvLines,
+                static_cast<long long>(iwrRdFrames_));
+    std::printf("IWR-SELFTEST: RD 最强单元 (%d,%d) %.1f dB（距离×多普勒，零速在第 64 行）\n",
+                peakX, peakY, iwrPeakDb_);
+    std::printf("IWR-SELFTEST: 字节数一致=%d  行数一致=%d  帧数达标=%d  RD 出图=%d  "
+                "DCA 包 %lld 丢包 %lld  对齐 %d\n",
+                sizeOk ? 1 : 0, csvOk ? 1 : 0, countOk ? 1 : 0, rdOk ? 1 : 0,
+                static_cast<long long>(st.packets),
+                static_cast<long long>(st.lost),
+                st.offsetSamples);
+    std::printf("IWR-SELFTEST: 亮点位置校验 %s（%s）\n",
+                expectOk ? "PASS" : "FAIL", expectText.toStdString().c_str());
+    std::printf("IWR-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+    // 想把最后一帧 RD 存成图看（写报告/对比不同配置）时设 IWR_RD_DUMP=<路径>
+    const QByteArray dumpPath = qgetenv("IWR_RD_DUMP");
+    if (!dumpPath.isEmpty() && !lastIwrRdImage_.isNull()) {
+        if (lastIwrRdImage_.save(QString::fromLocal8Bit(dumpPath), "PNG")) {
+            std::printf("IWR-SELFTEST: RD 图已存 %s\n", dumpPath.constData());
+        } else {
+            std::printf("IWR-SELFTEST: RD 图保存失败 %s\n", dumpPath.constData());
+        }
+    }
+    std::fflush(stdout);
+    iwrSelfTest_ = false;
+    QCoreApplication::exit(ok ? 0 : 1);
 }

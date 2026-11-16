@@ -207,6 +207,64 @@ def check_depth(report, dirpath, meta, avi_path):
            "metadata.maxRgbDepthOffsetMs 与 csv 实测一致")
 
 
+def check_iwr(report, dirpath, meta, rows, adc_path, csv_path):
+    """IWR6843 产物对账：帧数 / 字节数 / 偏移连续 / 时间戳 / ADC 不是空的。"""
+    print("\n-- IWR6843 原始 ADC --")
+    frame_bytes = int(meta.get("frameBytes", 0))
+    frames = int(meta.get("frames", -1))
+    adc_bytes = int(meta.get("adcBytes", -1))
+    size = os.path.getsize(adc_path)
+    n = int(meta.get("numAdcSamples", 0))
+    loops = int(meta.get("numLoops", 0))
+    rx = int(meta.get("numRx", 0))
+    tx = int(meta.get("numTx", 0))
+    expect_bytes = n * loops * rx * tx * 4
+    print(f"  {frames} 帧 | 每帧 {frame_bytes} B | 文件 {size} B | "
+          f"{n} 采样 x {loops} 脉冲 x {rx}RX x {tx}TX")
+    print(f"  ΔR {meta.get('rangeResolutionM')} m | 不模糊 {meta.get('maxRangeM')} m | "
+          f"Δv {meta.get('velocityResolutionMps')} m/s | "
+          f"实测 {meta.get('measuredFps')} fps | 时长 {meta.get('durationSec')} s")
+    report(OK if frame_bytes == expect_bytes else WARN,
+           "每帧字节数 = 采样×脉冲×RX×TX×4" if frame_bytes == expect_bytes
+           else f"每帧字节数 {frame_bytes} ≠ 推算 {expect_bytes}（参数与配置不一致？）")
+    report(OK if len(rows) == frames else WARN,
+           f"csv 行数 {len(rows)} = metadata.frames" if len(rows) == frames
+           else f"csv 行数 {len(rows)} ≠ metadata.frames {frames}")
+    report(OK if size == frames * frame_bytes == adc_bytes else WARN,
+           "文件大小 = 帧数 × 每帧字节 = metadata.adcBytes" if size == frames * frame_bytes == adc_bytes
+           else f"文件 {size} B / 帧数×每帧 {frames * frame_bytes} B / metadata {adc_bytes} B 三者不一致")
+    off_ok = all(int(r["byteOffset"]) == i * frame_bytes and int(r["bytes"]) == frame_bytes
+                 for i, r in enumerate(rows))
+    report(OK if off_ok else WARN, "byteOffset 逐帧连续、bytes 恒定")
+    ts = [int(r["tsMs"]) for r in rows]
+    report(OK if all(b > a for a, b in zip(ts, ts[1:])) else WARN, "时间戳单调递增")
+    if len(ts) > 2:
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        print(f"  帧间隔 中位 {statistics.median(gaps)} ms "
+              f"（{1000.0 / statistics.median(gaps):.2f} fps）范围 {min(gaps)}..{max(gaps)} ms")
+        report(OK if statistics.median(gaps) < 200 else WARN,
+               "帧间隔没有成倍跳（<200 ms）" if statistics.median(gaps) < 200
+               else f"帧间隔中位 {statistics.median(gaps)} ms，像是丢了整帧/卡顿")
+
+    # ADC 内容抽查：首帧开头 + 中间一帧开头，看是不是全零或恒定值（写盘/组帧错位）
+    bad = []
+    for tag, idx in (("首帧", 0), ("中间帧", max(0, len(rows) // 2))):
+        if idx >= len(rows):
+            continue
+        with open(adc_path, "rb") as f:
+            f.seek(int(rows[idx]["byteOffset"]))
+            chunk = f.read(min(frame_bytes, 8192))
+        vals = struct.unpack_from("<%dh" % (len(chunk) // 2), chunk)
+        peak = max(abs(v) for v in vals)
+        nonzero = sum(1 for v in vals if v != 0)
+        print(f"  {tag}（第 {idx} 帧）前 {len(vals)} 个 int16：峰值 |{peak}|，非零 {nonzero}")
+        if peak == 0 or nonzero < len(vals) // 10:
+            bad.append(tag)
+    report(OK if not bad else WARN,
+           "ADC 有正常动态范围（不是全零/占位）" if not bad
+           else f"{bad} 的 ADC 几乎全零，写盘或组帧可能错位")
+
+
 def check(dirpath):
     print("=" * 78)
     print(dirpath)
@@ -227,6 +285,24 @@ def check(dirpath):
     csv_path = os.path.join(dirpath, "frames.csv")
     raw_path = os.path.join(dirpath, "raw_serial.dat")
     avi_path = os.path.join(dirpath, "camera.avi")
+
+    # ---- IWR6843 目录：另一条链路，产物名与华为那套完全不同，单独走一套检查 ----
+    iwr_csv = os.path.join(dirpath, "iwr6843_frames.csv")
+    iwr_adc = os.path.join(dirpath, "iwr6843_adc.bin")
+    if os.path.isfile(iwr_csv) or os.path.isfile(iwr_adc):
+        meta = json.load(open(meta_path, encoding="utf-8")) if os.path.isfile(meta_path) else {}
+        if not os.path.isfile(iwr_csv):
+            report(WARN, "缺少 iwr6843_frames.csv（只有 adc.bin：写盘中断？）")
+            return warn
+        if not os.path.isfile(iwr_adc):
+            report(WARN, "缺少 iwr6843_adc.bin（只落帧索引、没存原始数据？）")
+            return warn
+        rows = list(csv.DictReader(open(iwr_csv, encoding="utf-8")))
+        if not meta:
+            report(WARN, "缺少 metadata.json")
+        check_iwr(report, dirpath, meta, rows, iwr_adc, iwr_csv)
+        return warn
+
     if not os.path.isfile(csv_path):
         report(WARN, "缺少 frames.csv")
         return warn

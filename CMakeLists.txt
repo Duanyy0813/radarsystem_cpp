@@ -79,6 +79,8 @@ add_executable(RadarSystemLite
     src_lite/LiteMainWindow.cpp
     src_lite/RdWorker.h
     src_lite/RdWorker.cpp
+    src_lite/Iwr6843RdWorker.h
+    src_lite/Iwr6843RdWorker.cpp
     src/SerialManager.h
     src/DataArrival.h
     src/SerialManager.cpp
@@ -95,6 +97,11 @@ add_executable(RadarSystemLite
     src/RealSenseApi.h
     src/RealSenseController.h
     src/RealSenseController.cpp
+    src/Iwr6843Radar.h
+    src/Iwr6843Radar.cpp
+    src/Iwr6843Recorder.h
+    src/Iwr6843Recorder.cpp
+    src/SimpleFft.h
     src/RecordingManager.h
     src/RecordingManager.cpp
     src/CountdownAnnouncer.h
@@ -104,10 +111,17 @@ add_executable(RadarSystemLite
 
 target_include_directories(RadarSystemLite PRIVATE src src_lite)
 
+# IWR6843 的 CLI 口靠 HKLM\SYSTEM\...\Enum 里的 PortName 反查 MI_00/MI_03
+if(WIN32)
+    target_link_libraries(RadarSystemLite PRIVATE advapi32)
+endif()
+
+# Qt6::Network 是 IWR6843 这条链路要的：DCA1000 走 UDP（4096 命令 / 4098 数据）
 target_link_libraries(RadarSystemLite
     PRIVATE
         Qt6::Widgets
         Qt6::SerialPort
+        Qt6::Network
         Qt6::Multimedia
         Qt6::TextToSpeech
         PkgConfig::FFTW3

@@ -27,6 +27,7 @@ Windows 的加载器只会从「exe 所在目录 → 系统目录 → 当前目�
                                PATH、设好工作目录与 RADAR_APP_ROOT，再拉起主程序
       使用说明.txt
       commond_official.txt     一键配置读的官方序列（65 行，含 #delay）
+      iwr6843_config.txt       IWR6843 那条链路的配置（31 条 mmwDemo CLI 命令）
       bin/                     主程序 + Qt6 模块 + qt.conf
       libs/<类别>/              第三方与工具链 DLL（启动器运行时枚举，不写死）
       plugins/<类别>/           Qt 插件
@@ -124,6 +125,9 @@ FFMPEG_HINTS = ("avcodec", "avformat", "avutil", "swscale", "swresample",
 # 程序不读它，别搞混。
 DATA_FILES = [
     ("commond/commond_official.txt", "commond_official.txt"),
+    # IWR6843 那条链路的配置（31 条 mmwDemo CLI 命令），程序按
+    # 包根/config/ → 包根/ → exe 目录 的顺序找，放包根就能被找到
+    ("config/iwr6843_config.txt", "iwr6843_config.txt"),
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
 ]
 

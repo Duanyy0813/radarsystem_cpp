@@ -18,6 +18,9 @@ class CountdownAnnouncer;
 class ParseWorker;
 class RdWorker;
 class RecordingManager;
+class Iwr6843Radar;
+class Iwr6843Recorder;
+class Iwr6843RdWorker;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -67,6 +70,13 @@ public:
     // 共存自测的采样阶段（配置完成、雷达已在推流后才进入）
     void runSerialLoadSampling(int seconds);
 
+    // 无人值守真机自测（--iwr-selftest <秒>）：配 IWR6843 -> 启动 DCA -> 收 N 秒 ->
+    // 收尾后核对 iwr6843_adc.bin 字节数、csv 行数、RD 出图数，然后退出。
+    void startIwr6843SelfTest(int seconds);
+    // 只听模式自测（--iwr-listen <秒>）：不配置雷达、不发 DCA 命令，只收 UDP，
+    // 配 tools/fake_dca.py 的合成数据验证组帧/对齐/RD/落盘，雷达不在位也能跑。
+    void startIwrListenSelfTest(int seconds);
+
 private slots:
     void refreshPorts();
     void onConnectClicked();
@@ -100,6 +110,16 @@ private slots:
                           int chirpCount, int sampleCount);
     void updateStatus();
 
+    // IWR6843（TI + DCA1000）：与华为雷达完全独立的一条通道，可同时运行
+    void refreshIwrPorts();
+    void onIwrStartClicked();
+    void onIwrStopClicked();
+    void onIwrFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame);
+    void onIwrRdImage(const QImage &image, qint64 tsMs);
+    void onIwrRdPeak(int x, int y, double db, qint64 tsMs);
+    void onIwrStatsText(const QString &text);
+    void onIwrAligned(int dropSamples, double sharpness);
+
 private:
     void buildUi();
     void buildDataPipeline();
@@ -121,6 +141,11 @@ private:
     void paintDepth();
     // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
     bool startRealSense();
+
+    // IWR6843 辅助：配置文件定位、自测轮询与校验
+    QString resolveIwrConfigPath() const;
+    void tickIwrSelfTest();
+    void verifyIwrSelfTest(const QString &dirPath, int frames, qint64 bytes);
 
     // ---- 串口与命令 ----
     SerialManager *serialManager_ = nullptr;
@@ -245,9 +270,36 @@ private:
     QTextEdit *logText_ = nullptr;
     QPushButton *loadDataButton_ = nullptr;
 
+    // ---- IWR6843（TI IWR6843 + DCA1000EVM）----
+    // 与华为那条链路（串口 ICLH 字节流）完全并行的第二条采集通道：
+    // 配置走 CLI 串口，数据走 UDP，两套解析/落盘/RD 互不共享任何状态。
+    Iwr6843Radar *iwr_ = nullptr;
+    Iwr6843Recorder *iwrRecorder_ = nullptr;
+    Iwr6843RdWorker *iwrRdWorker_ = nullptr;
+    QThread iwrRdThread_;
+    QString iwrConfigPath_;
+    QComboBox *iwrPortCombo_ = nullptr;
+    QPushButton *iwrRefreshButton_ = nullptr;
+    QPushButton *iwrStartButton_ = nullptr;
+    QPushButton *iwrStopButton_ = nullptr;
+    QCheckBox *iwrSaveCheck_ = nullptr;
+    QLabel *iwrStatusLabel_ = nullptr;
+    QLabel *iwrRdLabel_ = nullptr;
+    QImage lastIwrRdImage_;
+    qint64 iwrRdFrames_ = 0;     // 收到的 RD 图数量（自测核对用）
+    int iwrPeakX_ = -1;          // 最近一帧 RD 的最强单元（由 worker 直接报，不从像素反推）
+    int iwrPeakY_ = -1;
+    double iwrPeakDb_ = 0.0;
+    bool headless_ = false;      // 无界面自测：日志同时打到标准输出
+    bool iwrSelfTest_ = false;
+    int iwrSelfTestSeconds_ = 0;
+    int iwrSelfTestPhase_ = 0;   // 0 等首帧 1 录制定时 2 等收尾
+    qint64 iwrSelfTestStartMs_ = 0;
+    qint64 iwrSelfTestEndMs_ = 0;
+    QTimer iwrSelfTestTimer_;
+
     // ---- 统计与节流 ----
-    QTimer rateTimer_;
-    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;
+    QTimer rateTimer_;    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;
     qint64 processedFrames_ = 0;
     double parserFps_ = 0.0;
     qint64 lastUiPaintMs_ = 0;

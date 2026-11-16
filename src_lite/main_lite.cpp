@@ -94,6 +94,20 @@ int main(int argc, char *argv[])
             const int seconds = (serIdx + 2 < args.size()) ? args.at(serIdx + 2).toInt() : 15;
             window.startSerialLoadSelfTest(args.at(serIdx + 1), seconds > 0 ? seconds : 15);
         }
+        // IWR6843 真机自测：--iwr-selftest [秒数]
+        // 配雷达 -> 启动 DCA1000 -> 收 N 秒原始 ADC -> 核对落盘字节数/行数/RD 出图
+        const int iwrIdx = args.indexOf(QStringLiteral("--iwr-selftest"));
+        if (iwrIdx >= 0) {
+            const int seconds = (iwrIdx + 1 < args.size()) ? args.at(iwrIdx + 1).toInt() : 8;
+            window.startIwr6843SelfTest(seconds > 0 ? seconds : 8);
+        }
+        // 只听模式自测：--iwr-listen [秒数]，不碰雷达与 DCA，只收 UDP；
+        // 配 tools/fake_dca.py 的合成数据验证组帧/对齐/RD/落盘
+        const int listenIdx = args.indexOf(QStringLiteral("--iwr-listen"));
+        if (listenIdx >= 0) {
+            const int seconds = (listenIdx + 1 < args.size()) ? args.at(listenIdx + 1).toInt() : 6;
+            window.startIwrListenSelfTest(seconds > 0 ? seconds : 6);
+        }
     }
 
     const int rc = app.exec();
