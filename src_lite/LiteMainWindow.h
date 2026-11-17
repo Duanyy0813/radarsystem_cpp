@@ -105,6 +105,9 @@ public:
     // 红外重复开关自测（--ir-reopen-selftest <秒>）：同一进程内 开->关->开，
     // 验证长驻会话方案下第二次开启能恢复出图、关闭期间不再转发帧。
     void startInfraredReopenSelfTest(int seconds);
+    // 采集文件夹回放自测（--replay-selftest <目录> [秒]）：按真实时间轴回放
+    // 会话目录里的全部已保存通道，核对各路确实投递了帧后退出（不需要真机）。
+    void startFolderReplaySelfTest(const QString &dirPath, int seconds);
 
 private slots:
     void refreshPorts();
@@ -118,9 +121,18 @@ private slots:
     void stopRadar();     // 暂停：让雷达停止推流（进命令模式）
     void continueRadar(); // 继续：退出命令模式，恢复推流
 
-    // 数据源（无雷达时用录制文件回放，验证解析与显示链路）
+    // 数据源（无雷达时回放采集文件夹 / 自测回放单个 dat）
     void loadDataFile();
     void feedLoadedData();
+
+    // 采集文件夹回放：把各路已保存的帧投进现有显示链路
+    void onReplayHuawei(const QByteArray &bytes, qint64 tsMs);
+    void onReplayTi(const QByteArray &adc, qint64 tsMs);
+    void onReplayVideo(const QImage &image, qint64 tsMs);
+    void onReplayDepth(const QImage &image, qint64 tsMs);
+    void onReplayInfrared(const QImage &image, qint64 tsMs);
+    void onReplayProgress(int frame, int total);
+    void onReplayStopped();
 
     // 摄像头
     void refreshCameras();
@@ -293,6 +305,13 @@ private:
     static constexpr int kAlignTickMs = 10;
 
     // ---- 回放 ----
+    class CaptureReplay *replay_ = nullptr;  // 采集文件夹回放（五路同步）
+    bool replaySelfTest_ = false;
+    qint64 lastReplayUiMs_ = 0;   // 进度文字的刷新节流
+    int replaySelfTestSeconds_ = 4;
+    qint64 replaySelfTestStartMs_ = 0;
+    QTimer replaySelfTestTimer_;
+
     QTimer dataFeedTimer_;
     QByteArray loadedData_;
     qint64 loadPos_ = 0;

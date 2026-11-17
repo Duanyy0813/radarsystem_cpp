@@ -94,6 +94,15 @@ int main(int argc, char *argv[])
                                     ? args.at(irReopenIdx + 1).toInt() : 2;
             window.startInfraredReopenSelfTest(seconds > 0 ? seconds : 2);
         }
+        // 采集文件夹回放自测：--replay-selftest <会话目录> [秒]
+        // 按 sync.csv 时间轴回放目录里已保存的全部通道，不需要任何真机
+        const int replayIdx = args.indexOf(QStringLiteral("--replay-selftest"));
+        if (replayIdx >= 0 && replayIdx + 1 < args.size()) {
+            const int seconds = (replayIdx + 2 < args.size())
+                                    ? args.at(replayIdx + 2).toInt() : 4;
+            window.startFolderReplaySelfTest(args.at(replayIdx + 1),
+                                             seconds > 0 ? seconds : 4);
+        }
         // 真机自测：--rs-selftest [秒数]，需要插着 RealSense，验证 RGB + 深度
         // 两路出图，video.avi 帧号与 depth.raw 帧号、sync.csv 行号严格一一对应。
         const int rsIdx = args.indexOf(QStringLiteral("--rs-selftest"));

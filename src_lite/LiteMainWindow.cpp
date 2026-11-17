@@ -1,6 +1,7 @@
 #include "LiteMainWindow.h"
 
 #include "CameraSync.h"
+#include "CaptureReplay.h"
 #include "CountdownAnnouncer.h"
 #include "Iwr6843Radar.h"
 #include "Iwr6843RdWorker.h"
@@ -297,6 +298,57 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         }
     });
 
+    // ---- 采集文件夹回放：五路同步投给上面已经建好的显示链路 ----
+    replay_ = new CaptureReplay(this);
+    connect(replay_, &CaptureReplay::huaweiFrame, this, &LiteMainWindow::onReplayHuawei);
+    connect(replay_, &CaptureReplay::tiFrame, this, &LiteMainWindow::onReplayTi);
+    connect(replay_, &CaptureReplay::videoFrame, this, &LiteMainWindow::onReplayVideo);
+    connect(replay_, &CaptureReplay::depthFrame, this, &LiteMainWindow::onReplayDepth);
+    connect(replay_, &CaptureReplay::infraredFrame, this, &LiteMainWindow::onReplayInfrared);
+    connect(replay_, &CaptureReplay::progress, this, &LiteMainWindow::onReplayProgress);
+    connect(replay_, &CaptureReplay::playbackStopped, this, &LiteMainWindow::onReplayStopped);
+    connect(replay_, &CaptureReplay::loopRestarted, this, [this]() {
+        // 重新从头喂字节流前先复位解析器：帧号会回到 1，不复位会被当成跳帧
+        QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+        logMessage(QStringLiteral("[回放] 已播完一轮，从头开始"));
+    });
+    connect(&replaySelfTestTimer_, &QTimer::timeout, this, [this]() {
+        if (!replaySelfTest_) {
+            return;
+        }
+        const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - replaySelfTestStartMs_;
+        const auto &s = replay_->summary();
+        // 只校验目录里实际保存了数据的通道
+        bool got = true;
+        if (s.huawei.enabled && replay_->deliveredHuawei() <= 0) got = false;
+        if (s.ti.enabled && replay_->deliveredTi() <= 0) got = false;
+        if (s.video.enabled && replay_->deliveredVideo() <= 0) got = false;
+        if (s.depth.enabled && replay_->deliveredDepth() <= 0) got = false;
+        if (s.infrared.enabled && replay_->deliveredInfrared() <= 0) got = false;
+        // 光投递不算数：RD worker 异步算谱，必须真的出图才算这一路回放成功
+        bool rdOk = true;
+        if (s.huawei.enabled && lastRdImage_.isNull()) rdOk = false;
+        if (s.ti.enabled && lastIwrRdImage_.isNull()) rdOk = false;
+        // 跑满指定时长：短目录会进入循环回卷，能顺带验证循环不崩、不丢路
+        if (elapsed >= qMax(1500, replaySelfTestSeconds_ * 1000)) {
+            replaySelfTestTimer_.stop();
+            replay_->stop();
+            std::printf("REPLAY-SELFTEST: 帧数=%d 时长=%lld ms "
+                        "投递 huawei=%lld ti=%lld video=%lld depth=%lld ir=%lld\n",
+                        s.frames, static_cast<long long>(s.durationMs),
+                        static_cast<long long>(replay_->deliveredHuawei()),
+                        static_cast<long long>(replay_->deliveredTi()),
+                        static_cast<long long>(replay_->deliveredVideo()),
+                        static_cast<long long>(replay_->deliveredDepth()),
+                        static_cast<long long>(replay_->deliveredInfrared()));
+            std::printf("REPLAY-SELFTEST: RD 出图 huawei=%d ti=%d\n",
+                        int(!lastRdImage_.isNull()), int(!lastIwrRdImage_.isNull()));
+            std::printf("REPLAY-SELFTEST: %s\n", (got && rdOk) ? "PASS" : "FAIL");
+            std::fflush(stdout);
+            QCoreApplication::quit();
+        }
+    });
+
     connect(&rateTimer_, &QTimer::timeout, this, &LiteMainWindow::updateStatus);
     rateTimer_.start(1000);
 
@@ -441,6 +493,10 @@ LiteMainWindow::~LiteMainWindow()
     }
     if (recorder_ && recorder_->isRecording()) {
         recorder_->stop(); // 收尾落盘，不丢已采集内容
+    }
+    // 先停回放，再停各真实设备，避免析构过程中还有帧投进来
+    if (replay_) {
+        replay_->stop();
     }
     // 先停 SDK 采集线程（它还在发帧），再停相机缓冲，避免收尾时收到野帧
     if (infrared_) {
@@ -816,9 +872,11 @@ void LiteMainWindow::buildUi()
     rxRateLabel_ = new QLabel(QStringLiteral("RX: 0.000 MB/s"), center);
     frameRateLabel_ = new QLabel(QStringLiteral("帧率: 0.0 帧/秒"), center);
     parserLabel_ = new QLabel(QStringLiteral("解析: 0.00 fps"), center);
-    loadDataButton_ = new QPushButton(QStringLiteral("回放录制文件..."), center);
-    loadDataButton_->setToolTip(QStringLiteral("没有雷达时用它验证解析与 RD 谱显示：\n"
-                                               "把 huawei.dat 分块喂给同一个解析器"));
+    loadDataButton_ = new QPushButton(QStringLiteral("回放采集文件夹..."), center);
+    loadDataButton_->setToolTip(QStringLiteral(
+        "选择一个采集会话目录，按 sync.csv 的时间轴同步回放已保存的通道：\n"
+        "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw（有哪些放哪些）\n"
+        "回放只读文件，不会改写采集数据"));
     statusRow->addWidget(rxRateLabel_);
     statusRow->addSpacing(16);
     statusRow->addWidget(frameRateLabel_);
@@ -1342,45 +1400,206 @@ void LiteMainWindow::continueRadar()
 // ---------------------------------------------------------------------------
 void LiteMainWindow::loadDataFile()
 {
+    if (replay_ && replay_->isPlaying()) {
+        replay_->stop();
+        return;  // 按钮文字在 onReplayStopped() 里恢复
+    }
     if (dataFeedTimer_.isActive()) {
+        // 兼容旧的单文件自测回放：那个由命令行自测启动，不从按钮进
         dataFeedTimer_.stop();
         clearHuaweiRd();
-        loadDataButton_->setText(QStringLiteral("回放录制文件..."));
+        loadDataButton_->setText(QStringLiteral("回放采集文件夹..."));
         logMessage(QStringLiteral("[回放] 已停止"));
         return;
     }
 
-    const QString filePath = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开数据文件"), QString(),
-        QStringLiteral("Data File (*.dat);;All Files (*)"));
-    if (filePath.isEmpty()) {
-        return;
-    }
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        QMessageBox::critical(this, QStringLiteral("Open File Failed"), file.errorString());
-        return;
-    }
-    loadedData_ = file.readAll();
-    file.close();
-    if (loadedData_.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("Empty File"), QStringLiteral("文件是空的。"));
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择采集文件夹"), QString(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (dir.isEmpty()) {
         return;
     }
 
-    if (serialManager_->isOpen()) {
-        serialManager_->close();
-        logMessage(QStringLiteral("[回放] 已断开串口（回放时不用真实设备）"));
+    QString err;
+    if (!replay_->load(dir, &err)) {
+        QMessageBox::warning(this, QStringLiteral("无法回放"), err);
+        return;
     }
-    huaweiRdActive_ = true; // 回放没有串口，但 RD 要照常画
+    const auto &s = replay_->summary();
+    if (s.frames <= 0 || s.disabled.size() == 5) {
+        QMessageBox::warning(this, QStringLiteral("无法回放"),
+                             QStringLiteral("目录里没有可回放的对齐帧：%1")
+                                 .arg(QDir::toNativeSeparators(s.dir)));
+        return;
+    }
+
+    // 回放期间不碰真实设备：否则真机数据会混进回放画面
+    if (serialManager_ && serialManager_->isOpen()) {
+        serialManager_->close();
+        logMessage(QStringLiteral("[回放] 已断开串口"));
+    }
+    if (iwr_ && iwr_->isRunning()) {
+        iwr_->stop();
+        logMessage(QStringLiteral("[回放] 已停止 TI 实时接收"));
+    }
+    if (cameraSync_ && cameraSync_->isRunning()) {
+        stopVideoSource();
+        logMessage(QStringLiteral("[回放] 已关闭相机"));
+    }
+    if (infrared_ && infrared_->isRunning()) {
+        infrared_->stop();
+        logMessage(QStringLiteral("[回放] 已关闭红外（逻辑关闭，会话保留）"));
+    }
+
+    // 清掉上一次采集/回放留下的画面，避免误认为是本目录的数据
+    clearHuaweiRd();
+    lastIwrRdImage_ = QImage();
+    if (iwrRdLabel_) {
+        iwrRdLabel_->setPixmap(QPixmap());
+        iwrRdLabel_->setText(QStringLiteral("IWR6843 RD 谱"));
+    }
+    lastCamImage_ = QImage();
+    if (videoLabel_) {
+        videoLabel_->setPixmap(QPixmap());
+        videoLabel_->setText(QStringLiteral("RGB 视频"));
+    }
+    lastDepthImage_ = QImage();
+    if (depthLabel_) {
+        depthLabel_->setPixmap(QPixmap());
+        depthLabel_->setText(QStringLiteral("深度图（近蓝远红）"));
+    }
+    lastInfraredImage_ = QImage();
+    if (infraredLabel_) {
+        infraredLabel_->setPixmap(QPixmap());
+        infraredLabel_->setText(QStringLiteral("红外热像"));
+    }
+
+    huaweiRdActive_ = true;
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
-    loadPos_ = 0;
-    // 20 ms 一批 200 KB ≈ 10 MB/s，接近真机推流速率，界面表现与现场一致
-    dataFeedTimer_.start(20);
+    // TI 不走 UDP，直接把整帧 ADC 喂给 RD worker；波形参数仍取本机配置
+    Iwr6843Params params;
+    QString paramsErr;
+    if (!parseIwr6843Config(iwrConfigPath_, &params, &paramsErr)) {
+        logMessage(QStringLiteral("[回放] TI 配置读取失败（%1），用默认波形参数")
+                       .arg(paramsErr));
+    }
+    QMetaObject::invokeMethod(iwrRdWorker_, [w = iwrRdWorker_, params]() {
+        w->setParams(params);
+    }, Qt::QueuedConnection);
+
+    QStringList on;
+    if (s.huawei.enabled) on << QStringLiteral("华为");
+    if (s.ti.enabled) on << QStringLiteral("TI");
+    if (s.video.enabled) on << QStringLiteral("视频");
+    if (s.depth.enabled) on << QStringLiteral("深度");
+    if (s.infrared.enabled) on << QStringLiteral("红外");
+    logMessage(QStringLiteral("[回放] %1（%2 帧，%3 ms，基准 %4）")
+                   .arg(QDir::toNativeSeparators(s.dir)).arg(s.frames)
+                   .arg(s.durationMs).arg(s.refModality));
+    logMessage(QStringLiteral("[回放] 启用：%1；未启用：%2")
+                   .arg(on.join(QStringLiteral("、")))
+                   .arg(s.disabled.isEmpty() ? QStringLiteral("无")
+                                             : s.disabled.join(QStringLiteral("、"))));
+
+    replay_->start();
+    lastReplayUiMs_ = 0;
     loadDataButton_->setText(QStringLiteral("停止回放"));
-    logMessage(QStringLiteral("[回放] %1（%2 MB）")
-                   .arg(QDir::toNativeSeparators(filePath))
-                   .arg(loadedData_.size() / (1024.0 * 1024.0), 0, 'f', 1));
+}
+
+void LiteMainWindow::onReplayHuawei(const QByteArray &bytes, qint64 tsMs)
+{
+    Q_UNUSED(tsMs)
+    huaweiRdActive_ = true;
+    // 与旧的 dat 回放走同一条解析链路；不喂 recorder（回放不产生新采集）
+    QMetaObject::invokeMethod(parseWorker_, "enqueueData", Qt::QueuedConnection,
+                              Q_ARG(QByteArray, bytes),
+                              Q_ARG(QVector<ArrivalMark>, QVector<ArrivalMark>()));
+}
+
+void LiteMainWindow::onReplayTi(const QByteArray &adc, qint64 tsMs)
+{
+    QMetaObject::invokeMethod(iwrRdWorker_, [w = iwrRdWorker_, adc, tsMs]() {
+        w->enqueueFrame(adc, tsMs, false);
+    }, Qt::QueuedConnection);
+}
+
+void LiteMainWindow::onReplayVideo(const QImage &image, qint64 tsMs)
+{
+    lastCamImage_ = image;
+    lastPaintedCamTsMs_ = tsMs;
+    paintVideo();
+}
+
+void LiteMainWindow::onReplayDepth(const QImage &image, qint64 tsMs)
+{
+    lastDepthImage_ = image;
+    lastDepthTsMs_ = tsMs;
+    lastPaintedDepthTsMs_ = tsMs;
+    paintDepth();
+}
+
+void LiteMainWindow::onReplayInfrared(const QImage &image, qint64 tsMs)
+{
+    Q_UNUSED(tsMs)
+    ++infraredFrames_;
+    lastInfraredImage_ = image;
+    if (!lastInfraredImage_.isNull() && infraredLabel_) {
+        infraredLabel_->setPixmap(QPixmap::fromImage(lastInfraredImage_)
+                                      .scaled(infraredLabel_->size(), Qt::KeepAspectRatio,
+                                              Qt::SmoothTransformation));
+    }
+}
+
+void LiteMainWindow::onReplayProgress(int frame, int total)
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - lastReplayUiMs_ < 500) {
+        return;
+    }
+    lastReplayUiMs_ = now;
+    loadDataButton_->setText(QStringLiteral("停止回放 %1/%2").arg(frame).arg(total));
+}
+
+void LiteMainWindow::onReplayStopped()
+{
+    loadDataButton_->setText(QStringLiteral("回放采集文件夹..."));
+    logMessage(QStringLiteral("[回放] 已停止"));
+}
+
+void LiteMainWindow::startFolderReplaySelfTest(const QString &dirPath, int seconds)
+{
+    replaySelfTest_ = true;
+    replaySelfTestSeconds_ = seconds;
+    QString err;
+    if (!replay_->load(dirPath, &err)) {
+        std::printf("REPLAY-SELFTEST: FAIL %s\n", qPrintable(err));
+        std::fflush(stdout);
+        QCoreApplication::quit();
+        return;
+    }
+    const auto &s = replay_->summary();
+    std::printf("REPLAY-SELFTEST: 目录=%s 帧=%d 时长=%lld ms 基准=%s\n",
+                qPrintable(s.dir), s.frames, static_cast<long long>(s.durationMs),
+                qPrintable(s.refModality));
+    std::printf("REPLAY-SELFTEST: 启用 huawei=%d ti=%d video=%d depth=%d ir=%d\n",
+                int(s.huawei.enabled), int(s.ti.enabled), int(s.video.enabled),
+                int(s.depth.enabled), int(s.infrared.enabled));
+    for (const QString &note : s.notes) {
+        std::printf("REPLAY-SELFTEST: 排除 %s\n", qPrintable(note));
+    }
+    std::fflush(stdout);
+
+    huaweiRdActive_ = true;
+    Iwr6843Params params;
+    QString paramsErr;
+    parseIwr6843Config(iwrConfigPath_, &params, &paramsErr);
+    QMetaObject::invokeMethod(iwrRdWorker_, [w = iwrRdWorker_, params]() {
+        w->setParams(params);
+    }, Qt::QueuedConnection);
+
+    replaySelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    replay_->start();
+    replaySelfTestTimer_.start(100);
 }
 
 void LiteMainWindow::feedLoadedData()
@@ -2491,6 +2710,12 @@ void LiteMainWindow::setCaptureMode(bool on)
 
 void LiteMainWindow::onRecordClicked()
 {
+    if (replay_ && replay_->isPlaying()) {
+        QMessageBox::information(this, QStringLiteral("正在回放"),
+                                 QStringLiteral("回放期间不能开始采集；请先点“停止回放”。\n"
+                                                "回放只读采集目录，不会生成新的录制文件。"));
+        return;
+    }
     if (recorder_->isRecording()) {
         captureStopManual_ = true;
         captureStopClickMs_ = QDateTime::currentMSecsSinceEpoch();

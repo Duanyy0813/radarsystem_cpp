@@ -81,6 +81,8 @@ add_executable(RadarSystemLite
     src_lite/LiteMainWindow.cpp
     src_lite/RdWorker.h
     src_lite/RdWorker.cpp
+    src_lite/CaptureReplay.h
+    src_lite/CaptureReplay.cpp
     src_lite/Iwr6843RdWorker.h
     src_lite/Iwr6843RdWorker.cpp
     src/SerialManager.h
