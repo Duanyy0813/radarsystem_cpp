@@ -828,8 +828,8 @@ void LiteMainWindow::buildUi()
     capRow->addWidget(recStatusLabel_, 1);
     root->addWidget(capBox);
 
-    // ---- 显示区：四路画面同一行，等宽正方形（RGB / 深度 / 华为 RD / IWR6843 RD）----
-    // 四块都由 SquareViewRow 手动摆位，边长相同；画面本身按 KeepAspectRatio 居中
+    // ---- 显示区：五路画面同一行，等宽正方形（RGB / 深度 / 红外 / 华为 RD / IWR6843 RD）----
+    // 五块都由 SquareViewRow 手动摆位，边长相同；画面本身按 KeepAspectRatio 居中
     // 缩放，所以 16:9 的视频在正方形面板里会上下留黑，不会被拉扁。
     auto makeView = [center](const QString &text) {
         auto *label = new QLabel(center);
@@ -861,9 +861,9 @@ void LiteMainWindow::buildUi()
     viewRow->setViews({
         {QStringLiteral("① RGB 视频"), videoLabel_},
         {QStringLiteral("② 深度图（近蓝远红）"), depthLabel_},
-        {QStringLiteral("③ 华为雷达 RD 谱"), rdMapLabel_},
-        {QStringLiteral("④ IWR6843 RD 谱"), iwrRdLabel_},
-        {QStringLiteral("⑤ 红外热像"), infraredLabel_},
+        {QStringLiteral("③ 红外热像"), infraredLabel_},
+        {QStringLiteral("④ 华为雷达 RD 谱"), rdMapLabel_},
+        {QStringLiteral("⑤ IWR6843 RD 谱"), iwrRdLabel_},
     });
     root->addWidget(viewRow, 1);
 
