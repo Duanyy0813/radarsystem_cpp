@@ -3455,6 +3455,67 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
 }
 
 // ---------------------------------------------------------------------------
+// 红外重复开关自测（--ir-reopen-selftest [秒]）：真机验证「关一次后再开」。
+// 走 UI 同一条 start()/stop() 链路，不是 SDK 探针。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startInfraredReopenSelfTest(int seconds)
+{
+    if (!infrared_ || !IrCameraController::sdkAvailable() ||
+            !IrCameraController::devicePresent()) {
+        std::printf("IR-REOPEN-SELFTEST: SDK 或设备未就绪 —— %s\n",
+                    qPrintable(IrCameraController::sdkStatusText()));
+        QTimer::singleShot(0, this, []() { QCoreApplication::quit(); });
+        return;
+    }
+
+    auto *frames = new int(0);   // 测试进程生命周期内有效
+    connect(infrared_, &IrCameraController::frameReady, this,
+            [frames](const IrFrame &) { ++(*frames); });
+
+    const int ms = seconds * 1000;
+    std::printf("IR-REOPEN-SELFTEST: 开流，首帧后每轮采集 %d 秒\n", seconds);
+    infrared_->start();
+
+    // 首次开流含 SDK 初始化与三条命令（约 1.5~2 s），等首帧到了再开始
+    // 第 1 轮计时，否则短参数下第 1 轮 0 帧会误判；最多等 6 秒。
+    auto *poll = new QTimer(this);
+    auto *waitedMs = new int(0);
+    connect(poll, &QTimer::timeout, this, [=]() mutable {
+        *waitedMs += 100;
+        if (*frames <= 0 && *waitedMs < 6000) {
+            return;
+        }
+        poll->stop();
+        std::printf("IR-REOPEN-SELFTEST: 首帧等待 %d ms\n", *waitedMs);
+        const int r1start = *frames;
+
+        QTimer::singleShot(ms, this, [this, frames, ms, seconds, r1start]() {
+            const int r1 = *frames - r1start;
+            std::printf("IR-REOPEN-SELFTEST: 第 1 轮帧数=%d -> 关闭\n", r1);
+            infrared_->stop();
+            const int atClose = *frames;
+
+            QTimer::singleShot(1000, this, [this, frames, ms, seconds, r1, atClose]() {
+                const int duringClose = *frames - atClose;
+                std::printf("IR-REOPEN-SELFTEST: 关闭 1 秒内新增帧=%d（应为 0）\n", duringClose);
+                std::printf("IR-REOPEN-SELFTEST: 第 2 轮开流 %d 秒\n", seconds);
+                infrared_->start();
+                const int beforeR2 = *frames;
+
+                QTimer::singleShot(ms, this, [frames, r1, duringClose, beforeR2]() {
+                    const int r2 = *frames - beforeR2;
+                    const bool ok = r1 > 5 && r2 > 5 && duringClose == 0;
+                    std::printf("IR-REOPEN-SELFTEST: 第 2 轮帧数=%d\n", r2);
+                    std::printf("IR-REOPEN-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+                    QCoreApplication::quit();
+                });
+            });
+        });
+    });
+    poll->start(100);
+}
+
+// ---------------------------------------------------------------------------
 // 红外热像单路自测（--ir-selftest [秒]）
 // 需要真机（GUIDE mini212 / Mars，驱动已装）。验证：
 //   开流 -> 出帧 -> 开一次只保存红外 -> 到时收尾 -> infrared.raw 字节数 =

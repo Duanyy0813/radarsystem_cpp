@@ -1,62 +1,78 @@
-红外热像「关闭一次后无法再次开启」修复验证报告
-==================================================
+红外热像「关闭一次后无法再次开启」修复验证报告（真机终版）
+==============================================================
 日期：2026-11-17
+设备：GUIDE mini212 / Mars（USB VID_04B4&PID_F7F7），本机真机
 
 一、现象
 -------
 转移到其他电脑后：红外摄像头「打开 → 关闭 → 再次打开」失败。
 
-二、根因（与上次闪退修复同源，但删错了东西）
---------------------------------------------
-上一次修复 dll_unloaded 闪退时，把关闭路径里的 exit() 和 FreeLibrary()
-一起删掉了，改成「SDK 全程只 initial 一次、关闭只 closestream」。
+二、真机根因（六组探针实测，非推测）
+------------------------------------
+用 tools/ir_probe_reopen.cpp 在同一进程内跑 3 轮，真机结果：
 
-但这两件事不是一回事：
-  · 闪退的直接证据是 Windows 事件日志里故障模块为
-    GuideUSB2LiveStream.dll_unloaded + 0xC0000005 —— 元凶是 FreeLibrary
-    卸载 DLL 后 SDK 残留回调跳到已卸载地址。
-  · exit() 是 SDK 会话周期的一部分，本身不卸载 DLL。手册 §4 的完整时序是
-    initial → ... → closestream → exit；只 closestream 不 exit，会话没有
-    复位，同一进程内第二次 openstream 就会失败。
+  模式        第 1 轮              第 2 轮起                     结论
+  -------------------------------------------------------------------------
+  keep        57 帧、status=1      getserialdata=-1             复现用户故障
+  （原策略：只 initial 一次、只 closestream、不 exit）
 
-为什么本机没发现：此前的 --ir-selftest 每次都是独立进程（进程内只开关
-一次），从未覆盖「同一进程内关了再开」这条用户路径。
+  cycle       63 帧                initial=0                    不可行
+  （手册时序：每轮 initial ... closestream -> exit）
 
-三、修复
--------
-1. 恢复每轮完整会话周期：run() 每次都调用 initial()，退出时
-   closestream → 等 500ms → exit() → 等 300ms；openstream 失败路径也
-   对称收尾，避免污染下一次开启。
-2. DLL 仍保持进程级常驻，绝不 FreeLibrary —— 保留上次闪退修复的核心。
-3. exit 后仍可能有 SDK 线程在回调：收尾时先摘掉回调桥（instance_=nullptr），
-   再让 stop() 延迟 50ms 删除 worker，防止 UAF。
-4. 采集线程退出等待从 1500ms 加到 2500ms，容纳新增的 exit 收尾。
+  ignore      56 帧                initial=0 后继续调用即崩溃    不可行
 
-四、验证
--------
-本机红外设备已转移到现场，无法在此真机复现；采用「仿真 SDK + 同进程多轮
-探针」客观验证会话语义，并确认无设备时程序安全退出。
+  soft        57 帧                openstream=0 但 frames=0     假成功、不出图
+  （只 initial 一次、每轮 exit，不重新 initial）
 
-1. 编译：build_lite 全量编译通过。
-2. tools/check_ir_session.py（仿真 DLL 严格模拟手册语义：closestream 后
-   不 exit 则 openstream 失败）：6 项断言全部 PASS ——
-     · keep（修复前策略）：R1 出帧，R2/R3 openstream=-1、0 帧，RESULT: FAIL，
-       精确复现现场故障；
-     · cycle（修复后策略）：R1/R2/R3 均出帧（各 28 帧），每轮都有 exit=0，
-       RESULT: PASS。
-3. 真机探针 bin/ir_probe_reopen.exe 在本机无设备时于 initial<=0 处安全退出
-   （退出码 3，不再调用无设备时会崩的 sendcommand）。
+  wait3       62 帧                initial=0（exit 后已等 3 秒） 不是等待时间问题
 
-五、现场验证步骤（需要在现场真机上做）
----------------------------------------
-A. 用本修复版发布包：点「打开红外」→ 出图 →「关闭红外」→ 再点「打开红外」，
-   应重新出图。反复 3 次确认稳定。
-B. 或在 bin/ 目录运行：
-       ir_probe_reopen.exe cycle 2 3
-   期望三轮 frames 均 >0、RESULT: PASS；若第 2 轮起 openstream=-1 或
-   frames=0，请把完整输出发回开发。
+  reinit      62 帧                initial=0（未 exit 也重调）   initial 不可重复
+
+另用 tools/ir_probe_reload.cpp 验证 DLL 卸载重载（exit 后等 3 秒再
+FreeLibrary）：第 1 轮正常、FreeLibrary 未崩溃、第 2 轮 LoadLibrary 成功且
+initial=1，但随后在 getserialdata 处异常终止（系统事件日志无新崩溃记录，
+属 SDK 内部状态损坏）。
+
+结论：这台 SDK 的 guide_usb_initial 每个进程只能成功一次；closestream
+之后会话不可恢复；DLL 重载也会损坏内部状态。因此不能靠「重新开流」实现
+重复开关，上一版按手册补 exit 的修复方向在真机上是错的。
+
+三、最终修复：会话长驻 + 逻辑关闭
+---------------------------------
+1. worker 与 SDK 会话在进程内长驻：首次 start() 建立后不再重建，
+   不重复 initial/openstream。
+2. stop() 改为逻辑关闭：只把 forwarding 置 false，停止向 UI/录制转发
+   帧并清空画面；采集线程继续消费 SDK 回调（取帧即弃），避免缓冲堆积。
+3. 再次 start() 只恢复 forwarding=true，立即出图，不碰 SDK 会话。
+4. isRunning()/按钮状态改由 forwarding 决定。
+5. 只有程序退出（析构 shutdown）时才真正 closestream → exit；DLL 仍
+   常驻不卸载，保留闪退修复的核心。
+6. 新增 --ir-reopen-selftest 真机自测：走真实 start()/stop() 链路，
+   首帧到达后计时，打印两轮帧数与关闭期间新增帧。
+
+代价：关闭红外期间设备仍被本程序占用，不能释放给其他程序。
+
+四、验证（真机）
+---------------
+1. 编译通过。
+2. RadarSystemLiteCore.exe --ir-reopen-selftest 真机连跑 4 次
+   （2 秒 ×1 + 1 秒 ×3）全部 PASS、退出码 0：
+     第 1 轮 27~30 帧；关闭 1 秒新增帧 = 0；第 2 轮 29 帧。
+3. Windows 事件日志：测试时段内无新增 RadarSystem / ir_probe 崩溃事件。
+4. 自测最初用 1 秒固定窗口时第 1 轮 0 帧（首次初始化需 1.5~2 秒），
+   已改为「首帧到达后开始计时」，短参数也能稳定 PASS。
+
+五、现场验证
+------------
+在 bin/ 目录运行：
+
+    RadarSystemLite.exe --ir-reopen-selftest 2
+
+期望 IR-REOPEN-SELFTEST: PASS；或在界面反复「打开红外 → 关闭 → 再打开」
+确认都能出图。
 
 六、发布包
 ----------
-bin/ 内新增诊断探针 ir_probe_reopen.exe；使用说明已补充重复开关与探针用法。
-重打包后 zip 内 exe 与 build_lite 产物 md5 一致，无测试采集与日志残留。
+bin/ 内包含修复版 exe 与诊断探针 ir_probe_reopen.exe（支持 keep/cycle/
+ignore/soft/wait3/reinit 六种取证模式）。使用说明已同步会话长驻方案、
+自测命令和占用说明。重打包 zip 无测试采集与日志残留。

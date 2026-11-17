@@ -1,9 +1,14 @@
-// 红外热像二次开启探针：在**同一进程内**反复 开流->关流->再开流，
-// 对比两种会话策略，定位「关闭一次后再次开启失败」。
-//   mode=keep (默认)：initial 只做一次，每轮 closestream，不 exit（当前主程序策略）
-//   mode=cycle        ：每轮 initial ... closestream -> exit（手册完整时序）
+// 红外热像会话探针：在**同一进程内**反复开流/关流，取证「关一次后开不了」。
+// 真机实测结论（2026-11-17）：该 SDK 每进程只能 initial 一次；closestream
+// 后会话不可恢复；DLL 重载会让内部状态损坏。因此主程序改为会话长驻 +
+// 逻辑关闭，本探针用于复现/取证各种失败路径，不是主程序策略的说明。
+//   keep   ：只 initial 一次、只 closestream（第 2 轮 getserialdata=-1）
+//   cycle  ：每轮 initial ... closestream -> exit（第 2 轮 initial=0）
+//   ignore ：initial=0 也继续（会在 getserialdata 处崩）
+//   soft   ：只 initial 一次、每轮 exit（openstream=0 但无帧）
+//   wait3  ：exit 后多等 3 秒（第 2 轮仍 initial=0）
+//   reinit ：不 exit 但每轮 initial（第 2 轮 initial=0）
 // 用法：ir_probe_reopen.exe [mode] [每轮秒数] [轮数]
-// 输出每轮 openstream 返回码、帧数、状态回调，以及是否发生崩溃。
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
@@ -94,15 +99,25 @@ int main(int argc, char **argv)
     unsigned char rawCmd[12]  = {0x55,0xAA,0x07,0x02,0x01,0x03,0,0,0,0x02,0x05,0xF0};
     unsigned char query[12]   = {0x55,0xAA,0x07,0x02,0x01,0x80,0,0,0,0x00,0x84,0xF0};
 
-    const bool cycle = std::strcmp(mode, "cycle") == 0;
+    // cycle/ignore/wait3：每轮都尝试 initial；soft：只在第一轮 initial。
+    // ignore：initial 返回 0 也继续走（探测「0 是否表示已初始化」）。
+    // wait3：exit 后多等 3 秒再进下一轮（探测是否需要更长收尾）。
+    const bool cycle  = std::strcmp(mode, "cycle") == 0;
+    const bool ignore = std::strcmp(mode, "ignore") == 0;
+    const bool soft   = std::strcmp(mode, "soft") == 0;
+    const bool wait3  = std::strcmp(mode, "wait3") == 0;
+    // reinit：不 exit，但每轮都重新调 initial（探测 initial 是否可重复调用）
+    const bool reinit = std::strcmp(mode, "reinit") == 0;
+    const bool doExit = cycle || ignore || soft || wait3;
+    const bool doInitEvery = cycle || ignore || wait3 || reinit;
     bool everInited = false;
     for (int r = 1; r <= rounds; ++r) {
-        if (cycle || !everInited) {
+        if (doInitEvery || !everInited) {
             int ir = init();
             std::printf("R%d initial=%d\n", r, ir);
-            if (ir <= 0) {
-                std::printf("R%d INIT_FAIL: SDK 未初始化（设备未连接或驱动异常），"
-                            "不再调用 sendcommand（无设备时它会崩）\n", r);
+            if (ir <= 0 && !ignore) {
+                std::printf("R%d INIT_FAIL: initial 返回 0（真机上 exit 后复现）；"
+                            "停止本模式探测\n", r);
                 return 3;
             }
             everInited = true;
@@ -131,9 +146,13 @@ int main(int argc, char **argv)
         int cr = cls();
         std::printf("R%d closestream=%d\n", r, cr);
         Sleep(500);   // 与主程序一致的收尾等待
-        if (cycle) {
+        if (doExit) {
             int xr = ex();
             std::printf("R%d exit=%d\n", r, xr);
+        }
+        if (wait3) {
+            std::printf("R%d wait 3000ms after exit\n", r);
+            Sleep(3000);
         }
         std::fflush(stdout);
     }

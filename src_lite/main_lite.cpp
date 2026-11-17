@@ -86,6 +86,14 @@ int main(int argc, char *argv[])
             const int seconds = (irIdx + 1 < args.size()) ? args.at(irIdx + 1).toInt() : 4;
             window.startInfraredSelfTest(seconds > 0 ? seconds : 4);
         }
+        // 红外重复开关自测：--ir-reopen-selftest [每轮秒数]，同一进程内
+        // 开->关->开，验证「关一次后再开」故障已修复。
+        const int irReopenIdx = args.indexOf(QStringLiteral("--ir-reopen-selftest"));
+        if (irReopenIdx >= 0) {
+            const int seconds = (irReopenIdx + 1 < args.size())
+                                    ? args.at(irReopenIdx + 1).toInt() : 2;
+            window.startInfraredReopenSelfTest(seconds > 0 ? seconds : 2);
+        }
         // 真机自测：--rs-selftest [秒数]，需要插着 RealSense，验证 RGB + 深度
         // 两路出图，video.avi 帧号与 depth.raw 帧号、sync.csv 行号严格一一对应。
         const int rsIdx = args.indexOf(QStringLiteral("--rs-selftest"));

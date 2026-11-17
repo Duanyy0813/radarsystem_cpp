@@ -43,6 +43,9 @@ signals:
 
 public:
     std::atomic<bool> stopRequested{false};
+    // 是否把帧转发给 UI / 采集。真机 SDK 每进程只能 initial 一次、关流后不可恢复，
+    // 所以「关闭红外」只停转发、不关 SDK 会话；这个标志就是按钮的开关语义。
+    std::atomic<bool> forwarding{false};
     std::atomic<qint64> framesSeen{0};   // 回调收到的总帧数（诊断用）
     // 析构前先摘掉回调桥，给在途 SDK 回调留出退出窗口，避免回调线程
     // 访问正在析构的 worker（即使不再卸载 DLL，也要防这个 UAF）。
@@ -82,7 +85,8 @@ public:
 
     bool start();
     void stop();
-    bool isRunning() const { return running_.load(std::memory_order_acquire); }
+    // 「红外是否开着」= 是否在转发帧；SDK 会话本身在进程内长驻。
+    bool isRunning() const { return forwarding_.load(std::memory_order_acquire); }
     // 采集线程真正收到的帧数
     qint64 framesEmitted() const;
     // 伪彩/灰度：0=灰度 1=铁红 2=jet（默认铁红）
@@ -98,9 +102,13 @@ signals:
     void info(const QString &text);
 
 private:
+    // 真正的线程/会话收尾，只在程序退出（析构）时调用一次。
+    void shutdown();
+
     QThread thread_;
     IrCaptureWorker *worker_ = nullptr;
-    std::atomic<bool> running_{false};
+    std::atomic<bool> running_{false};      // 采集线程是否还活着（内部状态）
+    std::atomic<bool> forwarding_{false};   // 是否转发帧（UI 开关语义）
     std::atomic<int> palette_{1};   // 0=gray 1=ironbow 2=jet
 };
 

@@ -102,6 +102,9 @@ public:
     // 红外单路自测（--ir-selftest <秒>）：需要 Mars 真机，开流出帧后录 infrared.raw，
     // 核对字节数/帧数与 sync.csv 15 列表头，然后退出。
     void startInfraredSelfTest(int seconds);
+    // 红外重复开关自测（--ir-reopen-selftest <秒>）：同一进程内 开->关->开，
+    // 验证长驻会话方案下第二次开启能恢复出图、关闭期间不再转发帧。
+    void startInfraredReopenSelfTest(int seconds);
 
 private slots:
     void refreshPorts();

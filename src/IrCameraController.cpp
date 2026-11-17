@@ -205,17 +205,19 @@ void IrCaptureWorker::run()
                 hasPending_ = false;
             }
         }
-        if (!frame.raw.isEmpty()) {
+        // 会话长驻：即使「关闭红外」也继续消费 SDK 回调（取帧后丢弃），
+        // 否则 SDK 内部缓冲堆积、状态异常。只在 forwarding 时渲染/转发。
+        if (!frame.raw.isEmpty() && forwarding.load(std::memory_order_acquire)) {
             // 采集线程里做 AGC + 伪彩（隔点百分位 + 逐像素查表，256×192 很快）
-            // palette 由主线程设置，用 atomic 读；这里取一次即可
             frame.image = IrCameraController::renderRaw(frame.raw, frame.width, frame.height, 1);
             emit frameReady(frame);
         }
         QThread::msleep(33);
     }
 
-    // 完整收尾：closestream -> exit（DLL 仍常驻，不卸载）。这是同进程能再次
-    // 开启的前提；光 closestream 不 exit，第二次 openstream 会失败。
+    // 到这里说明整个程序在退出（shutdown 置了 stopRequested），才真正关会话。
+    // 运行期间的「关闭红外」不会走到这里 —— 真机 SDK 关流后不可恢复，
+    // 必须让流长驻，关闭只停转发。
     closeSession();
     emit statusChanged(QStringLiteral("__IR_STOPPED__"));
 }
@@ -231,7 +233,7 @@ IrCameraController::IrCameraController(QObject *parent)
 
 IrCameraController::~IrCameraController()
 {
-    stop();
+    shutdown();
 }
 
 bool IrCameraController::sdkAvailable()
@@ -271,9 +273,25 @@ qint64 IrCameraController::framesEmitted() const
 
 bool IrCameraController::start()
 {
-    stop();
+    // 会话已经在跑：只恢复帧转发，绝不再次 initial/openstream。
+    // 真机实测该 SDK 每进程只能 initial 一次，且 closestream 后无法恢复，
+    // 重建会话只会导致「关一次后就开不了」。
+    if (worker_ && thread_.isRunning()) {
+        forwarding_.store(true, std::memory_order_release);
+        worker_->forwarding.store(true, std::memory_order_release);
+        return true;
+    }
+    // 上次启动失败遗留的 worker（线程已结束）先清掉
+    if (worker_) {
+        worker_->detachCallbacks();
+        delete worker_;
+        worker_ = nullptr;
+    }
+
+    forwarding_.store(true, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     worker_ = new IrCaptureWorker();
+    worker_->forwarding.store(true, std::memory_order_release);
     worker_->moveToThread(&thread_);
 
     IrCaptureWorker *w = worker_;
@@ -283,6 +301,7 @@ bool IrCameraController::start()
     connect(w, &IrCaptureWorker::info, this, &IrCameraController::info);
     connect(w, &IrCaptureWorker::statusChanged, this, [this](const QString &text) {
         if (text == QStringLiteral("__IR_STOPPED__")) {
+            forwarding_.store(false, std::memory_order_release);
             running_.store(false, std::memory_order_release);
             thread_.quit();
         } else {
@@ -295,6 +314,20 @@ bool IrCameraController::start()
 
 void IrCameraController::stop()
 {
+    // 逻辑关闭：停止向 UI/采集转发并让调用方清空画面；SDK 会话保持长驻，
+    // 线程继续消费回调（取帧即弃），这样「再打开」可以立刻恢复出图。
+    forwarding_.store(false, std::memory_order_release);
+    if (worker_) {
+        worker_->forwarding.store(false, std::memory_order_release);
+    }
+}
+
+void IrCameraController::shutdown()
+{
+    forwarding_.store(false, std::memory_order_release);
+    if (worker_) {
+        worker_->forwarding.store(false, std::memory_order_release);
+    }
     if (!thread_.isRunning()) {
         if (worker_) {
             worker_->detachCallbacks();
@@ -314,8 +347,7 @@ void IrCameraController::stop()
         return;
     }
     if (worker_) {
-        // 先摘掉回调桥并留出在途回调的退出窗口，再删 worker，
-        // 防止 SDK 回调线程访问正在析构的对象（UAF）。
+        // 先摘掉回调桥并留出在途回调的退出窗口，再删 worker，防止 UAF。
         worker_->detachCallbacks();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         delete worker_;
