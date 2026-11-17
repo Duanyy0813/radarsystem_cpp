@@ -151,17 +151,29 @@ void IrCaptureWorker::run()
         emit statusChanged(QStringLiteral("__IR_STOPPED__"));
         return;
     }
-    // SDK 会话常驻：initial 整个进程只做一次，stop 时不再 exit/unload。
-    // 反复 initial/exit + FreeLibrary 是现场闪退（dll_unloaded）的根源。
-    static bool sdkInited = false;
-    if (!sdkInited) {
-        if (api_.initial() <= 0) {
-            emit errorOccurred(QStringLiteral("[红外] guide_usb_initial 失败"));
-            emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+    // 会话每轮走完整周期（手册 §4）：initial ... closestream -> exit。
+    // DLL 进程级常驻、绝不 FreeLibrary —— 那才是 dll_unloaded 闪退的根源；
+    // exit 与 FreeLibrary 是两件事，不能为了避崩把 exit 一起删掉。
+    // 只 initial 一次且关闭不 exit，会导致同进程第二次 openstream 失败。
+    if (api_.initial() <= 0) {
+        emit errorOccurred(QStringLiteral("[红外] guide_usb_initial 失败"));
+        emit statusChanged(QStringLiteral("__IR_STOPPED__"));
+        return;
+    }
+    bool sessionOpen = true;
+    auto closeSession = [&]() {
+        if (!sessionOpen) {
             return;
         }
-        sdkInited = true;
-    }
+        sessionOpen = false;
+        api_.closestream();
+        QThread::msleep(500);   // 等 SDK 帧线程收尾
+        api_.exit();
+        QThread::msleep(300);   // 等 exit 后的残留回调收尾
+        // exit 后 SDK 线程可能仍在回调；先摘桥，让在途回调安全直接返回
+        detachCallbacks();
+    };
+
     // 必须先注册 serial 回调，否则 sendcommand 没有回包
     api_.getserialdata(1, onSerial);
     api_.sendcommand(reinterpret_cast<char *>(const_cast<unsigned char *>(ircam::kCmdShutter)), 12);
@@ -175,7 +187,7 @@ void IrCaptureWorker::run()
     const int r = api_.openstream(&devInfo, onFrame, onStatus);
     if (r != 0) {
         emit errorOccurred(QStringLiteral("[红外] openstream 失败（返回 %1）").arg(r));
-        // 不 exit/unload：SDK 后台线程可能仍在跑，卸载即崩。保持会话常驻。
+        closeSession();   // 已 initial，失败也要走完周期，否则下次仍起不来
         emit statusChanged(QStringLiteral("__IR_STOPPED__"));
         return;
     }
@@ -202,11 +214,9 @@ void IrCaptureWorker::run()
         QThread::msleep(33);
     }
 
-    // 只关流、不 exit、不卸载 DLL。SDK 在 exit/卸载后仍有后台线程回调，
-    // 一旦 FreeLibrary 就会跳到已卸载地址（现场 dll_unloaded + 0xC0000005）。
-    // 多留一点时间让在途回调自然结束，DLL 保持映射到进程退出。
-    api_.closestream();
-    QThread::msleep(500);
+    // 完整收尾：closestream -> exit（DLL 仍常驻，不卸载）。这是同进程能再次
+    // 开启的前提；光 closestream 不 exit，第二次 openstream 会失败。
+    closeSession();
     emit statusChanged(QStringLiteral("__IR_STOPPED__"));
 }
 
@@ -296,10 +306,10 @@ void IrCameraController::stop()
     if (worker_) {
         worker_->stopRequested.store(true, std::memory_order_release);
     }
-    // 关流要等 SDK 线程 500 ms + 循环 33 ms，给 1500 ms 上限
+    // 收尾要 closestream 500ms + exit 300ms + 循环 33ms，给 2500 ms 上限
     thread_.quit();
-    if (!thread_.wait(1500)) {
-        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 1500 ms 内退出"));
+    if (!thread_.wait(2500)) {
+        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 2500 ms 内退出"));
         worker_ = nullptr;   // 线程还在跑，不能删它的对象
         return;
     }

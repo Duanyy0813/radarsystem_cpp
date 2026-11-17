@@ -316,6 +316,14 @@ def main():
         print("  红外 SDK: 未找到 GuideUSB2LiveStream.dll，跳过"
               "（程序运行时仍会按 RADAR_IR_DLL / 程序目录搜索）")
 
+    # ---- 红外重复开关诊断探针 ----
+    # 现场若「开->关->再开」失败，可在 bin/ 里运行它拿到每轮 openstream 返回码
+    # 与帧数，用于区分 SDK 会话问题和设备/驱动问题。
+    ir_probe = repo / "tools" / "ir_probe_reopen.exe"
+    if ir_probe.is_file():
+        shutil.copy2(ir_probe, bin_dir / "ir_probe_reopen.exe")
+        print("  红外重开探针: bin/ir_probe_reopen.exe")
+
     roots = [bin_dir / exe.name, out / root_exe_name]
 
     # ---- 插件进 plugins/ ----

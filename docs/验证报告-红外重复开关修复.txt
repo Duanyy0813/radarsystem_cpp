@@ -1,0 +1,62 @@
+红外热像「关闭一次后无法再次开启」修复验证报告
+==================================================
+日期：2026-11-17
+
+一、现象
+-------
+转移到其他电脑后：红外摄像头「打开 → 关闭 → 再次打开」失败。
+
+二、根因（与上次闪退修复同源，但删错了东西）
+--------------------------------------------
+上一次修复 dll_unloaded 闪退时，把关闭路径里的 exit() 和 FreeLibrary()
+一起删掉了，改成「SDK 全程只 initial 一次、关闭只 closestream」。
+
+但这两件事不是一回事：
+  · 闪退的直接证据是 Windows 事件日志里故障模块为
+    GuideUSB2LiveStream.dll_unloaded + 0xC0000005 —— 元凶是 FreeLibrary
+    卸载 DLL 后 SDK 残留回调跳到已卸载地址。
+  · exit() 是 SDK 会话周期的一部分，本身不卸载 DLL。手册 §4 的完整时序是
+    initial → ... → closestream → exit；只 closestream 不 exit，会话没有
+    复位，同一进程内第二次 openstream 就会失败。
+
+为什么本机没发现：此前的 --ir-selftest 每次都是独立进程（进程内只开关
+一次），从未覆盖「同一进程内关了再开」这条用户路径。
+
+三、修复
+-------
+1. 恢复每轮完整会话周期：run() 每次都调用 initial()，退出时
+   closestream → 等 500ms → exit() → 等 300ms；openstream 失败路径也
+   对称收尾，避免污染下一次开启。
+2. DLL 仍保持进程级常驻，绝不 FreeLibrary —— 保留上次闪退修复的核心。
+3. exit 后仍可能有 SDK 线程在回调：收尾时先摘掉回调桥（instance_=nullptr），
+   再让 stop() 延迟 50ms 删除 worker，防止 UAF。
+4. 采集线程退出等待从 1500ms 加到 2500ms，容纳新增的 exit 收尾。
+
+四、验证
+-------
+本机红外设备已转移到现场，无法在此真机复现；采用「仿真 SDK + 同进程多轮
+探针」客观验证会话语义，并确认无设备时程序安全退出。
+
+1. 编译：build_lite 全量编译通过。
+2. tools/check_ir_session.py（仿真 DLL 严格模拟手册语义：closestream 后
+   不 exit 则 openstream 失败）：6 项断言全部 PASS ——
+     · keep（修复前策略）：R1 出帧，R2/R3 openstream=-1、0 帧，RESULT: FAIL，
+       精确复现现场故障；
+     · cycle（修复后策略）：R1/R2/R3 均出帧（各 28 帧），每轮都有 exit=0，
+       RESULT: PASS。
+3. 真机探针 bin/ir_probe_reopen.exe 在本机无设备时于 initial<=0 处安全退出
+   （退出码 3，不再调用无设备时会崩的 sendcommand）。
+
+五、现场验证步骤（需要在现场真机上做）
+---------------------------------------
+A. 用本修复版发布包：点「打开红外」→ 出图 →「关闭红外」→ 再点「打开红外」，
+   应重新出图。反复 3 次确认稳定。
+B. 或在 bin/ 目录运行：
+       ir_probe_reopen.exe cycle 2 3
+   期望三轮 frames 均 >0、RESULT: PASS；若第 2 轮起 openstream=-1 或
+   frames=0，请把完整输出发回开发。
+
+六、发布包
+----------
+bin/ 内新增诊断探针 ir_probe_reopen.exe；使用说明已补充重复开关与探针用法。
+重打包后 zip 内 exe 与 build_lite 产物 md5 一致，无测试采集与日志残留。

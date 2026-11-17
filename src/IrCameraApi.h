@@ -14,8 +14,12 @@
 //   · 进程必须 64 位；32 位进程加载这个 DLL 会失败（错误 193）。
 //   · 实测 SDK 在 closestream/exit 后仍有后台线程存活，FreeLibrary 会让这些
 //     残留回调跳到已卸载地址，触发 0xC0000005（故障模块显示
-//     GuideUSB2LiveStream.dll_unloaded）。因此 DLL 与会话进程级常驻：只 initial
-//     一次，关闭只 closestream，绝不 exit/FreeLibrary。
+//     GuideUSB2LiveStream.dll_unloaded）。因此 DLL 进程级常驻，绝不
+//     FreeLibrary；由系统映射 retained 到进程退出。
+//   · 会话本身必须按手册 §4 每轮走完整周期：initial ... closestream -> exit。
+//     只 initial 一次、关闭仅 closestream（不 exit）会导致同一进程内第二次
+//     openstream 失败（现场现象：关一次后无法再开）。exit 与 FreeLibrary 是
+//     两件事：崩溃源于后者，不能为了避崩把 exit 也删掉。
 
 #include <windows.h>
 #include <setupapi.h>
