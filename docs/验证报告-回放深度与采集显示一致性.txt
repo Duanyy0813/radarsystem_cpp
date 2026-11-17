@@ -1,0 +1,49 @@
+回放深度伪彩与采集时显示不一致 —— 根因与修复验证
+==================================================
+
+一、现象
+用户反馈：采集文件夹回放时，深度图观感与采集当时看到的不一致。
+
+二、根因（两条链路用了两套独立的伪彩算法）
+· 采集实时预览：src/RealSenseController.cpp 的 colorizeDepth()
+  用固定 3 米量程 LUT（scale=0.001 m/LSB），无效值 0 映射为深灰 (20,20,24)。
+  固定量程刻意不随帧自适应——否则静止场景颜色会随噪声跳动。
+· 回放：src_lite/CaptureReplay.cpp 此前另写了一套 depthColor() +
+  逐帧 1%/99% 百分位自适应归一化，且无效值 0 被当成距离参与百分位、画成纯蓝。
+  两套算法对同一份 Z16 原始数据给出完全不同、且回放颜色随场景漂移的结果。
+
+量化对照（真实采集目录首帧，640x480=307200 像素）：
+  旧回放自适应算法 vs 采集显示：差异 303580 / 307200 点 = 98.82%
+  ——用户几乎必然看出不一致。
+
+三、修复
+让回放直接调用采集端同一个函数，从结构上消除两套实现漂移的可能：
+· RealSenseController.h/.cpp：把 colorizeDepth 导出为公开函数
+  colorizeDepthPreview(z, w, h, scale, centerOut)；采集 run() 与回放统一走它。
+· CaptureReplay.cpp：删除自造的 depthColor() 与百分位归一化，renderDepth()
+  改为调用 colorizeDepthPreview(..., RealSense::kDefaultDepthScale, nullptr)。
+· 只改显示伪彩，depth.raw 原始数据与落盘一字未动。
+· 取证能力：回放自测设 REPLAY_DEPTH_DUMP=<路径> 可把首帧深度伪彩存 PNG
+  （默认关闭，不影响正常使用）。
+
+四、验证
+工具：tools/check_depth_replay_color.py —— 独立用 Python 复刻采集端 LUT，
+从 depth.raw 首帧重算伪彩，与程序导出的 PNG 逐像素比对。
+
+  目录 A capture_2026-11-16_21-31-29（华为+视频+深度，25 帧）
+    尺寸 640x480，比对 307200 点，差异 0 点 (0.0000%)
+    无效(0)像素 42687 个，其采集色=(20,20,24)
+    对照旧算法差异 98.82%   RESULT: PASS
+  目录 B capture_2026-11-16_16-22-26（华为+TI+视频+深度，43 帧）
+    尺寸 640x480，比对 307200 点，差异 0 点 (0.0000%)
+    无效(0)像素 56163 个，其采集色=(20,20,24)
+    对照旧算法差异 98.93%   RESULT: PASS
+
+即：修复后回放深度与采集显示逐像素完全一致；无效区同样为深灰。
+编译通过；两目录 --replay-selftest 均 PASS、退出码 0；发布包已重打。
+
+五、现场复核方法（可选）
+  cd bin
+  REPLAY_DEPTH_DUMP=<输出.png> RadarSystemLiteCore.exe --replay-selftest <会话目录> 3
+  python tools/check_depth_replay_color.py <会话目录> <输出.png>
+  期望 RESULT: PASS、差异 0 点。

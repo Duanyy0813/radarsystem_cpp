@@ -307,6 +307,7 @@ private:
     // ---- 回放 ----
     class CaptureReplay *replay_ = nullptr;  // 采集文件夹回放（五路同步）
     bool replaySelfTest_ = false;
+    bool replayDepthDumped_ = false;  // 自测时深度首帧只导出一次（取证用）
     qint64 lastReplayUiMs_ = 0;   // 进度文字的刷新节流
     int replaySelfTestSeconds_ = 4;
     qint64 replaySelfTestStartMs_ = 0;

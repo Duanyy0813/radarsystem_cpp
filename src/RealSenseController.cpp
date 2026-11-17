@@ -112,6 +112,15 @@ QImage colorizeDepth(const std::uint16_t *z, int w, int h, double scale,
 
 } // namespace
 
+// 公开入口：采集预览（本文件 run()）与回放模块（CaptureReplay）共用同一实现，
+// 保证同一帧 Z16 在采集和回放下逐像素同色。
+QImage colorizeDepthPreview(const void *z, int w, int h, double scale,
+                            double *centerDistanceOut)
+{
+    return colorizeDepth(static_cast<const std::uint16_t *>(z), w, h, scale,
+                         centerDistanceOut);
+}
+
 // ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
@@ -594,9 +603,9 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                 out.depthZ16 = QByteArray(
                     static_cast<const char *>(depthData),
                     qsizetype(std::int64_t(depthW) * depthH * 2));
-                out.depthPreview = colorizeDepth(
-                    reinterpret_cast<const std::uint16_t *>(out.depthZ16.constData()),
-                    depthW, depthH, depthScale, &out.centerDistanceM);
+                out.depthPreview = colorizeDepthPreview(
+                    out.depthZ16.constData(), depthW, depthH, depthScale,
+                    &out.centerDistanceM);
                 out.depthValid = !out.depthZ16.isEmpty() && !out.depthPreview.isNull();
             } else {
                 const int seen = stats_->staleDepth.fetch_add(1, std::memory_order_relaxed) + 1;

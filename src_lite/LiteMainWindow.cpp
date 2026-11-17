@@ -1536,6 +1536,18 @@ void LiteMainWindow::onReplayDepth(const QImage &image, qint64 tsMs)
     lastDepthTsMs_ = tsMs;
     lastPaintedDepthTsMs_ = tsMs;
     paintDepth();
+    // 取证：回放首帧深度伪彩存 PNG（设 REPLAY_DEPTH_DUMP=<路径> 才生效），
+    // 可与采集端的 colorizeDepthPreview 输出逐像素比对，验证两链路观感一致。
+    if (replaySelfTest_ && !replayDepthDumped_) {
+        const QByteArray dumpPath = qgetenv("REPLAY_DEPTH_DUMP");
+        if (!dumpPath.isEmpty()) {
+            replayDepthDumped_ = true;
+            const bool ok = image.save(QString::fromLocal8Bit(dumpPath), "PNG");
+            std::printf("REPLAY-SELFTEST: 深度首帧导出 %s %s\n",
+                        dumpPath.constData(), ok ? "OK" : "失败");
+            std::fflush(stdout);
+        }
+    }
 }
 
 void LiteMainWindow::onReplayInfrared(const QImage &image, qint64 tsMs)
@@ -1569,6 +1581,7 @@ void LiteMainWindow::onReplayStopped()
 void LiteMainWindow::startFolderReplaySelfTest(const QString &dirPath, int seconds)
 {
     replaySelfTest_ = true;
+    replayDepthDumped_ = false;
     replaySelfTestSeconds_ = seconds;
     QString err;
     if (!replay_->load(dirPath, &err)) {

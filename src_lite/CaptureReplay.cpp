@@ -1,6 +1,7 @@
 #include "CaptureReplay.h"
 
 #include "IrCameraController.h"
+#include "RealSenseController.h"   // colorizeDepthPreview：与实时预览同一伪彩实现
 
 #include <QDir>
 #include <QFile>
@@ -10,7 +11,6 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
-#include <vector>
 
 namespace {
 
@@ -31,27 +31,6 @@ int columnIndex(const QVector<QString> &header, const QString &name)
 QString cell(const QStringList &row, int col)
 {
     return (col >= 0 && col < row.size()) ? row.at(col).trimmed() : QString();
-}
-
-// 近蓝远红，和 RealSense 实时预览同一套观感
-QRgb depthColor(double t)
-{
-    t = std::clamp(t, 0.0, 1.0);
-    int r = 0, g = 0, b = 0;
-    if (t < 0.25) {
-        b = 255;
-        g = int(255.0 * t / 0.25);
-    } else if (t < 0.5) {
-        g = 255;
-        b = int(255.0 * (0.5 - t) / 0.25);
-    } else if (t < 0.75) {
-        r = int(255.0 * (t - 0.5) / 0.25);
-        g = 255;
-    } else {
-        r = 255;
-        g = int(255.0 * (1.0 - t) / 0.25);
-    }
-    return qRgb(r, g, b);
 }
 
 } // namespace
@@ -410,27 +389,11 @@ QImage CaptureReplay::renderDepth(const QByteArray &z16) const
     if (w <= 0 || h <= 0 || z16.size() < w * h * 2) {
         return QImage();
     }
-    const auto *z = reinterpret_cast<const quint16 *>(z16.constData());
-    // 隔点取 1%/99% 百分位，避开少数飞点把整幅图压成一片蓝
-    std::vector<quint16> sample;
-    sample.reserve(4096);
-    const int step = qMax(1, (w * h) / 4096);
-    for (int i = 0; i < w * h; i += step) {
-        sample.push_back(z[i]);
-    }
-    std::sort(sample.begin(), sample.end());
-    const quint16 lo = sample[sample.size() / 100];
-    const quint16 hi = sample[sample.size() * 99 / 100];
-    const double span = qMax(1, int(hi) - int(lo));
-
-    QImage img(w, h, QImage::Format_RGB32);
-    for (int y = 0; y < h; ++y) {
-        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            dst[x] = depthColor((double(z[y * w + x]) - lo) / span);
-        }
-    }
-    return img;
+    // 与实时采集预览共用同一伪彩实现（固定 3 m 量程 LUT、无效 0 深灰），
+    // 不再逐帧自适应——否则回放观感随场景漂移，且与采集时看到的颜色不符。
+    // scale 用出厂默认 0.001 m/LSB，与采集帧 depthScale 一致（D4xx 固定）。
+    return colorizeDepthPreview(z16.constData(), w, h,
+                                RealSense::kDefaultDepthScale, nullptr);
 }
 
 void CaptureReplay::deliverOne(int index, qint64 tsMs)

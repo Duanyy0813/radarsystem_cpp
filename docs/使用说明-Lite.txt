@@ -203,7 +203,8 @@ Windows 媒体框架拿到的帧时间戳（QVideoFrame::startTime），再用�
   · ti.bin      → ④ IWR6843 RD 谱（直接喂 RD worker，不需要配 192.168.33.30
                   网卡、不需要外部 replay_dca.py 推流）
   · video.avi   → ① RGB 视频（MJPEG 逐帧解码）
-  · depth.raw   → ② 深度伪彩（宽高取 AVI 头）
+  · depth.raw   → ② 深度伪彩（宽高取 AVI 头；与实时采集预览同一套伪彩实现，
+                  固定 3 m 量程、无效 0 深灰，回放颜色与采集时看到的完全一致）
   · infrared.raw→ ⑤ 红外热像（256×192 int16，AGC 铁红伪彩）
 
 哪些通道有数据由 sync.csv 对应列决定；某路文件缺失或帧数与 sync 行数不符，

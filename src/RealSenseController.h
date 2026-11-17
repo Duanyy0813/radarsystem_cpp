@@ -10,6 +10,13 @@
 
 #include "RealSenseApi.h"
 
+// 深度 Z16 -> 伪彩 QImage。采集实时预览与采集文件夹回放共用这同一份实现，
+// 保证同一原始数据在任何时候看到的颜色完全一致（固定 3 m 量程、无效 0 深灰，
+// 不做逐帧自适应——自适应会让静止场景颜色随噪声跳动、且回放与采集观感不符）。
+// z 为小端 uint16 行主序、共 w*h 个；scale 为米/1 LSB；centerDistanceOut 可为空。
+QImage colorizeDepthPreview(const void *z, int w, int h, double scale,
+                            double *centerDistanceOut = nullptr);
+
 // 一个 frameset 拆出来的两路数据。RGB 与深度来自同一次 wait_for_frames，
 // 各自带 SDK 给的时间戳（Windows 上就是 Unix 毫秒墙钟，可直接与雷达帧对齐）。
 // 经排队连接跨线程投递，QImage/QByteArray 都是隐式共享，代价可忽略。
