@@ -80,11 +80,19 @@ int main(int argc, char *argv[])
         window.startSelfTest(args.at(selfTestIdx + 1), seconds > 0 ? seconds : 3);
     } else {
         // 红外单路自测：--ir-selftest [秒数]，需要 GUIDE mini212 / Mars 真机。
-        // 开流出帧 -> 录 infrared.raw -> 核对字节数/帧数/sync.csv 15 列表头。
+        // 开流出帧 -> 录 infrared.raw -> 核对字节数/帧数/sync.csv 17 列表头。
         const int irIdx = args.indexOf(QStringLiteral("--ir-selftest"));
         if (irIdx >= 0) {
             const int seconds = (irIdx + 1 < args.size()) ? args.at(irIdx + 1).toInt() : 4;
             window.startInfraredSelfTest(seconds > 0 ? seconds : 4);
+        }
+        // SkyRely 点云单路自测：--sky-selftest [秒数] [COMx]
+        // 真机开点云 -> 只保存点云采一段 -> 核对 skyrely.dat 与 17 列 sync.csv。
+        const int skyIdx = args.indexOf(QStringLiteral("--sky-selftest"));
+        if (skyIdx >= 0) {
+            const int seconds = (skyIdx + 1 < args.size()) ? args.at(skyIdx + 1).toInt() : 4;
+            const QString port = (skyIdx + 2 < args.size()) ? args.at(skyIdx + 2) : QString();
+            window.startSkyRelySelfTest(seconds > 0 ? seconds : 4, port);
         }
         // 红外重复开关自测：--ir-reopen-selftest [每轮秒数]，同一进程内
         // 开->关->开，验证「关一次后再开」故障已修复。

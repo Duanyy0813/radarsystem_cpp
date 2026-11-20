@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QObject>
 #include <QQueue>
@@ -56,4 +57,10 @@ private:
     QQueue<RadarFrame> queue_;
     bool scheduled_ = false;
     bool keepAll_ = false;
+
+    // RD 预览节拍（只在 processPending 里读写）：采集期间按间隔出图，
+    // 但每一帧仍照常投递，保证对齐/落盘不缺帧。
+    QElapsedTimer lastPreview_;
+    bool lastPreviewValid_ = false;
+    bool previewInCapture_ = false;
 };

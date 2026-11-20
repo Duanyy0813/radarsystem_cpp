@@ -62,8 +62,9 @@ class RealSenseWorker : public QObject
 
 public:
     explicit RealSenseWorker(std::atomic<bool> *stopFlag, RealSenseStats *stats,
+                             std::atomic<bool> *recordDepth = nullptr,
                              QObject *parent = nullptr)
-        : QObject(parent), stop_(stopFlag), stats_(stats)
+        : QObject(parent), stop_(stopFlag), stats_(stats), recordDepth_(recordDepth)
     {
     }
 
@@ -78,10 +79,13 @@ signals:
     void stopped();
     // 实际生效的采集档位（与请求不同说明触发了自动降速）
     void profileChanged(const QString &text);
+    // 相机标定 JSON（彩色/深度内参、深度单位、两路外参），每次打开只发一次
+    void calibrationReady(const QString &json);
 
 private:
     std::atomic<bool> *stop_;
     RealSenseStats *stats_;
+    std::atomic<bool> *recordDepth_;
 };
 
 // 供 UI 用的门面。start() 之前先调 sdkAvailable() 判断能不能列进下拉框。
@@ -97,13 +101,24 @@ public:
     static bool sdkAvailable();
     static QString sdkStatusText();
     static QString libraryPath();
+    // 相机实际支持的「彩色 + Z16 深度」同 (分辨率, 帧率) 档位，形如
+    // "640x480@30"。SDK/设备不可用时返回空并写 note。
+    static QStringList supportedProfiles(QString *note = nullptr);
 
     bool start(int width = 640, int height = 480, int fps = 30);
     void stop();
     bool isRunning() const;
+    bool isClosing() const { return closing_; }
+
+    // 本次会话是否要写深度原始帧（depth.raw）。false 时采集线程不再为每帧
+    // 复制 614 KB 的 Z16（只做伪彩预览），直接省掉这部分 CPU 与内存带宽。
+    void setRecordDepth(bool on) { recordDepth_.store(on, std::memory_order_relaxed); }
 
     QString deviceText() const { return deviceText_; }
     QString formatText() const { return formatText_; }
+    // 本次打开的相机标定（JSON 文本，未收到时为空的）。采集目录里的
+    // camera_info.json 就是这份内容，后续做姿态估计/点云反投影直接读它。
+    QString calibrationJson() const { return calibrationJson_; }
     // 主线程已处理（上屏/入库）的帧数
     int framesReceived() const { return framesReceived_.load(std::memory_order_relaxed); }
     // 采集线程真正从 SDK 取到的帧数。远大于 framesReceived 说明主线程积压；
@@ -122,15 +137,24 @@ signals:
     void info(const QString &text);
     // 实际生效的采集档位（自动降速后会与请求不同）
     void formatChanged(const QString &text);
+    // 相机标定 JSON（彩色/深度内参、深度单位、两路外参），每次打开只发一次
+    void calibrationReady(const QString &json);
+    // 异步停止完成：pipeline_stop 实测约 3 s，stop() 不再阻塞 UI，
+    // 通过本信号通知按钮可以重新打开。
+    void stopped();
 
 private:
     QThread thread_;
     RealSenseWorker *worker_ = nullptr;
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> recordDepth_{false};   // 采集线程读：是否复制 Z16
     std::atomic<int> framesReceived_{0};
+    // stop() 已发出但线程还在 pipeline_stop 收尾；此窗口内禁止重新 start。
+    bool closing_ = false;
     RealSenseStats stats_;
     QString deviceText_;
     QString formatText_;
+    QString calibrationJson_;
     QString usbType_;
     bool lowBandwidth_ = false;
 };

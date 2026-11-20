@@ -1,0 +1,16 @@
+# 骨骼工具（tools/pose/）的依赖：pose3d_offline.py（估计）+ pose3d_view.py（查看）
+# 适用 Python 3.10 ~ 3.12（3.13 暂无 mediapipe 轮子）
+#
+# mediapipe 1.x 移除了 solutions API，本工具固定用 0.10.21。
+# 若装得慢，可先装其余依赖，再单独：
+#   pip install --no-deps mediapipe==0.10.21
+# （model_maker 才会用到 jax，姿态 solutions 不需要）
+mediapipe==0.10.21
+numpy==1.26.4
+opencv-contrib-python==4.10.0.84
+protobuf==4.25.3
+absl-py
+attrs
+flatbuffers
+sounddevice
+matplotlib

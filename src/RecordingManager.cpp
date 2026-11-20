@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -35,6 +36,14 @@ void appendU16(QByteArray &ba, quint16 v)
 void appendFourcc(QByteArray &ba, const char *c)
 {
     ba.append(c, 4);
+}
+
+void appendF32(QByteArray &ba, float v)
+{
+    quint32 bits = 0;
+    static_assert(sizeof(bits) == sizeof(v), "float must be 32-bit");
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendU32(ba, bits);
 }
 
 void patchU32(QFile &file, qint64 pos, quint32 v)
@@ -251,6 +260,8 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
     infraredBytes_ = 0;
     infraredWidth_ = 0;
     infraredHeight_ = 0;
+    skyBytes_ = 0;
+    skyFrames_ = 0;
 
     video_.close(); // 上一次采集残留（正常为已关闭状态）
     rawFile_.close();
@@ -258,6 +269,7 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
     depthFile_.close();
     tiFile_.close();
     infraredFile_.close();
+    skyFile_.close();
     syncCsv_.close();
 
     const QDir dir(cfg_.dirPath);
@@ -266,15 +278,54 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
         return false;
     }
 
+    // 相机标定随采集一起落盘：内参/外参/深度单位只跟这次打开的相机有关，
+    // 事后做姿态估计、点云反投影都要用，丢了就没法从场景反推标定。
+    if (!cfg_.cameraInfoJson.isEmpty()) {
+        QFile f(dir.filePath(QStringLiteral("camera_info.json")));
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(cfg_.cameraInfoJson.toUtf8());
+            if (!cfg_.cameraInfoJson.endsWith(QLatin1Char('\n'))) {
+                f.write("\n");
+            }
+        } else {
+            emit ioError(QStringLiteral("无法创建 camera_info.json: %1")
+                             .arg(f.errorString()));
+        }
+    }
+
     // 对齐引擎：本次启用了哪几路就只配哪几路，没启用的通道三列在 sync.csv 里留空。
     // 视频/深度/华为/ TI 四路的帧都从这里过一道 —— 配上了才写文件。
     align_.reset(cfg_.t0Ms);
+    // 雷达完整性优先：只要本次录了雷达（原始帧或点云），锚就固定为华为。
+    // 否则 25 fps 的 Sky / 31 fps 的红外先出帧时会把锚抢走，前 ~0.5 s 的
+    // 对齐单元锚在快通道上，63 ms 的华为帧被组间裁掉（2026-11-19 真机复现：
+    // 前 12 组锚在 sky，缺 3 帧雷达）。
+    align_.setPreferRadarAnchor(cfg_.saveRadar || cfg_.savePoints);
+    // 相机周期先按实测值起锚：默认表写的是 15 fps（67 ms），30 fps 相机实际
+    // 33 ms，会让锚一开始落在视频上（错），跑满 8 个华为间隔才换锚，这段
+    // 时间（~0.5 s）的单元全部作废。有实测值就直接选对。
+    if (cfg_.videoPeriodHintMs > 0.0) {
+        align_.setPeriodHint(SessionAligner::Video, cfg_.videoPeriodHintMs);
+        if (cfg_.saveDepth) {
+            align_.setPeriodHint(SessionAligner::Depth, cfg_.videoPeriodHintMs);
+        }
+    }
     align_.setEmit([this](const SessionAligner::Group &g) { commitGroup(g); });
+    align_.setNotice([](const QString &text) { qInfo().noquote() << text; });
     align_.enable(SessionAligner::Video, cfg_.saveVideo);
     align_.enable(SessionAligner::Depth, cfg_.saveDepth);
     align_.enable(SessionAligner::Huawei, cfg_.saveRadar || cfg_.savePoints);
     align_.enable(SessionAligner::Ti, !cfg_.tiParams.isEmpty());
     align_.enable(SessionAligner::Infrared, cfg_.saveInfrared);
+    align_.enable(SessionAligner::Sky, cfg_.saveSky);
+    if (cfg_.videoPeriodHintMs > 0.0) {
+        qInfo().noquote() << QStringLiteral("[对齐] 初始锚=%1（视频/深度按实测 %2 ms 起算）")
+                                 .arg(align_.anchor() < SessionAligner::ChannelCount
+                                          ? QString::fromLatin1(
+                                                SessionAligner::channelName(align_.anchor()))
+                                          : QStringLiteral("无"))
+                                 .arg(cfg_.videoPeriodHintMs, 0, 'f', 0);
+    }
 
     // 串口原始字节：整个采集窗口内先按帧切好，完整帧只进待配对队列，不直接落盘。
     // 录制起止几乎必然落在某帧传输中途，那一帧的头/尾字节在窗口外，切出来是残帧。
@@ -321,12 +372,14 @@ void RecordingWriter::openSyncCsv()
         emit ioError(QStringLiteral("无法创建 sync.csv: %1").arg(syncCsv_.errorString()));
         return;
     }
-    // 只有这一份时间记录：四路数据文件的第 i 帧都对应这里第 i 行。
-    // 未启用的通道两列同时留空（留空 ≠ 0，避免被读成"第 0 毫秒"）。
+    // 只有这一份时间记录：每一行是一个对齐单元（锚的一帧，一行不漏）。
+    // 某一路这一组有对齐帧时写时刻，数据文件里就有对应的一帧；留空表示该组
+    // 缺这一路，数据文件里没有对应帧 —— 下游按「该列非空的行」顺序取第 k 帧。
+    // 未启用的通道两列同样留空（留空 ≠ 0，避免被读成"第 0 毫秒"）。
     syncCsv_.write("pairIdx,refModality,tsMs,offsetMs,"
                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                    "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
-                   "infraredTsMs,infraredErrMs,maxAbsErrMs\n");
+                   "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs\n");
     syncHeaderWritten_ = true;
 }
 
@@ -337,14 +390,17 @@ void RecordingWriter::writeSyncRow(const SessionAligner::Group &g)
     }
     static const SessionAligner::Channel kOrder[] = {
         SessionAligner::Video, SessionAligner::Depth,
-        SessionAligner::Huawei, SessionAligner::Ti, SessionAligner::Infrared};
+        SessionAligner::Huawei, SessionAligner::Ti, SessionAligner::Infrared,
+        SessionAligner::Sky};
     QStringList row;
     row << QString::number(groupsSaved_)
         << QString::fromLatin1(SessionAligner::channelName(align_.anchor()))
         << QString::number(g.refTsMs)
         << QString::number(g.refTsMs - cfg_.t0Ms);
+    // 只有这一份时间记录：每行 = 一个对齐单元（锚一帧），该路有对齐帧的
+    // 就是数据文件里的下一帧；留空表示这一组该路缺帧，数据文件里没有对应帧。
     for (SessionAligner::Channel c : kOrder) {
-        if (!align_.enabled(c)) {
+        if (!align_.enabled(c) || !g.has[c]) {
             row << QString() << QString();
             continue;
         }
@@ -417,7 +473,7 @@ void RecordingWriter::commitGroup(const SessionAligner::Group &g)
     }
 
     // ④ 点云：跟着它所属的华为帧走，帧没对齐上就一起不写
-    if (pointsJsonl_.isOpen()) {
+    if (pointsJsonl_.isOpen() && g.has[SessionAligner::Huawei]) {
         const SessionAligner::Frame &h = g.frames[SessionAligner::Huawei];
         QJsonObject line;
         line[QStringLiteral("pairIdx")] = groupsSaved_;
@@ -491,7 +547,39 @@ void RecordingWriter::commitGroup(const SessionAligner::Group &g)
         }
     }
 
-    // ⑦ 对齐结果时间戳：整个会话唯一的逐帧时间记录
+    // ⑦ SkyRely 点云：自描述记录 = 'SKYR' + 设备帧长(u32) + RangeRes(f32) +
+    //    VelRes(f32) + 设备原始帧（55 AA…）。帧长短则可变，回放靠这个头建索引，
+    //    不需要依赖设备当前配置。
+    if (cfg_.saveSky) {
+        const SessionAligner::Frame &s = g.frames[SessionAligner::Sky];
+        if (!s.data.isEmpty()) {
+            if (!skyFile_.isOpen()) {
+                skyFile_.setFileName(dir.filePath(QStringLiteral("skyrely.dat")));
+                if (!skyFile_.open(QIODevice::WriteOnly)) {
+                    emit ioError(QStringLiteral("无法创建 skyrely.dat: %1")
+                                     .arg(skyFile_.errorString()));
+                }
+            }
+            if (skyFile_.isOpen()) {
+                QByteArray rec;
+                rec.reserve(16 + s.data.size());
+                appendFourcc(rec, "SKYR");
+                appendU32(rec, quint32(s.data.size()));
+                appendF32(rec, s.rangeRes);
+                appendF32(rec, s.velRes);
+                rec.append(s.data);
+                if (skyFile_.write(rec) == rec.size()) {
+                    skyBytes_ += rec.size();
+                    ++skyFrames_;
+                    if ((skyBytes_ >> 20) != ((skyBytes_ - rec.size()) >> 20)) {
+                        skyFile_.flush();
+                    }
+                }
+            }
+        }
+    }
+
+    // ⑧ 对齐结果时间戳：整个会话唯一的逐帧时间记录
     openSyncCsv();
     writeSyncRow(g);
     ++groupsSaved_;
@@ -622,6 +710,20 @@ void RecordingWriter::saveInfraredFrame(qint64 tsMs, const QByteArray &raw,
     align_.push(SessionAligner::Infrared, f);
 }
 
+void RecordingWriter::saveSkyFrame(qint64 tsMs, const QByteArray &raw,
+                                   float rangeRes, float velRes)
+{
+    if (!cfg_.saveSky || raw.isEmpty()) {
+        return;
+    }
+    SessionAligner::Frame f;
+    f.tsMs = tsMs;
+    f.data = raw;
+    f.rangeRes = rangeRes;
+    f.velRes = velRes;
+    align_.push(SessionAligner::Sky, f);
+}
+
 void RecordingWriter::closeAll()
 {
     if (rawFile_.isOpen()) {
@@ -641,6 +743,10 @@ void RecordingWriter::closeAll()
         infraredFile_.flush();
         infraredFile_.close();
     }
+    if (skyFile_.isOpen()) {
+        skyFile_.flush();
+        skyFile_.close();
+    }
     if (syncCsv_.isOpen()) {
         syncCsv_.flush();
         syncCsv_.close();
@@ -658,17 +764,55 @@ void RecordingWriter::finish(const QJsonObject &meta)
     rawSlicer_.end();
     closeAll();
 
+    // 中途断流的通道不再整段剔除：锚帧必落盘，断流期间的对齐单元在该列
+    // 留空（数据文件里少对应帧），恢复后继续按正常帧写入。回放与
+    // check_capture 都按「该列非空的行」取帧号，所以不需要删文件回写 CSV。
+    QStringList missingStats;
+    for (int c = 0; c < SessionAligner::ChannelCount; ++c) {
+        const auto ch = SessionAligner::Channel(c);
+        if (align_.enabled(ch) && align_.missingFrames(ch) > 0) {
+            missingStats << QStringLiteral("%1=%2")
+                                .arg(QString::fromLatin1(SessionAligner::channelName(ch)))
+                                .arg(align_.missingFrames(ch));
+        }
+    }
+    if (!missingStats.isEmpty()) {
+        qInfo().noquote() << QStringLiteral("[采集] 缺帧的对齐单元（该路列留空）: %1")
+                                 .arg(missingStats.join(QStringLiteral(" ")));
+    }
+
     // 采集目录只留数据文件 + sync.csv：不再写 metadata.json / ti_metadata.json。
     // 运行统计仍经 qInfo 进日志（日志在 exe 目录，不混进采集产物）。
     qInfo().noquote() << QStringLiteral("[采集] 收尾目录=%1 对齐单元=%2 huawei=%3帧/%4B "
-                                        "depth=%5B ti=%6B infrared=%7B")
+                                        "depth=%5B ti=%6B infrared=%7B sky=%8帧/%9B")
                              .arg(cfg_.dirPath)
                              .arg(groupsSaved_)
                              .arg(huaweiFrames_)
                              .arg(huaweiBytes_)
                              .arg(depthBytes_)
                              .arg(tiBytes_)
-                             .arg(infraredBytes_);
+                             .arg(infraredBytes_)
+                             .arg(skyFrames_)
+                             .arg(skyBytes_);
+    // 每路收/弃/帧周期：现场「只录到几帧」时，一眼能看出是哪一路断流被移出对齐。
+    QStringList channelStats;
+    for (int c = 0; c < SessionAligner::ChannelCount; ++c) {
+        const auto ch = SessionAligner::Channel(c);
+        channelStats << QStringLiteral("%1=%2收/%3弃/%4ms%5")
+                            .arg(QString::fromLatin1(SessionAligner::channelName(ch)))
+                            .arg(align_.pushedFrames(ch))
+                            .arg(align_.droppedFrames(ch))
+                            .arg(align_.periodMs(ch), 0, 'f', 0)
+                            .arg(align_.enabled(ch) ? QString() : QStringLiteral("(已退出)"));
+    }
+    qInfo().noquote() << QStringLiteral("[采集] 各路统计: 锚=%1(切换 %2 次) %3 ｜ 对齐重启=%4 静默通道=%5")
+                             .arg(align_.anchor() < SessionAligner::ChannelCount
+                                      ? QString::fromLatin1(SessionAligner::channelName(align_.anchor()))
+                                      : QStringLiteral("无"))
+                             .arg(align_.anchorSwitches())
+                             .arg(channelStats.join(QStringLiteral(" ")))
+                             .arg(align_.droppedGroups())
+                             .arg(align_.silentChannels());
     emit finished(cfg_.dirPath, groupsSaved_);
 }
 
@@ -698,6 +842,7 @@ RecordingManager::RecordingManager(QObject *parent)
 
 RecordingManager::~RecordingManager()
 {
+    disconnect(this, nullptr, nullptr, nullptr);
     if (recording_) {
         finalize();
     }
@@ -731,8 +876,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     // 四路全关就没东西可存。TI 那一路也算：会话模式下它由写线程统一起停，
     // 可以单独成为一次采集（四路自测就是这么跑的）。
     if (!options.saveVideo && !options.saveRadar && !options.saveDepth
-        && !options.saveInfrared && tiParams_.isEmpty()) {
-        emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频、深度、红外或雷达数据"));
+        && !options.saveInfrared && !options.saveSky && tiParams_.isEmpty()) {
+        emit statusChanged(QStringLiteral("采集内容为空：请至少勾选保存视频、深度、红外、点云或雷达数据"));
         return false;
     }
 
@@ -775,6 +920,8 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
             writer_, &RecordingWriter::saveTiFrame, Qt::QueuedConnection);
     connect(this, &RecordingManager::infraredFrameReady,
             writer_, &RecordingWriter::saveInfraredFrame, Qt::QueuedConnection);
+    connect(this, &RecordingManager::skyFrameReady,
+            writer_, &RecordingWriter::saveSkyFrame, Qt::QueuedConnection);
     connect(this, &RecordingManager::writerFinishRequested,
             writer_, &RecordingWriter::finish, Qt::QueuedConnection);
     connect(writer_, &RecordingWriter::finished,
@@ -801,8 +948,11 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     wcfg.saveRadar = options_.saveRadar;
     wcfg.saveDepth = options_.saveDepth;
     wcfg.saveInfrared = options_.saveInfrared;
+    wcfg.saveSky = options_.saveSky;
     wcfg.videoFromCameraFrames = options_.videoFromCameraFrames;
+    wcfg.videoPeriodHintMs = options_.videoPeriodHintMs;
     wcfg.tiParams = tiParams_;
+    wcfg.cameraInfoJson = options_.cameraInfoJson;
     bool writerOk = false;
     QMetaObject::invokeMethod(
         writer_,
@@ -918,7 +1068,7 @@ bool RecordingManager::firstFrameStraddles(int chirps, int samples, qint64 frame
 
     // 录制起点几乎必然落在某一帧的传输中途：这一帧的前半段字节在窗口开始之前
     // 就已经进了串口，不会被写进 huawei.dat。真机上实测（22:09:26 那次）：
-    // 首行 camOffsetMs=+13 ms 看着完全正常，但它在 raw 里只找到 828/3072 个
+    // 首行 camOffsetMs=+13 ms 看着完全正常，但它在 raw 里只找到一小部分 chirp
     // chirp —— 拿 csv 的第 0 行去 raw 里取数据是取不到的，回放会比 csv 少一帧。
     // 它的数据本来就不完整，留着只会误导下游，直接丢。
     ++droppedStraddle_;
@@ -1023,6 +1173,17 @@ void RecordingManager::onInfraredFrame(qint64 tsMs, const QByteArray &raw,
         return;
     }
     emit infraredFrameReady(tsMs, raw, width, height);
+}
+
+void RecordingManager::onSkyFrame(qint64 tsMs, const QByteArray &raw,
+                                  float rangeRes, float velRes)
+{
+    // 与红外同一条路径：UI 线程转发，录制窗口之外/之前的帧不参与对齐。
+    if (!accepting_.load(std::memory_order_relaxed) || !writer_ || raw.isEmpty()
+        || tsMs < windowStartMs_) {
+        return;
+    }
+    emit skyFrameReady(tsMs, raw, rangeRes, velRes);
 }
 
 void RecordingManager::onRadarFrame(int chirpCount, int sampleCount, qint64 frameTsMs,

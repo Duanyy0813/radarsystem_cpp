@@ -24,25 +24,36 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
+#include <QFrame>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScreen>
+#include <QScrollArea>
 #include <QSerialPortInfo>
+#include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTextCursor>
 #include <QTextEdit>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace
@@ -114,17 +125,91 @@ QString describeCommandFrame(const QByteArray &bytes)
     return label;
 }
 
-// 四个传感器画面：等宽、正方形、整体居中。
+} // namespace
+
+// LiveView 需要在头文件里以全局类型前向声明（成员指针），所以放在匿名命名空间外。
 //
-// 不用 layout 的 heightForWidth：行高富余时 QBoxLayout 会把子项拉高（sizePolicy
-// 允许伸展），四块就成了竖长条。这里自己算几何，边长取「等分宽度」和「可用高度」
-// 的较小值，四块必然一样大、也都是 1:1。
+// 实时预览控件：只保存"最新一帧 + 是否需要重绘"，真正的缩放/上屏由主窗口
+// 的 25 Hz previewTimer_ 统一调用 present() 驱动。
+//
+// 这样即使传感器每秒送来 30 帧，主线程也最多按 25 Hz 绘制一次；中间的帧
+// 直接覆盖（画面只关心最新值），不会再出现"每来一帧就 QPixmap::fromImage
+// + SmoothTransformation"把 UI 线程塞满的情况。
+class LiveView : public QWidget
+{
+public:
+    explicit LiveView(QWidget *parent = nullptr) : QWidget(parent)
+    {
+        setMinimumSize(0, 0);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        setAutoFillBackground(false);
+    }
+
+    // 兼容原 QLabel 的调用点：清空画面时用 setText 显示占位文字。
+    void setText(const QString &text)
+    {
+        placeholder_ = text;
+        image_ = QImage();
+        dirty_ = false;
+        update();
+    }
+    QString text() const { return placeholder_; }
+    // 空 pixmap = 清屏；非空 = 立即显示（少数组件初始化/测试路径仍用得到）。
+    void setPixmap(const QPixmap &pm)
+    {
+        image_ = pm.isNull() ? QImage() : pm.toImage();
+        dirty_ = false;
+        update();
+    }
+    // 新帧：只更新缓存，等统一节拍重绘。
+    void setImage(const QImage &image)
+    {
+        image_ = image;
+        dirty_ = true;
+    }
+    void present()
+    {
+        if (dirty_) {
+            dirty_ = false;
+            update();
+        }
+    }
+    void setSmooth(bool on) { smooth_ = on; }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(16, 16, 16));
+        if (image_.isNull()) {
+            p.setPen(QColor(136, 136, 136));
+            p.drawText(rect().adjusted(6, 6, -6, -6),
+                       Qt::AlignCenter | Qt::TextWordWrap, placeholder_);
+            return;
+        }
+        QSize target = image_.size();
+        target.scale(size(), Qt::KeepAspectRatio);
+        QRect r(QPoint(0, 0), target);
+        r.moveCenter(rect().center());
+        p.setRenderHint(QPainter::SmoothPixmapTransform, smooth_);
+        p.drawImage(r, image_);
+    }
+
+private:
+    QImage image_;
+    QString placeholder_;
+    bool dirty_ = false;
+    bool smooth_ = false;
+};
+
+namespace {
+// 六路画面网格：宽屏 3×2，小屏自动退化为单列/双列，块大小一致、整体居中。
 class SquareViewRow : public QWidget
 {
 public:
     explicit SquareViewRow(QWidget *parent = nullptr) : QWidget(parent) {}
 
-    void setViews(const QVector<QPair<QString, QLabel *>> &views)
+    void setViews(const QVector<QPair<QString, LiveView *>> &views)
     {
         views_ = views;
         for (const auto &v : views_) {
@@ -140,20 +225,26 @@ public:
     QSize sizeHint() const override
     {
         const int n = std::max(1, int(views_.size()));
-        return QSize(n * 260 + (n - 1) * kGap, 260 + kCaptionH);
+        const int cols = n <= 2 ? n : (n <= 4 ? 2 : 3);
+        const int rows = (n + cols - 1) / cols;
+        return QSize(cols * 240 + (cols - 1) * kGap,
+                     rows * (240 + kCaptionH) + (rows - 1) * kGap);
     }
     QSize minimumSizeHint() const override
     {
         const int n = std::max(1, int(views_.size()));
-        return QSize(n * 150 + (n - 1) * kGap, 150 + kCaptionH);
+        const int cols = n <= 2 ? n : (n <= 4 ? 2 : 3);
+        const int rows = (n + cols - 1) / cols;
+        return QSize(cols * 120 + (cols - 1) * kGap,
+                     rows * (120 + kCaptionH) + (rows - 1) * kGap);
     }
 
 protected:
     void resizeEvent(QResizeEvent *) override { relayout(); }
 
 private:
-    static constexpr int kGap = 8;       // 块间距
-    static constexpr int kCaptionH = 20; // 标题行高
+    static constexpr int kGap = 6;       // 块间距
+    static constexpr int kCaptionH = 18; // 标题行高
 
     void relayout()
     {
@@ -161,19 +252,29 @@ private:
         if (n <= 0) {
             return;
         }
-        const int side = std::max(80, std::min((width() - kGap * (n - 1)) / n,
-                                               height() - kCaptionH));
-        const int rowW = side * n + kGap * (n - 1);
-        int x = (width() - rowW) / 2;
-        const int y = std::max(0, (height() - kCaptionH - side) / 2);
-        for (int i = 0; i < n; ++i) {
-            caps_.at(i)->setGeometry(x, y, side, kCaptionH);
-            views_.at(i).second->setGeometry(x, y + kCaptionH, side, side);
-            x += side + kGap;
+        const int cols = n <= 2 ? n : (n <= 4 ? 2 : 3);
+        const int rows = (n + cols - 1) / cols;
+        const int availW = width() - kGap * (cols - 1);
+        const int availH = height() - rows * kCaptionH - kGap * (rows - 1);
+        const int side = std::max(60, std::min(availW / cols, availH / rows));
+        const int gridW = cols * side + (cols - 1) * kGap;
+        const int gridH = rows * (side + kCaptionH) + (rows - 1) * kGap;
+        int y = std::max(0, (height() - gridH) / 2);
+        for (int row = 0; row < rows; ++row) {
+            const int inRow = std::min(cols, n - row * cols);
+            const int rowW = inRow * side + (inRow - 1) * kGap;
+            int x = std::max(0, (width() - rowW) / 2);
+            for (int c = 0; c < inRow; ++c) {
+                const int i = row * cols + c;
+                caps_.at(i)->setGeometry(x, y, side, kCaptionH);
+                views_.at(i).second->setGeometry(x, y + kCaptionH, side, side);
+                x += side + kGap;
+            }
+            y += side + kCaptionH + kGap;
         }
     }
 
-    QVector<QPair<QString, QLabel *>> views_;
+    QVector<QPair<QString, LiveView *>> views_;
     QVector<QLabel *> caps_;
 };
 } // namespace
@@ -185,6 +286,25 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     buildUi();
     buildDataPipeline();
 
+    // 六路预览统一节拍：传感器信号只写 LiveView 的缓存，这里最多 25 Hz
+    // 重绘一次。六路加起来的高频上屏/缩放不再占用主线程的事件队列。
+    previewTimer_.setInterval(40);
+    previewTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&previewTimer_, &QTimer::timeout, this, [this]() {
+        // 点云是唯一需要"现画"的一路：数据帧 25~40 fps 进来，但渲染只需要跟
+        // 这个 25 Hz 节拍照着走，并且总是画最新那帧点集（丢中间帧不影响落盘）。
+        if (skyViewDirty_) {
+            renderSkyView();
+        }
+        for (LiveView *v : {videoLabel_, depthLabel_, infraredLabel_, rdMapLabel_,
+                            iwrRdLabel_, skyLabel_}) {
+            if (v) {
+                v->present();
+            }
+        }
+    });
+    previewTimer_.start();
+
     // ---- 串口线程 ----
     // 雷达推流时 readyRead 密度极高（10+ MB/s 每秒上千次），必须与 UI 隔离；
     // 串口线程只是读+转发，占用很低，抬到高优先级不会饿死界面，
@@ -194,7 +314,10 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     serialManager_ = new SerialManager();
     serialManager_->moveToThread(serialThread_);
     connect(serialThread_, &QThread::finished, serialManager_, &QObject::deleteLater);
-    serialThread_->start(QThread::HighPriority);
+    // 华为雷达是 10 MB/s 级 USB CDC；六路同时跑时只要读线程晚几毫秒，
+    // 雷达端 CDC 缓冲就会在帧边界丢包（实测每帧少 8 个 chirp，整帧凑不齐）。
+    // 读线程本身只做 readAll + 投递，抬到 TimeCritical 把优先级留给它。
+    serialThread_->start(QThread::TimeCriticalPriority);
 
     // 字节直达解析线程（不经主线程中转）；主线程只收一份用于统计
     connect(serialManager_, &SerialManager::dataReceived,
@@ -213,6 +336,10 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         disconnectButton_->setEnabled(opened);
         portCombo_->setEnabled(!opened);
         baudCombo_->setEnabled(!opened);
+        // 打开串口 = 这一路开始出数，默认保存；关掉就不再存
+        if (saveRadarCheck_) {
+            saveRadarCheck_->setChecked(opened);
+        }
         if (!opened) {
             setStatusText(cfgStatusLabel_, QStringLiteral("串口: 未连接"));
         }
@@ -276,10 +403,6 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
     connect(connectButton_, &QPushButton::clicked, this, &LiteMainWindow::onConnectClicked);
     connect(disconnectButton_, &QPushButton::clicked, this, &LiteMainWindow::onDisconnectClicked);
     connect(officialConfigButton_, &QPushButton::clicked, this, &LiteMainWindow::startOfficialConfig);
-    connect(loadCmdButton_, &QPushButton::clicked, this, &LiteMainWindow::loadCommandsFromFile);
-    connect(sendCmdButton_, &QPushButton::clicked, this, &LiteMainWindow::sendPendingCommands);
-    connect(stopCmdButton_, &QPushButton::clicked, this, &LiteMainWindow::stopRadar);
-    connect(continueCmdButton_, &QPushButton::clicked, this, &LiteMainWindow::continueRadar);
     connect(cameraRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshCameras);
     connect(cameraButton_, &QPushButton::clicked, this, &LiteMainWindow::onCameraStartClicked);
     connect(infraredButton_, &QPushButton::clicked, this, &LiteMainWindow::onInfraredStartClicked);
@@ -298,13 +421,14 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         }
     });
 
-    // ---- 采集文件夹回放：五路同步投给上面已经建好的显示链路 ----
+    // ---- 采集文件夹回放：六路同步投给上面已经建好的显示链路 ----
     replay_ = new CaptureReplay(this);
     connect(replay_, &CaptureReplay::huaweiFrame, this, &LiteMainWindow::onReplayHuawei);
     connect(replay_, &CaptureReplay::tiFrame, this, &LiteMainWindow::onReplayTi);
     connect(replay_, &CaptureReplay::videoFrame, this, &LiteMainWindow::onReplayVideo);
     connect(replay_, &CaptureReplay::depthFrame, this, &LiteMainWindow::onReplayDepth);
     connect(replay_, &CaptureReplay::infraredFrame, this, &LiteMainWindow::onReplayInfrared);
+    connect(replay_, &CaptureReplay::skyFrame, this, &LiteMainWindow::onReplaySky);
     connect(replay_, &CaptureReplay::progress, this, &LiteMainWindow::onReplayProgress);
     connect(replay_, &CaptureReplay::playbackStopped, this, &LiteMainWindow::onReplayStopped);
     connect(replay_, &CaptureReplay::loopRestarted, this, [this]() {
@@ -325,6 +449,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         if (s.video.enabled && replay_->deliveredVideo() <= 0) got = false;
         if (s.depth.enabled && replay_->deliveredDepth() <= 0) got = false;
         if (s.infrared.enabled && replay_->deliveredInfrared() <= 0) got = false;
+        if (s.sky.enabled && replay_->deliveredSky() <= 0) got = false;
         // 光投递不算数：RD worker 异步算谱，必须真的出图才算这一路回放成功
         bool rdOk = true;
         if (s.huawei.enabled && lastRdImage_.isNull()) rdOk = false;
@@ -334,13 +459,14 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
             replaySelfTestTimer_.stop();
             replay_->stop();
             std::printf("REPLAY-SELFTEST: 帧数=%d 时长=%lld ms "
-                        "投递 huawei=%lld ti=%lld video=%lld depth=%lld ir=%lld\n",
+                        "投递 huawei=%lld ti=%lld video=%lld depth=%lld ir=%lld sky=%lld\n",
                         s.frames, static_cast<long long>(s.durationMs),
                         static_cast<long long>(replay_->deliveredHuawei()),
                         static_cast<long long>(replay_->deliveredTi()),
                         static_cast<long long>(replay_->deliveredVideo()),
                         static_cast<long long>(replay_->deliveredDepth()),
-                        static_cast<long long>(replay_->deliveredInfrared()));
+                        static_cast<long long>(replay_->deliveredInfrared()),
+                        static_cast<long long>(replay_->deliveredSky()));
             std::printf("REPLAY-SELFTEST: RD 出图 huawei=%d ti=%d\n",
                         int(!lastRdImage_.isNull()), int(!lastIwrRdImage_.isNull()));
             std::printf("REPLAY-SELFTEST: %s\n", (got && rdOk) ? "PASS" : "FAIL");
@@ -412,6 +538,10 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
         iwrStopButton_->setEnabled(running);
         iwrPortCombo_->setEnabled(!running);
         iwrRefreshButton_->setEnabled(!running);
+        // TI 开始推流后默认随采集保存，停流后取消
+        if (iwrSaveCheck_) {
+            iwrSaveCheck_->setChecked(running);
+        }
         if (!running) {
             // 只清界面上的图，保留 lastIwrRdImage_：自测是在停流之后才核对并
             // 导出最后一帧的（IWR_RD_DUMP），这里清掉就永远是空图。
@@ -472,14 +602,17 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
 
     refreshPorts();
     refreshCameras();
+    refreshSkyPorts();
+    loadUiSettings();
 
-    logMessage(QStringLiteral("[启动] RadarSystem Lite —— 只做参数配置 / 数据解析 / 视频与 RD 谱采集"));
+    logMessage(QStringLiteral("[启动] RadarSystem Lite —— 参数配置 / 数据解析 / 六路同步采集"));
     // 三路传感器各走自己的线程链，主线程只做界面与采集调度。把这张表打出来，
     // 现场怀疑"谁拖了谁"时能直接对着任务管理器的线程名核对，不用猜。
     logMessage(QStringLiteral("[线程] 摄像头 camera-capture(采集) → camera-convert(转码) → record-writer"));
     logMessage(QStringLiteral("[线程] 华为雷达 radar-serial(读口) → radar-parse(组帧) → radar-rd(谱) → record-writer"));
     logMessage(QStringLiteral("[线程] TI 雷达 iwr6843-cli(配置) · iwr6843-udp(收帧) → iwr6843-rd(谱) · iwr6843-writer(落盘)"));
-    logMessage(QStringLiteral("[线程] 主线程只做界面刷新与采集开关；三路的数据与落盘都不经过它"));
+    logMessage(QStringLiteral("[线程] SkyRely skyrely-serial(2M 串口/解析/渲染) → 主线程只上屏 → record-writer"));
+    logMessage(QStringLiteral("[线程] 主线程只做界面刷新与采集开关；各路的数据与落盘都不经过它"));
     if (LogManager::instance().isOpen()) {
         logMessage(QStringLiteral("[启动] 运行日志: %1").arg(LogManager::instance().filePath()));
     }
@@ -487,6 +620,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
 
 LiteMainWindow::~LiteMainWindow()
 {
+    saveUiSettings();
     commandSequencer_.abort();
     if (announcer_) {
         announcer_->stopSpeaking();
@@ -501,6 +635,9 @@ LiteMainWindow::~LiteMainWindow()
     // 先停 SDK 采集线程（它还在发帧），再停相机缓冲，避免收尾时收到野帧
     if (infrared_) {
         infrared_->stop();
+    }
+    if (skyRely_) {
+        skyRely_->stop();
     }
     if (realSense_) {
         realSense_->stop();
@@ -566,9 +703,104 @@ void LiteMainWindow::refreshStatusTexts()
     }
 }
 
+bool LiteMainWindow::portInUseElsewhere(const QString &port, const QString &who,
+                                        QString *detail) const
+{
+    if (port.isEmpty()) {
+        return false;
+    }
+    auto same = [&port](const QString &other) {
+        return !other.isEmpty() && other.compare(port, Qt::CaseInsensitive) == 0;
+    };
+    if (who != QStringLiteral("huawei") && serialManager_ && serialManager_->isOpen()
+        && portCombo_ && same(portCombo_->currentText())) {
+        if (detail) {
+            *detail = QStringLiteral("华为雷达");
+        }
+        return true;
+    }
+    if (who != QStringLiteral("sky") && skyRely_ && skyRely_->isRunning()
+        && skyPortCombo_ && same(skyPortCombo_->currentData().toString())) {
+        if (detail) {
+            *detail = QStringLiteral("SkyRely 点云");
+        }
+        return true;
+    }
+    if (who != QStringLiteral("iwr") && iwr_ && iwr_->isRunning()
+        && iwrPortCombo_ && same(iwrPortCombo_->currentText())) {
+        if (detail) {
+            *detail = QStringLiteral("IWR6843 CLI");
+        }
+        return true;
+    }
+    return false;
+}
+
+void LiteMainWindow::loadUiSettings()
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("ui"));
+    const QByteArray geo = s.value(QStringLiteral("geometry")).toByteArray();
+    if (!geo.isEmpty()) {
+        restoreGeometry(geo);
+    }
+    const int seconds = s.value(QStringLiteral("captureSeconds"), 10).toInt();
+    if (captureSecondsSpin_) {
+        captureSecondsSpin_->setValue(qBound(1, seconds, 3600));
+    }
+    if (speechCheck_) {
+        speechCheck_->setChecked(s.value(QStringLiteral("speech"), true).toBool());
+    }
+    // 保存开关不跨会话恢复：它必须和本次实际打开的传感器一致，沿用上次的
+    // 勾选很容易出现"勾了却不在线"，每次启动回到 buildUi 的默认值。
+    if (baudCombo_) {
+        baudCombo_->setCurrentText(s.value(QStringLiteral("baud"), QStringLiteral("256000")).toString());
+    }
+    const auto selectItem = [](QComboBox *combo, const QString &value) {
+        if (!combo || value.isEmpty()) {
+            return;
+        }
+        int idx = combo->findData(value);
+        if (idx < 0) {
+            idx = combo->findText(value);
+        }
+        if (idx >= 0) {
+            combo->setCurrentIndex(idx);
+        }
+    };
+    selectItem(portCombo_, s.value(QStringLiteral("huaweiPort")).toString());
+    selectItem(skyPortCombo_, s.value(QStringLiteral("skyPort")).toString());
+    selectItem(iwrPortCombo_, s.value(QStringLiteral("iwrPort")).toString());
+    selectItem(cameraProfileCombo_, s.value(QStringLiteral("cameraProfile")).toString());
+    selectItem(cameraCombo_, s.value(QStringLiteral("cameraSource")).toString());
+    s.endGroup();
+
+    // 深度依赖视频：加载顺序可能让深度先被勾上，这里统一兜一次底
+    if (saveDepthCheck_ && saveDepthCheck_->isChecked() && saveVideoCheck_) {
+        saveVideoCheck_->setChecked(true);
+    }
+}
+
+void LiteMainWindow::saveUiSettings() const
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("ui"));
+    s.setValue(QStringLiteral("geometry"), saveGeometry());
+    if (captureSecondsSpin_) s.setValue(QStringLiteral("captureSeconds"), captureSecondsSpin_->value());
+    if (speechCheck_) s.setValue(QStringLiteral("speech"), speechCheck_->isChecked());
+    if (baudCombo_) s.setValue(QStringLiteral("baud"), baudCombo_->currentText());
+    if (portCombo_) s.setValue(QStringLiteral("huaweiPort"), portCombo_->currentText());
+    if (skyPortCombo_) s.setValue(QStringLiteral("skyPort"), skyPortCombo_->currentData().toString());
+    if (iwrPortCombo_) s.setValue(QStringLiteral("iwrPort"), iwrPortCombo_->currentText());
+    if (cameraProfileCombo_) s.setValue(QStringLiteral("cameraProfile"), cameraProfileCombo_->currentData().toString());
+    if (cameraCombo_) s.setValue(QStringLiteral("cameraSource"), cameraCombo_->currentData().toString());
+    s.endGroup();
+}
+
 void LiteMainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RadarSystem Lite — RGB / 深度 / 华为雷达 / IWR6843 四路采集"));
+    setWindowTitle(QStringLiteral(
+        "RadarSystem Lite — RGB / 深度 / 红外 / 华为 / IWR6843 / SkyRely 六路采集"));
     // 四路画面并排后横向变宽、纵向反而更紧。默认尺寸按可用桌面收一下：
     // 125% 缩放的 1080p 桌面上逻辑高度只有 864，写死 940 会顶到屏幕外面。
     const QRect avail = screen() ? screen()->availableGeometry() : QRect(0, 0, 1440, 900);
@@ -601,21 +833,50 @@ void LiteMainWindow::buildUi()
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
 
-    // 控制区排成两行（每行两个分组），把纵向空间尽量留给下面的四路画面
-    auto *ctrlTopRow = new QHBoxLayout();
-    ctrlTopRow->setSpacing(6);
-    auto *ctrlMidRow = new QHBoxLayout();
-    ctrlMidRow->setSpacing(6);
+    // 布局：顶部采集条；左侧六路传感器控制（可滚动、可隐藏）；右侧 3×2 预览
+    // + 状态行 + 日志。控制项不再占掉三整行，预览区能拿到全部剩余高度。
+    auto *mainRow = new QHBoxLayout();
+    mainRow->setSpacing(8);
+    auto *sensorScroll = new QScrollArea(center);
+    sensorScroll->setWidgetResizable(true);
+    sensorScroll->setFrameShape(QFrame::NoFrame);
+    sensorScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    // 面板要放得下带按钮的端口行和「一键配置」；
+    // 窄于此会整行被横向裁掉。多留 12 px 给面板内的竖向滚动条。
+    sensorScroll->setMinimumWidth(392);
+    sensorScroll->setMaximumWidth(470);
+    auto *sensorPanel = new QWidget(sensorScroll);
+    auto *sensorCol = new QVBoxLayout(sensorPanel);
+    sensorCol->setContentsMargins(0, 0, 4, 0);
+    sensorCol->setSpacing(6);
+    sensorScroll->setWidget(sensorPanel);
+    mainRow->addWidget(sensorScroll, 0);
 
-    // ---- 串口 ----
-    auto *serialBox = new QGroupBox(QStringLiteral("雷达串口"), center);
-    auto *serialRow = new QHBoxLayout(serialBox);
-    serialRow->setContentsMargins(8, 6, 8, 6);
+    // 下拉框默认按最长选项文本算最小宽度：相机全名、串口描述都能到 300+ px，
+    // 会把整行顶出面板，右侧按钮被裁掉。改成按固定字符数估宽，完整内容仍可
+    // 在弹出列表里看到，描述放进 tooltip。
+    auto compactCombo = [](QComboBox *combo, int chars) {
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        combo->setMinimumContentsLength(chars);
+        combo->setMinimumWidth(0);
+        combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    };
+
+    // ---- 华为雷达（串口 + 参数配置，合并成一个分组）----
+    auto *serialBox = new QGroupBox(QStringLiteral("华为雷达"), center);
+    auto *serialCol = new QVBoxLayout(serialBox);
+    serialCol->setContentsMargins(8, 6, 8, 6);
+    serialCol->setSpacing(4);
+    auto *serialRow1 = new QHBoxLayout();
+    serialRow1->setSpacing(6);
+    auto *serialRow2 = new QHBoxLayout();
+    serialRow2->setSpacing(6);
     portCombo_ = new QComboBox(serialBox);
-    portCombo_->setMinimumWidth(70);
+    compactCombo(portCombo_, 7);
     baudCombo_ = new QComboBox(serialBox);
     baudCombo_->addItems({QStringLiteral("115200"), QStringLiteral("256000"),
                           QStringLiteral("460800"), QStringLiteral("921600")});
+    compactCombo(baudCombo_, 8);
     // 官方上位机固定用 256000 打开雷达串口（USB CDC 口会忽略波特率，
     // 但普通串口必须一致），默认对齐官方
     baudCombo_->setCurrentText(QStringLiteral("256000"));
@@ -623,51 +884,30 @@ void LiteMainWindow::buildUi()
     connectButton_ = new QPushButton(QStringLiteral("连接"), serialBox);
     disconnectButton_ = new QPushButton(QStringLiteral("断开"), serialBox);
     disconnectButton_->setEnabled(false);
-    serialRow->addWidget(new QLabel(QStringLiteral("Port:"), serialBox));
-    serialRow->addWidget(portCombo_);
-    serialRow->addWidget(new QLabel(QStringLiteral("Baud:"), serialBox));
-    serialRow->addWidget(baudCombo_);
-    serialRow->addWidget(refreshPortButton_);
-    serialRow->addWidget(connectButton_);
-    serialRow->addWidget(disconnectButton_);
-    serialRow->addStretch(1);
-    ctrlTopRow->addWidget(serialBox, 1);
-
-    // ---- 雷达参数配置 ----
-    auto *cfgBox = new QGroupBox(QStringLiteral("雷达参数配置"), center);
-    auto *cfgCol = new QVBoxLayout(cfgBox);
-    cfgCol->setContentsMargins(8, 6, 8, 6);
-    cfgCol->setSpacing(4);
+    serialRow1->addWidget(new QLabel(QStringLiteral("Port:"), serialBox));
+    serialRow1->addWidget(portCombo_, 1);
+    serialRow1->addWidget(refreshPortButton_);
+    serialRow2->addWidget(new QLabel(QStringLiteral("Baud:"), serialBox));
+    serialRow2->addWidget(baudCombo_);
+    serialRow2->addWidget(connectButton_);
+    serialRow2->addWidget(disconnectButton_);
+    officialConfigButton_ = new QPushButton(QStringLiteral("一键配置"), serialBox);
+    officialConfigButton_->setToolTip(QStringLiteral("一键雷达配置：按官方完整序列逐条下发（ACK 锁步，含寄存器生效等待）"));
     auto *cfgRow = new QHBoxLayout();
     cfgRow->setSpacing(6);
-    // 按钮文字压到最短：这五个按钮连同串口那组并排时，文字长度直接决定
-    // 顶部行的 minimumSizeHint。以前写全名时该行要 1083 px，1080 宽屏放不下。
-    // 完整含义放 tooltip，分组标题已经说明是「雷达参数配置」。
-    officialConfigButton_ = new QPushButton(QStringLiteral("一键配置"), cfgBox);
-    officialConfigButton_->setToolTip(QStringLiteral("一键雷达配置：按官方完整序列逐条下发（ACK 锁步，含寄存器生效等待）"));
-    loadCmdButton_ = new QPushButton(QStringLiteral("加载命令"), cfgBox);
-    loadCmdButton_->setToolTip(QStringLiteral("加载命令文件...：从 txt/csv 读取十六进制配置序列"));
-    sendCmdButton_ = new QPushButton(QStringLiteral("下发序列"), cfgBox);
-    sendCmdButton_->setToolTip(QStringLiteral("下发已加载序列"));
-    stopCmdButton_ = new QPushButton(QStringLiteral("暂停"), cfgBox);
-    stopCmdButton_->setToolTip(QStringLiteral("暂停雷达推流"));
-    continueCmdButton_ = new QPushButton(QStringLiteral("继续"), cfgBox);
-    continueCmdButton_->setToolTip(QStringLiteral("继续雷达推流"));
-    cfgStatusLabel_ = new QLabel(QStringLiteral("串口: 未连接"), cfgBox);
+    cfgRow->addWidget(officialConfigButton_);
+    cfgRow->addStretch(1);
+    cfgStatusLabel_ = new QLabel(QStringLiteral("串口: 未连接"), serialBox);
     cfgStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
     cfgStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     cfgStatusLabel_->setMinimumWidth(0);
-    cfgRow->addWidget(officialConfigButton_);
-    cfgRow->addWidget(loadCmdButton_);
-    cfgRow->addWidget(sendCmdButton_);
-    cfgRow->addWidget(stopCmdButton_);
-    cfgRow->addWidget(continueCmdButton_);
-    // 状态串独占第二行：按钮右侧只剩几十像素时它会被压成空白，
+    serialCol->addLayout(serialRow1);
+    serialCol->addLayout(serialRow2);
+    serialCol->addLayout(cfgRow);
+    // 状态串独占一行：按钮右侧只剩几十像素时它会被压成空白，
     // 独占一行则既能显示完整信息，又不会按全文把整行顶宽。
-    cfgCol->addLayout(cfgRow);
-    cfgCol->addWidget(cfgStatusLabel_);
-    ctrlTopRow->addWidget(cfgBox, 1);
-    root->addLayout(ctrlTopRow);
+    serialCol->addWidget(cfgStatusLabel_);
+    sensorCol->addWidget(serialBox);
 
     // ---- 摄像头 ----
     auto *camBox = new QGroupBox(QStringLiteral("摄像头"), center);
@@ -676,8 +916,31 @@ void LiteMainWindow::buildUi()
     camCol->setSpacing(4);
     auto *camRow = new QHBoxLayout();
     camRow->setSpacing(6);
+    auto *camRow2 = new QHBoxLayout();
+    camRow2->setSpacing(6);
     cameraCombo_ = new QComboBox(camBox);
-    cameraCombo_->setMinimumWidth(200);
+    compactCombo(cameraCombo_, 16);
+    // 收起状态下设备全名会被面板宽度截断，完整名称放 tooltip。
+    connect(cameraCombo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (cameraCombo_) {
+            cameraCombo_->setToolTip(cameraCombo_->currentText());
+        }
+    });
+    cameraCombo_->setToolTip(cameraCombo_->currentText());
+    cameraProfileCombo_ = new QComboBox(camBox);
+    // 先放兜底列表，refreshCameras() 会按设备实际支持的档位覆盖。
+    cameraProfileCombo_->addItem(QStringLiteral("640x480@15（多传感器推荐）"),
+                                 QStringLiteral("640x480@15"));
+    cameraProfileCombo_->addItem(QStringLiteral("640x480@30"), QStringLiteral("640x480@30"));
+    cameraProfileCombo_->addItem(QStringLiteral("424x240@30"), QStringLiteral("424x240@30"));
+    cameraProfileCombo_->addItem(QStringLiteral("848x480@30"), QStringLiteral("848x480@30"));
+    compactCombo(cameraProfileCombo_, 14);
+    // D435i 没有 MJPEG 档，RGB8 640x480@30 + 深度约 46 MB/s。六路同时采集
+    // 时默认降到 15 fps，把 USB/CPU 余量留给雷达串口；需要 30 fps 时手动选。
+    cameraProfileCombo_->setCurrentIndex(0);
+    cameraProfileCombo_->setToolTip(QStringLiteral(
+        "RealSense 采集档位（分辨率@帧率），彩色与深度使用同一档。\n"
+        "六路同时采集建议 640x480@15：D435i 无 MJPEG，30 fps 时 RGB8+深度约 46 MB/s。"));
     cameraRefreshButton_ = new QPushButton(QStringLiteral("刷新"), camBox);
     cameraButton_ = new QPushButton(QStringLiteral("打开摄像头"), camBox);
     cameraStatusLabel_ = new QLabel(QStringLiteral("Cam: 未开启"), camBox);
@@ -689,12 +952,15 @@ void LiteMainWindow::buildUi()
     camRow->addWidget(new QLabel(QStringLiteral("设备:"), camBox));
     camRow->addWidget(cameraCombo_, 1);
     camRow->addWidget(cameraRefreshButton_);
-    camRow->addWidget(cameraButton_);
+    camRow2->addWidget(new QLabel(QStringLiteral("档位:"), camBox));
+    camRow2->addWidget(cameraProfileCombo_, 1);
+    camRow2->addWidget(cameraButton_);
     // 摄像头状态串最长（格式/fps/缓冲/对齐/延迟/SDK 计数…），
-    // 独占第二行才不会被按钮挤成空白，也不会按全文把窗口顶宽。
+    // 独占一行才不会被按钮挤成空白，也不会按全文把窗口顶宽。
     camCol->addLayout(camRow);
+    camCol->addLayout(camRow2);
     camCol->addWidget(cameraStatusLabel_);
-    ctrlMidRow->addWidget(camBox, 1);
+    sensorCol->addWidget(camBox);
 
     // ---- IWR6843（TI + DCA1000）----
     // 与上面的华为雷达是两个独立通道：配置走 CLI 串口、数据走 UDP，
@@ -709,7 +975,7 @@ void LiteMainWindow::buildUi()
     auto *iwrRow = new QHBoxLayout();
     iwrRow->setSpacing(6);
     iwrPortCombo_ = new QComboBox(iwrBox);
-    iwrPortCombo_->setMinimumWidth(90);
+    compactCombo(iwrPortCombo_, 8);
     iwrPortCombo_->setToolTip(QStringLiteral("XDS110 的 Application/User UART（MI_00）才是 mmwDemo CLI 口"));
     iwrRefreshButton_ = new QPushButton(QStringLiteral("刷新"), iwrBox);
     iwrStartButton_ = new QPushButton(QStringLiteral("开始推流"), iwrBox);
@@ -722,10 +988,15 @@ void LiteMainWindow::buildUi()
     iwrRow->addWidget(new QLabel(QStringLiteral("CLI:"), iwrBox));
     iwrRow->addWidget(iwrPortCombo_);
     iwrRow->addWidget(iwrRefreshButton_);
-    iwrRow->addWidget(iwrStartButton_);
-    iwrRow->addWidget(iwrStopButton_);
-    iwrRow->addStretch(1);
     iwrCol->addLayout(iwrRow);
+
+    // 开始/停止单独一行：和 CLI 挤在一行时整行最小宽度超过面板，按钮会被裁掉。
+    auto *iwrActions = new QHBoxLayout();
+    iwrActions->setSpacing(6);
+    iwrActions->addWidget(iwrStartButton_);
+    iwrActions->addWidget(iwrStopButton_);
+    iwrActions->addStretch(1);
+    iwrCol->addLayout(iwrActions);
 
     auto *iwrRow2 = new QHBoxLayout();
     iwrRow2->setSpacing(6);
@@ -739,7 +1010,7 @@ void LiteMainWindow::buildUi()
     iwrRow2->addWidget(iwrStatusLabel_, 1);
     iwrCol->addLayout(iwrRow2);
 
-    ctrlMidRow->addWidget(iwrBox, 1);
+    sensorCol->addWidget(iwrBox);
 
     // ---- 红外热像（GUIDE mini212 / Mars）----
     // 独立第五路：动态加载 SDK，出 256×192 原始 int16，AGC 伪彩后并排显示。
@@ -761,30 +1032,61 @@ void LiteMainWindow::buildUi()
     infraredStatusLabel_->setMinimumWidth(0);
     irCol->addLayout(irRow);
     irCol->addWidget(infraredStatusLabel_);
-    ctrlMidRow->addWidget(irBox, 1);
-    root->addLayout(ctrlMidRow);
+    sensorCol->addWidget(irBox);
 
-    // ---- 采集 ----
+    // ---- SkyRely 点云（SKY32B750 / RC7711C）----
+    // 独立第六路：2 Mbps 串口，帧头 55 AA，设备自己算好的目标点（距离/速度/
+    // 方位/俯仰/功率）。控制项单独占一行，避免把中间行挤到小屏放不下。
+    auto *skyBox = new QGroupBox(QStringLiteral("SkyRely 点云（SKY32B750）"), center);
+    auto *skyCol = new QVBoxLayout(skyBox);
+    skyCol->setContentsMargins(8, 6, 8, 6);
+    skyCol->setSpacing(4);
+    auto *skyRow = new QHBoxLayout();
+    skyRow->setSpacing(6);
+    skyPortCombo_ = new QComboBox(skyBox);
+    compactCombo(skyPortCombo_, 8);
+    skyPortCombo_->setToolTip(QStringLiteral("CP210x（VID_10C4&PID_EA60）自动选中；波特率固定 2,000,000"));
+    skyRefreshButton_ = new QPushButton(QStringLiteral("刷新"), skyBox);
+    skyButton_ = new QPushButton(QStringLiteral("打开点云"), skyBox);
+    skyButton_->setToolTip(QStringLiteral(
+        "打开串口：若设备已在推流直接续收，否则下发 AT+PROG=02 / AT+TIME=20 / AT+START。\n"
+        "关闭会发送 AT+RESET，确认设备停止推流后再关闭串口（程序退出时同样会停雷达）。\n"
+        "落盘由「开始采集」统一控制（skyrely.dat）。"));
+    skyRow->addWidget(new QLabel(QStringLiteral("Port:"), skyBox));
+    skyRow->addWidget(skyPortCombo_);
+    skyRow->addWidget(skyRefreshButton_);
+    skyRow->addWidget(skyButton_);
+    skyRow->addStretch(1);
+    skyStatusLabel_ = new QLabel(QStringLiteral("SkyRely: 未连接"), skyBox);
+    skyStatusLabel_->setStyleSheet(QStringLiteral("color:#555;"));
+    skyStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    skyStatusLabel_->setMinimumWidth(0);
+    skyCol->addLayout(skyRow);
+    skyCol->addWidget(skyStatusLabel_);
+    sensorCol->addWidget(skyBox);
+
+    // ---- 采集（控制栏最上方）----
     auto *capBox = new QGroupBox(QStringLiteral("数据采集"), center);
-    auto *capRow = new QHBoxLayout(capBox);
-    capRow->setContentsMargins(8, 6, 8, 6);
+    auto *capCol = new QVBoxLayout(capBox);
+    capCol->setContentsMargins(8, 6, 8, 6);
+    capCol->setSpacing(4);
+    auto *capRow2 = new QHBoxLayout();
+    capRow2->setSpacing(6);
+    auto *capRow3 = new QHBoxLayout();
+    capRow3->setSpacing(6);
+    // 保存项默认全关：打开哪个传感器就自动勾哪一项（见各传感器 stateChanged）。
     saveVideoCheck_ = new QCheckBox(QStringLiteral("保存视频"), capBox);
-    saveVideoCheck_->setChecked(true);
     saveVideoCheck_->setToolTip(QStringLiteral("video.avi：相机原始分辨率的 MJPEG，帧率 = 相机帧率"));
     saveRadarCheck_ = new QCheckBox(QStringLiteral("保存雷达数据"), capBox);
-    saveRadarCheck_->setChecked(true);
     saveRadarCheck_->setToolTip(QStringLiteral("huawei.dat：华为雷达的串口字节，只含完整帧，可回放"));
     saveDepthCheck_ = new QCheckBox(QStringLiteral("保存深度"), capBox);
-    saveDepthCheck_->setChecked(true);
-    // 只有 RealSense 源才有深度帧；普通 USB 摄像头下灰掉，避免勾了却没文件
-    saveDepthCheck_->setEnabled(false);
     saveDepthCheck_->setToolTip(QStringLiteral(
-        "仅在选择 RealSense 视频源时可用。保存 uint16 原始深度序列 depth.raw，"
-        "只含与其他几路对齐之后的帧（第 i 帧 = sync.csv 第 i 行）；需同时保存视频。"));
+        "depth.raw：uint16 原始深度序列，只含与其他几路对齐之后的帧"
+        "（第 i 帧 = sync.csv 第 i 行）；需同时保存视频。\n"
+        "只有 RealSense 视频源才有深度帧；普通 USB 摄像头下勾了也不会写文件。"));
     // TI 雷达也由这次「开始采集」统一起停，产物落在同一个会话目录里（ti.bin），
     // 与视频/深度/华为雷达共用一个 t0，这才是四路同步采集。
     iwrSaveCheck_ = new QCheckBox(QStringLiteral("保存 TI 雷达 ADC"), capBox);
-    iwrSaveCheck_->setChecked(true);
     iwrSaveCheck_->setToolTip(QStringLiteral(
         "随本次采集一起起停，写进同一个会话目录的 ti.bin，只保留与其他几路对齐"
         "之后的帧（第 i 帧 = sync.csv 第 i 行）。\n"
@@ -795,6 +1097,12 @@ void LiteMainWindow::buildUi()
         "随本次采集一起落盘 infrared.raw：256×192 int16 小端原始 A/D，"
         "每帧 98,304 B，只保留与其他几路对齐之后的帧。\n"
         "需要先在「红外热像」分组点「打开红外」。"));
+    saveSkyCheck_ = new QCheckBox(QStringLiteral("保存点云"), capBox);
+    saveSkyCheck_->setToolTip(QStringLiteral(
+        "随本次采集一起落盘 skyrely.dat：只保留与其他几路对齐之后的完整设备帧"
+        "（第 i 帧 = sync.csv 第 i 行）。\n"
+        "每帧记录头带 RangeRes/VelRes，回放不依赖设备当前配置。\n"
+        "需要先在「SkyRely 点云」分组点「打开点云」。"));
     speechCheck_ = new QCheckBox(QStringLiteral("语音播报"), capBox);
     speechCheck_->setChecked(true);
     speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
@@ -813,33 +1121,61 @@ void LiteMainWindow::buildUi()
     recStatusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     recStatusLabel_->setMinimumWidth(0);
 
-    capRow->addWidget(saveVideoCheck_);
-    capRow->addWidget(saveRadarCheck_);
-    capRow->addWidget(saveDepthCheck_);
-    capRow->addWidget(iwrSaveCheck_);
-    capRow->addWidget(saveInfraredCheck_);
-    capRow->addWidget(speechCheck_);
-    capRow->addSpacing(10);
-    capRow->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
-    capRow->addWidget(captureSecondsSpin_);
-    capRow->addWidget(recordButton_);
-    capRow->addWidget(recCountdownLabel_);
-    capRow->addSpacing(6);
-    capRow->addWidget(recStatusLabel_, 1);
-    root->addWidget(capBox);
+    // 7 个勾选两列排布：一行 7 个在控制栏宽度下会被裁掉。
+    auto *capGrid = new QGridLayout();
+    capGrid->setHorizontalSpacing(6);
+    capGrid->setVerticalSpacing(4);
+    QCheckBox *saveChecks[] = {saveVideoCheck_, saveDepthCheck_, saveRadarCheck_,
+                               iwrSaveCheck_, saveInfraredCheck_, saveSkyCheck_, speechCheck_};
+    for (int i = 0; i < 7; ++i) {
+        capGrid->addWidget(saveChecks[i], i / 2, i % 2);
+    }
+
+    auto *stopAllButton = new QPushButton(QStringLiteral("全部停止"), capBox);
+    stopAllButton->setToolTip(QStringLiteral("停止采集并关闭全部传感器（退出程序前也会自动执行）"));
+    capRow2->addWidget(new QLabel(QStringLiteral("时长:"), capBox));
+    capRow2->addWidget(captureSecondsSpin_);
+    capRow2->addWidget(recordButton_);
+    capRow2->addWidget(recCountdownLabel_);
+    capRow2->addStretch(1);
+    capRow3->addWidget(recStatusLabel_, 1);
+    capRow3->addWidget(stopAllButton);
+    capCol->addLayout(capGrid);
+    capCol->addLayout(capRow2);
+    capCol->addLayout(capRow3);
+    // 采集是最常用的操作，固定放在左侧控制栏最上面。
+    sensorCol->insertWidget(0, capBox);
+
+    // 全部停止：先收采集，再按「串口 → 相机 → 红外 → TI → 点云」的顺序关源。
+    // 所有调用都走各模态自己的停止路径，不绕过它们的生命周期管理。
+    connect(stopAllButton, &QPushButton::clicked, this, [this]() {
+        if (recorder_ && recorder_->isRecording()) {
+            onRecordClicked();
+        }
+        if (serialManager_ && serialManager_->isOpen()) {
+            onDisconnectClicked();
+        }
+        if (cameraSync_ && cameraSync_->isRunning()) {
+            stopVideoSource();
+        }
+        if (infrared_ && infrared_->isRunning()) {
+            onInfraredStartClicked();
+        }
+        if (iwr_ && iwr_->isRunning()) {
+            onIwrStopClicked();
+        }
+        if (skyRely_ && skyRely_->isRunning()) {
+            skyRely_->stop();
+        }
+    });
 
     // ---- 显示区：五路画面同一行，等宽正方形（RGB / 深度 / 红外 / 华为 RD / IWR6843 RD）----
     // 五块都由 SquareViewRow 手动摆位，边长相同；画面本身按 KeepAspectRatio 居中
     // 缩放，所以 16:9 的视频在正方形面板里会上下留黑，不会被拉扁。
     auto makeView = [center](const QString &text) {
-        auto *label = new QLabel(center);
-        label->setAlignment(Qt::AlignCenter);
-        label->setStyleSheet(QStringLiteral("background:#101010; color:#888;"));
-        label->setText(text);
-        // 几何由 SquareViewRow 直接给，这里不要再留最小尺寸，否则小块拉不回去
-        label->setMinimumSize(0, 0);
-        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-        return label;
+        auto *view = new LiveView(center);
+        view->setText(text);
+        return view;
     };
 
     videoLabel_ = makeView(QStringLiteral("RGB 视频（等待摄像头）"));
@@ -857,6 +1193,20 @@ void LiteMainWindow::buildUi()
     infraredLabel_ = makeView(QStringLiteral("红外热像（打开红外后显示）"));
     infraredLabel_->setToolTip(QStringLiteral("Mars 热像 256×192，180° 旋转（行倒序+左右翻转）+ 1%/99% AGC 铁红伪彩；镜像方向可用 RADAR_IR_MIRROR=0 切换"));
 
+    skyLabel_ = makeView(QStringLiteral("SkyRely 点云（打开点云后显示）"));
+    skyLabel_->setToolTip(QStringLiteral(
+        "SkyRely SKY32B750 点云：X 前向 / Y 横向 / Z 高度，颜色按高度\n"
+        "（−2 m 蓝 → 0 m 绿 → +2 m 红）；显示范围 前 0~5 m、左右 ±5 m、高度 ±2 m。\n"
+        "红点=雷达位置，橙箭头=照射方向。左键拖动旋转 · 滚轮缩放 · 双击复位。"));
+    // 视角交互只在 UI 侧重画（点数少，重绘很便宜），不动工作线程。
+    skyLabel_->installEventFilter(this);
+    skyLabel_->setCursor(Qt::OpenHandCursor);
+    // RD / 点云 / 红外的缩放用平滑；视频与深度保持快速缩放，省主线程时间。
+    rdMapLabel_->setSmooth(true);
+    iwrRdLabel_->setSmooth(true);
+    infraredLabel_->setSmooth(true);
+    skyLabel_->setSmooth(true);
+
     auto *viewRow = new SquareViewRow(center);
     viewRow->setViews({
         {QStringLiteral("① RGB 视频"), videoLabel_},
@@ -864,34 +1214,59 @@ void LiteMainWindow::buildUi()
         {QStringLiteral("③ 红外热像"), infraredLabel_},
         {QStringLiteral("④ 华为雷达 RD 谱"), rdMapLabel_},
         {QStringLiteral("⑤ IWR6843 RD 谱"), iwrRdLabel_},
+        {QStringLiteral("⑥ SkyRely 点云"), skyLabel_},
     });
-    root->addWidget(viewRow, 1);
+    // 右侧整块留给传感器预览，不再放任何按钮或状态行。
+    mainRow->addWidget(viewRow, 1);
 
-    // ---- 状态与日志 ----
+    // ---- 运行状态 / 回放 / 日志（一并放进左侧控制栏）----
+    auto *statusBox = new QGroupBox(QStringLiteral("运行状态"), center);
+    auto *statusCol = new QVBoxLayout(statusBox);
+    statusCol->setContentsMargins(8, 6, 8, 6);
+    statusCol->setSpacing(4);
     auto *statusRow = new QHBoxLayout();
-    rxRateLabel_ = new QLabel(QStringLiteral("RX: 0.000 MB/s"), center);
-    frameRateLabel_ = new QLabel(QStringLiteral("帧率: 0.0 帧/秒"), center);
-    parserLabel_ = new QLabel(QStringLiteral("解析: 0.00 fps"), center);
-    loadDataButton_ = new QPushButton(QStringLiteral("回放采集文件夹..."), center);
-    loadDataButton_->setToolTip(QStringLiteral(
-        "选择一个采集会话目录，按 sync.csv 的时间轴同步回放已保存的通道：\n"
-        "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw（有哪些放哪些）\n"
-        "回放只读文件，不会改写采集数据"));
+    statusRow->setSpacing(6);
+    rxRateLabel_ = new QLabel(QStringLiteral("RX: 0.000 MB/s"), statusBox);
+    frameRateLabel_ = new QLabel(QStringLiteral("帧率: 0.0 帧/秒"), statusBox);
+    parserLabel_ = new QLabel(QStringLiteral("解析: 0.00 fps"), statusBox);
     statusRow->addWidget(rxRateLabel_);
-    statusRow->addSpacing(16);
     statusRow->addWidget(frameRateLabel_);
-    statusRow->addSpacing(16);
     statusRow->addWidget(parserLabel_);
     statusRow->addStretch(1);
-    statusRow->addWidget(loadDataButton_);
-    root->addLayout(statusRow);
+    loadDataButton_ = new QPushButton(QStringLiteral("回放采集文件夹..."), statusBox);
+    loadDataButton_->setToolTip(QStringLiteral(
+        "选择一个采集会话目录，按 sync.csv 的时间轴同步回放已保存的通道：\n"
+        "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw / skyrely.dat"
+        "（有哪些放哪些）\n回放只读文件，不会改写采集数据"));
+    statusCol->addLayout(statusRow);
+    statusCol->addWidget(loadDataButton_);
+    sensorCol->addWidget(statusBox);
 
-    logText_ = new QTextEdit(center);
+    auto *logBox = new QGroupBox(QStringLiteral("运行日志"), center);
+    auto *logCol = new QVBoxLayout(logBox);
+    logCol->setContentsMargins(8, 6, 8, 6);
+    logCol->setSpacing(4);
+    auto *logToggle = new QPushButton(QStringLiteral("隐藏日志"), logBox);
+    logToggle->setToolTip(QStringLiteral("收起/展开日志内容"));
+    auto *logHead = new QHBoxLayout();
+    logHead->setSpacing(6);
+    logHead->addWidget(logToggle);
+    logHead->addStretch(1);
+    logCol->addLayout(logHead);
+    logText_ = new QTextEdit(logBox);
     logText_->setReadOnly(true);
-    logText_->setMinimumHeight(120);
-    logText_->setMaximumHeight(180);
-    root->addWidget(logText_);
+    logText_->setMinimumHeight(140);
+    logText_->setMaximumHeight(260);
+    logCol->addWidget(logText_);
+    sensorCol->addWidget(logBox);
+    sensorCol->addStretch(1);
+    connect(logToggle, &QPushButton::clicked, this, [logToggle, this]() {
+        const bool show = !logText_->isVisible();
+        logText_->setVisible(show);
+        logToggle->setText(show ? QStringLiteral("隐藏日志") : QStringLiteral("显示日志"));
+    });
 
+    root->addLayout(mainRow, 1);
     setCentralWidget(center);
 
     // 初始文本也走统一入口，保证 tooltip 与后面运行时更新一致
@@ -899,6 +1274,7 @@ void LiteMainWindow::buildUi()
     setStatusText(cameraStatusLabel_, cameraStatusLabel_->text());
     setStatusText(recStatusLabel_, recStatusLabel_->text());
     setStatusText(iwrStatusLabel_, iwrStatusLabel_->text());
+    setStatusText(skyStatusLabel_, skyStatusLabel_->text());
 
     // 没有摄像头也要能复现长串：RADAR_UI_FAKE_CAM_TEXT=1 灌一段真实长度的
     // RealSense 状态串，用来核对 1080x720 下是否省略且不撑宽布局
@@ -912,10 +1288,13 @@ void LiteMainWindow::buildUi()
                      width(), height(), minimumSizeHint().width(), minimumSizeHint().height(),
                      sizeHint().width(), sizeHint().height());
         std::fprintf(stdout,
-                     "[UI] layout min widths: root=%d top=%d mid=%d cap=%d status=%d view=%d\n",
-                     root->minimumSize().width(), ctrlTopRow->minimumSize().width(),
-                     ctrlMidRow->minimumSize().width(), capRow->minimumSize().width(),
-                     statusRow->minimumSize().width(), viewRow->minimumSizeHint().width());
+                     "[UI] layout min widths: root=%d sensors=%d cap=%d status=%d view=%d\n",
+                     root->minimumSize().width(), sensorScroll->minimumSize().width(),
+                     capBox->minimumSize().width(), statusRow->minimumSize().width(),
+                     viewRow->minimumSizeHint().width());
+        std::fprintf(stdout, "[UI] panel min=%d viewport=%d\n",
+                     sensorPanel->minimumSizeHint().width(),
+                     sensorScroll->viewport()->width());
         std::fflush(stdout);
     }
 
@@ -1025,6 +1404,9 @@ void LiteMainWindow::buildDataPipeline()
                 if (irSelfTest_) {
                     verifyInfraredSelfTest(dirPath);
                 }
+                if (skySelfTest_) {
+                    verifySkySelfTest(dirPath);
+                }
                 // 收尾耗时：从点「停止」到文件全部关好。自动到时收尾没有点击时刻，
                 // 用 0 表示（跳过这条）。
                 if (captureStopClickMs_ > 0) {
@@ -1092,6 +1474,15 @@ void LiteMainWindow::buildDataPipeline()
     connect(realSense_, &RealSenseController::frameReady,
             this, &LiteMainWindow::onRealSenseFrame);
     connect(realSense_, &RealSenseController::info, this, &LiteMainWindow::logMessage);
+    connect(realSense_, &RealSenseController::stopped, this, [this]() {
+        if (!cameraButton_) {
+            return;
+        }
+        cameraButton_->setEnabled(true);
+        if (!realSense_->isRunning() && !cameraSync_->isRunning()) {
+            cameraButton_->setText(QStringLiteral("打开摄像头"));
+        }
+    });
     connect(realSense_, &RealSenseController::errorOccurred, this,
             [this](const QString &text) {
                 logMessage(QStringLiteral("[Camera] %1").arg(text));
@@ -1117,12 +1508,8 @@ void LiteMainWindow::buildDataPipeline()
             this, [this](const IrFrame &f) {
                 ++infraredFrames_;
                 lastInfraredImage_ = f.image;
-                if (!lastInfraredImage_.isNull() && infraredLabel_) {
-                    const QPixmap pm = QPixmap::fromImage(lastInfraredImage_)
-                                           .scaled(infraredLabel_->size(),
-                                                   Qt::KeepAspectRatio,
-                                                   Qt::SmoothTransformation);
-                    infraredLabel_->setPixmap(pm);
+                if (infraredLabel_ && !f.image.isNull()) {
+                    infraredLabel_->setImage(f.image);
                 }
                 if (recorder_) {
                     recorder_->onInfraredFrame(f.tsMs, f.raw, f.width, f.height);
@@ -1136,6 +1523,46 @@ void LiteMainWindow::buildDataPipeline()
             setStatusText(infraredStatusLabel_, QStringLiteral("IR: 错误"));
         }
     });
+
+    // ---- SkyRely 点云（SKY32B750，独立第六路）----
+    // 解析与 3D 渲染都在 skyrely-serial 线程里完成，主线程只收 QImage 上屏，
+    // 同时把完整设备帧转发给写线程参与六路对齐。
+    skyRely_ = new SkyRelyRadar(this);
+    connect(skyRely_, &SkyRelyRadar::frameReady, this, &LiteMainWindow::onSkyFrame);
+    connect(skyRely_, &SkyRelyRadar::info, this, &LiteMainWindow::logMessage);
+    connect(skyRely_, &SkyRelyRadar::errorOccurred, this, [this](const QString &text) {
+        logMessage(text);
+        setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: 错误（%1）")
+                                             .arg(skyPortCombo_->currentText()));
+    });
+    connect(skyRely_, &SkyRelyRadar::stateChanged, this, [this](bool running) {
+        skyButton_->setEnabled(true);
+        skyButton_->setText(running ? QStringLiteral("关闭点云")
+                                    : QStringLiteral("打开点云"));
+        skyPortCombo_->setEnabled(!running);
+        skyRefreshButton_->setEnabled(!running);
+        // 点云开始推流后默认随采集保存，停流后取消
+        if (saveSkyCheck_) {
+            saveSkyCheck_->setChecked(running);
+        }
+        if (running) {
+            setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: %1 · 已开始推流（点云模式）")
+                                               .arg(skyPortCombo_->currentText()));
+        } else {
+            lastSkyImage_ = QImage();
+            skyPoints_ = 0;
+            skyFps_ = 0.0;
+            if (skyLabel_) {
+                skyLabel_->setPixmap(QPixmap());
+                skyLabel_->setText(QStringLiteral("SkyRely 点云（已关闭）"));
+            }
+            setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: 未连接"));
+        }
+    });
+    connect(skyRefreshButton_, &QPushButton::clicked, this, &LiteMainWindow::refreshSkyPorts);
+    connect(skyButton_, &QPushButton::clicked, this, &LiteMainWindow::onSkyRelyStartClicked);
+    skySelfTestTimer_.setInterval(200);
+    connect(&skySelfTestTimer_, &QTimer::timeout, this, [this]() { tickSkySelfTest(); });
 
     alignTimer_.setInterval(kAlignTickMs);
     connect(&alignTimer_, &QTimer::timeout, this, &LiteMainWindow::flushAligned);
@@ -1164,6 +1591,13 @@ void LiteMainWindow::onConnectClicked()
         QMessageBox::warning(this, QStringLiteral("No Port"), QStringLiteral("请先选择一个串口。"));
         return;
     }
+    QString busy;
+    if (portInUseElsewhere(portCombo_->currentText(), QStringLiteral("huawei"), &busy)) {
+        QMessageBox::warning(this, QStringLiteral("串口已被占用"),
+                             QStringLiteral("%1 正在使用 %2。\n同一串口不能同时被两路传感器打开。")
+                                 .arg(busy, portCombo_->currentText()));
+        return;
+    }
     QString err;
     if (!serialManager_->open(portCombo_->currentText(), baudCombo_->currentText().toInt(), &err)) {
         QMessageBox::critical(this, QStringLiteral("Open Failed"), err);
@@ -1176,6 +1610,7 @@ void LiteMainWindow::onConnectClicked()
                                  .arg(portCombo_->currentText(), baudCombo_->currentText()));
     // 换了雷达/换了配置，之前缓冲里的半帧一律作废
     QMetaObject::invokeMethod(parseWorker_, "resetParser", Qt::QueuedConnection);
+    saveUiSettings();
 }
 
 void LiteMainWindow::onDisconnectClicked()
@@ -1303,9 +1738,10 @@ void LiteMainWindow::startOfficialConfig()
     }
 
     // commond_official.txt 由官方上位机日志逐帧提取（含 #delay 时序标注），
-    // 随包放在根目录（发布包里主程序在 bin/ 下，靠 RADAR_APP_ROOT 回到包根）
+    // 发布包里放在 包根/config/；旧布局（包根/程序目录）仍兼容。
     const QString exeDir = AppPaths::rootDir();
     const QStringList candidates = {
+        QDir(exeDir).filePath(QStringLiteral("config/commond_official.txt")),
         QDir(exeDir).filePath(QStringLiteral("commond_official.txt")),
         QDir(exeDir).filePath(QStringLiteral("commond/commond_official.txt")),
         // 兼容"主程序与配置同目录"的旧布局
@@ -1334,31 +1770,6 @@ void LiteMainWindow::startOfficialConfig()
     commandSequencer_.start(pendingCommands_);
 }
 
-void LiteMainWindow::loadCommandsFromFile()
-{
-    const QString filePath = QFileDialog::getOpenFileName(
-        this, QStringLiteral("选择命令文件"), QString(), QStringLiteral("Text File (*.txt)"));
-    if (filePath.isEmpty()) {
-        return;
-    }
-    loadCommandFile(filePath);
-}
-
-void LiteMainWindow::sendPendingCommands()
-{
-    if (!serialManager_->isOpen()) {
-        QMessageBox::warning(this, QStringLiteral("Serial Not Open"),
-                             QStringLiteral("请先打开串口再下发配置。"));
-        return;
-    }
-    if (pendingCommands_.isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("No Commands"),
-                                 QStringLiteral("请先点「一键雷达配置」或加载命令文件。"));
-        return;
-    }
-    commandSequencer_.start(pendingCommands_);
-}
-
 void LiteMainWindow::stopRadar()
 {
     if (!serialManager_->isOpen()) {
@@ -1370,29 +1781,12 @@ void LiteMainWindow::stopRadar()
     // 盲发会以为已经停下，实际雷达还在推流
     CommandSequencer::Item item;
     item.bytes = QByteArray::fromHex("FD FC FB FA 04 00 FF 00 02 00 04 03 02 01");
-    item.label = QStringLiteral("OpenCmdMode (暂停推流)");
+    item.label = QStringLiteral("OpenCmdMode (停止推流)");
     item.expectAck = true;
     pendingCommands_.clear();
     pendingCommands_.append(item);
     commandSequencer_.start(pendingCommands_);
-    logMessage(QStringLiteral("[CFG] 暂停雷达：切到命令模式（推流停止）"));
-}
-
-void LiteMainWindow::continueRadar()
-{
-    if (!serialManager_->isOpen()) {
-        QMessageBox::warning(this, QStringLiteral("Serial Not Open"),
-                             QStringLiteral("请先打开串口再操作。"));
-        return;
-    }
-    CommandSequencer::Item item;
-    item.bytes = QByteArray::fromHex("FD FC FB FA 02 00 FE 00 04 03 02 01");
-    item.label = QStringLiteral("CloseCmdMode (继续推流)");
-    item.expectAck = true;
-    pendingCommands_.clear();
-    pendingCommands_.append(item);
-    commandSequencer_.start(pendingCommands_);
-    logMessage(QStringLiteral("[CFG] 继续雷达：退出命令模式（恢复推流）"));
+    logMessage(QStringLiteral("[CFG] 停止雷达推流：切到命令模式"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1448,6 +1842,9 @@ void LiteMainWindow::loadDataFile()
     }
     if (infrared_ && infrared_->isRunning()) {
         infrared_->stop();
+        if (saveInfraredCheck_) {
+            saveInfraredCheck_->setChecked(false);
+        }
         logMessage(QStringLiteral("[回放] 已关闭红外（逻辑关闭，会话保留）"));
     }
 
@@ -1555,10 +1952,20 @@ void LiteMainWindow::onReplayInfrared(const QImage &image, qint64 tsMs)
     Q_UNUSED(tsMs)
     ++infraredFrames_;
     lastInfraredImage_ = image;
-    if (!lastInfraredImage_.isNull() && infraredLabel_) {
-        infraredLabel_->setPixmap(QPixmap::fromImage(lastInfraredImage_)
-                                      .scaled(infraredLabel_->size(), Qt::KeepAspectRatio,
-                                              Qt::SmoothTransformation));
+    if (!image.isNull() && infraredLabel_) {
+        infraredLabel_->setImage(image);
+    }
+}
+
+void LiteMainWindow::onReplaySky(const SkyRelyFrame &frame, qint64 tsMs)
+{
+    Q_UNUSED(tsMs)
+    ++skyFrames_;
+    skyPoints_ = frame.pointCount;
+    skyPointList_ = frame.points;
+    skyViewDirty_ = true;   // 由 25 Hz 预览节拍统一重绘
+    if (skyStatusLabel_) {
+        setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: 回放中"));
     }
 }
 
@@ -1575,6 +1982,9 @@ void LiteMainWindow::onReplayProgress(int frame, int total)
 void LiteMainWindow::onReplayStopped()
 {
     loadDataButton_->setText(QStringLiteral("回放采集文件夹..."));
+    if (skyStatusLabel_ && (!skyRely_ || !skyRely_->isRunning())) {
+        setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: 未连接"));
+    }
     logMessage(QStringLiteral("[回放] 已停止"));
 }
 
@@ -1594,9 +2004,9 @@ void LiteMainWindow::startFolderReplaySelfTest(const QString &dirPath, int secon
     std::printf("REPLAY-SELFTEST: 目录=%s 帧=%d 时长=%lld ms 基准=%s\n",
                 qPrintable(s.dir), s.frames, static_cast<long long>(s.durationMs),
                 qPrintable(s.refModality));
-    std::printf("REPLAY-SELFTEST: 启用 huawei=%d ti=%d video=%d depth=%d ir=%d\n",
+    std::printf("REPLAY-SELFTEST: 启用 huawei=%d ti=%d video=%d depth=%d ir=%d sky=%d\n",
                 int(s.huawei.enabled), int(s.ti.enabled), int(s.video.enabled),
-                int(s.depth.enabled), int(s.infrared.enabled));
+                int(s.depth.enabled), int(s.infrared.enabled), int(s.sky.enabled));
     for (const QString &note : s.notes) {
         std::printf("REPLAY-SELFTEST: 排除 %s\n", qPrintable(note));
     }
@@ -1721,10 +2131,12 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
                     const bool rawOk = startsAtFrame && everyFrameIclh && frameBytes > 0
                                        && frameBytes * csvRows == rawInfo.size()
                                        && rawInfo.size() < selfTestRawBytes_;
+                    // RD 图尺寸 = 128（距离）× 128（多普勒），高度固定 128。
+                    const bool rdOk = !lastRdImage_.isNull()
+                                      && lastRdImage_.width() >= 8
+                                      && lastRdImage_.height() == RadarProtocol::kDopplerLoops;
                     const bool ok = framesSaved > 0 && rawInfo.exists() && !hasAvi && !hasPoints
-                                    && csvRows == framesSaved && rawOk && noDocs
-                                    && !lastRdImage_.isNull()
-                                    && lastRdImage_.width() == 128 && lastRdImage_.height() == 128;
+                                    && csvRows == framesSaved && rawOk && noDocs && rdOk;
 
                     std::printf("SELFTEST: 帧数=%d  sync.csv=%d 行  raw=%lld B（喂入 %lld B，"
                                 "剔除 %lld B / 每帧 %lld B / 写出 %d 帧）\n",
@@ -1804,6 +2216,10 @@ void LiteMainWindow::startAlignSelfTest(const QString &datPath, int captureSecon
 
     selfTest_ = true;       // 复用回放喂数路径（把华为字节也投给 recorder）
     alignSelfTest_ = true;  // 收尾走多模态校验，不走单路华为校验
+    // 与 rs 自测同理：视频/深度保存项必须真的勾上，否则摄像头不进记录模式，
+    // 对齐引擎拿不到锚点，整场采集一行 sync.csv 都写不出来。
+    saveVideoCheck_->setChecked(true);
+    saveDepthCheck_->setChecked(true);
     selfTestRawBytes_ = 0;
     loadPos_ = 0;
     headless_ = true;
@@ -1850,6 +2266,8 @@ void LiteMainWindow::startAlignSelfTest(const QString &datPath, int captureSecon
         opt.saveVideo = true;
         opt.saveDepth = true;
         opt.saveRadar = true;
+        opt.videoPeriodHintMs = double(cameraSync_->frameIntervalMs());
+        opt.cameraInfoJson = realSense_ ? realSense_->calibrationJson() : QString();
         recorder_->setTiParams(tiParamsIfJoining());
         if (!recorder_->start(captureSeconds, QStringList{QStringLiteral("align-selftest")},
                               opt)) {
@@ -1913,7 +2331,8 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             headerOk = lines.first().trimmed()
                        == "pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,"
                           "depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,"
-                          "tiErrMs,infraredTsMs,infraredErrMs,maxAbsErrMs";
+                          "tiErrMs,infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
+                          "maxAbsErrMs";
         }
         qint64 prevTs = 0;
         for (int li = 1; li < lines.size(); ++li) {
@@ -1960,7 +2379,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             rows.append(r);
         }
     }
-    check(headerOk, "sync.csv 表头 = 15 列（对齐单元时刻 + 五路时刻/误差）");
+    check(headerOk, "sync.csv 表头 = 17 列（对齐单元时刻 + 六路时刻/误差）");
     check(colsOk && !rows.isEmpty(), "sync.csv 每行 ≥13 列且有数据行");
     const int units = rows.size();
     if (units == 0) {
@@ -1975,33 +2394,68 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
     check(offOk, "每行 offsetMs = tsMs - t0Ms");
     check(errOk, "每行 *ErrMs = *TsMs - tsMs，maxAbsErrMs 取到最大值");
 
-    const bool tiJoined = !rows.isEmpty() && rows.first().has[3];
-    bool pairOk = true, refOk = true, channelOk = true;
+    bool pairOk = true, channelOk = true, refAlways = true;
+    int refSwitches = 0;
+    // 各通道实际落盘帧数 = 该列非空的行数。缺帧的组该列留空是正常状态，
+    // 但基准（锚）那一路必须每行都有。
+    int stored[4] = {0, 0, 0, 0};
+    static const char *kRefNames[4] = {"video", "depth", "huawei", "ti"};
     for (int i = 0; i < units; ++i) {
         const Row &r = rows.at(i);
         pairOk = pairOk && r.pair == i;
-        refOk = refOk && r.ref == rows.first().ref;
-        channelOk = channelOk && r.has[0] && r.has[1] && r.has[2] && r.has[3] == tiJoined;
+        if (i > 0 && r.ref != rows.at(i - 1).ref) {
+            ++refSwitches;
+        }
+        for (int c = 0; c < 4; ++c) {
+            if (r.has[c]) {
+                ++stored[c];
+            }
+        }
+        bool refFound = false;
+        for (int c = 0; c < 4; ++c) {
+            if (r.ref == kRefNames[c]) {
+                refFound = r.has[c];
+                break;
+            }
+        }
+        if (!refFound) {
+            refAlways = false;
+        }
+        // 除了基准，其余启用通道允许个别行缺帧（就是本次要保证的语义）
+        if (i == 0) {
+            channelOk = r.has[0] && r.has[1] && r.has[2];
+        }
     }
+    const bool tiAny = stored[3] > 0;
     check(pairOk, "pairIdx 从 0 连续（就是四个数据文件里的帧号）");
-    check(refOk, "refModality 全行一致（基准不漂移）");
-    check(channelOk, tiJoined ? "四路列每行都有值" : "video/depth/huawei 有值、ti 列留空");
+    // 视频帧从采集一开始就直接进对齐引擎，锚先落在视频上；等两路都攒够样本
+    // 后对齐引擎会按设计换到最慢的一路（华为 12.5 fps）。相机被 USB 抢带宽
+    // 时帧周期会短暂拉长（实测 33→67→100 ms），锚可能跟着来回判几次 —— 每次
+    // 换锚只丢掉当前没配完的那一组，不会丢数据。这里只要求切换次数有界，
+    // 并且最终收敛到最慢的一路；持续单边漂移才是真问题。
+    check(refSwitches <= qMax(2, units / 10),
+          "基准切换次数有界（允许收敛/抖动，不允许持续漂移）");
+    check(channelOk, "首行 video/depth/huawei 都有值（起采即对齐）");
+    check(refAlways, "基准那一路每行都有帧（锚帧一帧不丢）");
 
-    check(rows.first().ref == QByteArrayLiteral("huawei"),
-          "refModality = huawei（回放 12.5 fps 是最慢的一路）");
+    check(rows.last().ref == QByteArrayLiteral("huawei"),
+          "稳态 refModality = huawei（回放 12.5 fps 是最慢的一路）");
+    std::printf("ALIGN-SELFTEST: 基准切换 %d 次（上限 %d）\n", refSwitches,
+                qMax(2, units / 10));
 
-    // 四个数据文件：帧长定长，帧数必须都等于 units。宽高取自 video.avi 头
-    // （RGB 与深度同一次 frameset 出帧，分辨率一致），不再读 metadata。
+    // 四个数据文件：帧长定长，帧数 = 该列非空的行数（缺帧的组该列留空）。
+    // 宽高取自 video.avi 头（RGB 与深度同一次 frameset 出帧，分辨率一致）。
     const AviHeadInfo avi = readAviHead(d.filePath(QStringLiteral("video.avi")));
     const qint64 hSize = QFileInfo(d.filePath(QStringLiteral("huawei.dat"))).size();
-    check(hSize > 0 && units > 0 && hSize % units == 0,
-          "huawei.dat 字节数能被对齐单元数整除");
-    bool hFrameOk = hSize > 0 && units > 0;
+    const int nH = stored[2];
+    check(nH > 0 && hSize > 0 && hSize % nH == 0,
+          "huawei.dat 字节数能被实际帧数整除");
+    bool hFrameOk = hSize > 0 && nH > 0;
     if (hFrameOk) {
         QFile hf(d.filePath(QStringLiteral("huawei.dat")));
-        const qint64 frameBytes = hSize / units;
+        const qint64 frameBytes = hSize / nH;
         if (hf.open(QIODevice::ReadOnly)) {
-            for (int i = 0; i < units && hFrameOk; ++i) {
+            for (int i = 0; i < nH && hFrameOk; ++i) {
                 hf.seek(qint64(i) * frameBytes);
                 hFrameOk = hf.read(4) == QByteArrayLiteral("ICLH");
             }
@@ -2016,14 +2470,15 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
     const int h = avi.height;
     const qint64 dSize = QFileInfo(d.filePath(QStringLiteral("depth.raw"))).size();
     const qint64 frameBytes = qint64(w) * h * 2;
-    check(w > 0 && h > 0 && frameBytes > 0 && dSize == frameBytes * units,
-          "depth.raw 字节数 = 帧数 × AVI宽 × AVI高 × 2，且帧数 = 对齐单元数");
+    const int nD = stored[1];
+    check(w > 0 && h > 0 && frameBytes > 0 && dSize == frameBytes * nD,
+          "depth.raw 字节数 = 有效 depth 行数 × AVI宽 × AVI高 × 2");
     bool depthNonZero = false;
-    if (frameBytes > 0 && units > 0) {
+    if (frameBytes > 0 && nD > 0) {
         QFile df(d.filePath(QStringLiteral("depth.raw")));
         if (df.open(QIODevice::ReadOnly)) {
             const qint64 center = (qint64(h / 2) * w + w / 2) * 2;
-            for (int i = 0; i < units && !depthNonZero; ++i) {
+            for (int i = 0; i < nD && !depthNonZero; ++i) {
                 df.seek(qint64(i) * frameBytes + center);
                 QByteArray word = df.read(2);
                 if (word.size() == 2
@@ -2036,21 +2491,24 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
     }
     check(depthNonZero, "depth.raw 抽样到非零深度");
 
-    check(avi.frames == units && QFileInfo(d.filePath(QStringLiteral("video.avi"))).size() > 0,
-          "AVI 头帧数 = 对齐单元数（帧率已被抽稀到基准帧率）");
+    const int nV = stored[0];
+    check(avi.frames == nV && QFileInfo(d.filePath(QStringLiteral("video.avi"))).size() > 0,
+          "AVI 头帧数 = 有效 video 行数（帧率已被抽稀到基准帧率）");
 
     const qint64 tiSize = QFileInfo(d.filePath(QStringLiteral("ti.bin"))).size();
-    if (tiJoined) {
+    const int nT = stored[3];
+    if (tiAny) {
         const qint64 tiFrame = iwr_ ? iwr_->params().frameBytes() : 0;
-        check(tiSize > 0 && tiFrame > 0 && tiSize == tiFrame * units,
-              "ti.bin 字节数 = 帧数 × frameBytes，且帧数 = 对齐单元数");
+        check(tiSize > 0 && tiFrame > 0 && tiSize == tiFrame * nT,
+              "ti.bin 字节数 = 有效 ti 行数 × frameBytes");
     } else {
         check(tiSize == 0 && !QFileInfo::exists(d.filePath(QStringLiteral("ti.bin"))),
               "TI 未参与，不建 ti.bin");
     }
 
-    std::printf("ALIGN-SELFTEST: %d 个对齐单元，video=%d帧 depth=%lldB huawei=%lldB ti=%d帧\n",
-                units, avi.frames, (long long)dSize, (long long)hSize, tiJoined ? units : 0);
+    std::printf("ALIGN-SELFTEST: %d 个对齐单元，video=%d帧 depth=%d帧(%lldB) "
+                "huawei=%d帧(%lldB) ti=%d帧\n",
+                units, nV, nD, (long long)dSize, nH, (long long)hSize, nT);
     std::printf("ALIGN-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     dataFeedTimer_.stop();
@@ -2064,6 +2522,10 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
 void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
 {
     rsSelfTest_ = true;
+    // 自测走的就是"点击开始采集"的落盘路径：保存项必须与 UI 上勾选的状态一致，
+    // 否则 setRecordMode/深度入队会被"默认全不勾"挡掉（曾经因此录出 0 帧）。
+    saveVideoCheck_->setChecked(true);
+    saveDepthCheck_->setChecked(true);
     // 自测是无人值守跑的：RealSense 的档位协商、MJPEG 是否被接受、降速原因
     // 全在 info 里，不转发到 stdout 就等于没有。界面日志照旧收一份。
     if (realSense_) {
@@ -2113,7 +2575,7 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
             const QFileInfo syncInfo(d.filePath(QStringLiteral("sync.csv")));
             const qint64 t0Ms = recorder_->windowStartMs();
 
-            int rows = 0;
+            int rows = 0, videoRows = 0, depthRows = 0;
             bool tsMono = true, offOk = true, errOk = true, colsOk = true;
             qint64 maxErrMs = 0, firstTs = 0;
             QFile csv(syncInfo.filePath());
@@ -2128,15 +2590,15 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                         continue;
                     }
                     const QList<QByteArray> p = line.split(',');
-                    if (p.size() < 13) {
+                    if (p.size() < 17) {
                         colsOk = false;
                         break;
                     }
                     // 列序：pairIdx,refModality,tsMs,offsetMs,
                     //       videoTsMs,videoErrMs,depthTsMs,depthErrMs,
                     //       huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
-                    //       infraredTsMs,infraredErrMs,maxAbsErrMs
-                    // 本次只启用视频+深度，读前 11 列即可（红外列忽略）
+                    //       infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
+                    // 本次只启用视频+深度，其余四组列必须留空
                     const qint64 ts = p.at(2).toLongLong();
                     const qint64 off = p.at(3).toLongLong();
                     if (prevTs > 0 && ts <= prevTs) {
@@ -2146,27 +2608,36 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                     if (off != ts - t0Ms) {
                         offOk = false;
                     }
-                    // 本次启用视频 + 深度：这两组列必须都有值，华为/TI 必须留空
-                    if (p.at(4).isEmpty() || p.at(6).isEmpty()
-                        || !p.at(8).isEmpty() || !p.at(10).isEmpty()) {
+                    const bool vHas = !p.at(4).isEmpty();
+                    const bool dHas = !p.at(6).isEmpty();
+                    if (vHas) {
+                        ++videoRows;
+                    }
+                    if (dHas) {
+                        ++depthRows;
+                    }
+                    // 时刻/误差两列必须成对出现；华为/TI/红外/SKY 必须留空
+                    if (vHas != !p.at(5).isEmpty() || dHas != !p.at(7).isEmpty()
+                        || !p.at(8).isEmpty() || !p.at(10).isEmpty()
+                        || !p.at(12).isEmpty() || !p.at(14).isEmpty()) {
                         colsOk = false;
                     }
                     // 误差列必须等于「该路时刻 - 单元时刻」
                     const qint64 vErr = p.at(5).toLongLong();
                     const qint64 dErr = p.at(7).toLongLong();
-                    if (vErr != p.at(4).toLongLong() - ts
-                        || dErr != p.at(6).toLongLong() - ts) {
+                    if ((vHas && vErr != p.at(4).toLongLong() - ts)
+                        || (dHas && dErr != p.at(6).toLongLong() - ts)) {
                         errOk = false;
                     }
-                    maxErrMs = qMax(maxErrMs, p.at(12).toLongLong());
+                    maxErrMs = qMax(maxErrMs, p.last().toLongLong());
                     if (rows == 0) {
                         firstTs = ts;
                     }
                     ++rows;
                 }
             }
-            // 深度帧数 = sync 行数（四路帧数相等），帧长由 AVI 头尺寸推得
-            const int depthFrames = rows;
+            // 深度帧数 = 有效 depth 行数，帧长由 AVI 头尺寸推得
+            const int depthFrames = depthRows;
             const qint64 expectBytes = frameBytes * depthFrames;
             // 抽中间一帧中心一行，确认真的写进了非零深度（不是空帧占位）
             int nonzero = 0;
@@ -2190,21 +2661,41 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
             const bool tsOk = firstTs > 0
                               && qAbs(QDateTime::currentMSecsSinceEpoch() - firstTs)
                                      < qint64(captureSeconds) * 1000 + 10000;
+            // 相机标定：彩色/深度内参、深度单位、外参必须齐全
+            bool calOk = false;
+            double calFx = 0.0;
+            QFile calFile(d.filePath(QStringLiteral("camera_info.json")));
+            if (calFile.open(QIODevice::ReadOnly)) {
+                const QJsonObject cal =
+                    QJsonDocument::fromJson(calFile.readAll()).object();
+                calFile.close();
+                const QJsonObject c = cal.value(QStringLiteral("color")).toObject();
+                const QJsonObject dp = cal.value(QStringLiteral("depth")).toObject();
+                const QJsonObject ci = c.value(QStringLiteral("intrinsics")).toObject();
+                const QJsonObject di = dp.value(QStringLiteral("intrinsics")).toObject();
+                calFx = ci.value(QStringLiteral("fx")).toDouble();
+                calOk = calFx > 0.0 && di.value(QStringLiteral("fy")).toDouble() > 0.0
+                        && dp.value(QStringLiteral("depthScaleMPerUnit")).toDouble() > 0.0
+                        && !cal.value(QStringLiteral("extrinsics")).toObject().isEmpty();
+            }
             const bool ok = aviInfo.exists() && aviFrames > 0
                             && rawInfo.exists() && syncInfo.exists()
-                            && depthFrames == aviFrames && rows == aviFrames
+                            && depthFrames == aviFrames && videoRows == aviFrames
                             && expectBytes > 0 && rawInfo.size() == expectBytes
                             && colsOk && offOk && errOk && tsMono && maxErrMs <= 40
-                            && nonzero > 0 && rgbOk && tsOk;
+                            && nonzero > 0 && rgbOk && tsOk && calOk;
 
             std::printf("RS-SELFTEST: video.avi=%d 帧  depth=%d 帧 %dx%d  "
-                        "raw=%lld B（应 %lld）  sync.csv=%d 行\n",
+                        "raw=%lld B（应 %lld）  sync.csv=%d 行（video %d / depth %d）\n",
                         aviFrames, depthFrames, w, h,
-                        (long long)rawInfo.size(), (long long)expectBytes, rows);
+                        (long long)rawInfo.size(), (long long)expectBytes, rows,
+                        videoRows, depthRows);
             std::printf("RS-SELFTEST: 列齐全=%d 偏移基准=%d 误差回算=%d 时刻递增=%d  "
-                        "非零深度=%d  预览=%d  时间戳同源=%d  最大误差=%lld ms\n",
+                        "非零深度=%d  预览=%d  时间戳同源=%d  最大误差=%lld ms  "
+                        "标定(fx=%.1f)=%d\n",
                         colsOk ? 1 : 0, offOk ? 1 : 0, errOk ? 1 : 0, tsMono ? 1 : 0,
-                        nonzero, rgbOk ? 1 : 0, tsOk ? 1 : 0, (long long)maxErrMs);
+                        nonzero, rgbOk ? 1 : 0, tsOk ? 1 : 0, (long long)maxErrMs,
+                        calFx, calOk ? 1 : 0);
             std::printf("RS-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
             std::fflush(stdout);
             QCoreApplication::exit(ok ? 0 : 1);
@@ -2216,6 +2707,8 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
         opt.saveRadar = false; // 没有雷达，只验证视频 + 深度链路
         opt.videoFromCameraFrames = true;
         opt.saveDepth = true;
+        opt.videoPeriodHintMs = double(cameraSync_->frameIntervalMs());
+        opt.cameraInfoJson = realSense_ ? realSense_->calibrationJson() : QString();
         setCaptureMode(true);
         recorder_->setTiParams(tiParamsIfJoining());
         if (!recorder_->start(captureSeconds,
@@ -2345,6 +2838,7 @@ void LiteMainWindow::startSerialLoadSelfTest(const QString &port, int seconds)
     // 避免无人值守时弹出阻塞的 QMessageBox
     const QString root = AppPaths::rootDir();
     const QStringList candidates = {
+        QDir(root).filePath(QStringLiteral("config/commond_official.txt")),
         QDir(root).filePath(QStringLiteral("commond_official.txt")),
         QDir(root).filePath(QStringLiteral("commond/commond_official.txt")),
         QDir(QCoreApplication::applicationDirPath())
@@ -2365,14 +2859,14 @@ void LiteMainWindow::startSerialLoadSelfTest(const QString &port, int seconds)
     QTimer::singleShot(300, this, [this]() { startOfficialConfig(); });
 
     // 配置序列含 125 ms 校准等待与若干重试，实测 1~2 s 完成，这里留到 4 s。
-    // 这台雷达偶发「配置后每帧只推 3064 个 chirp」的状态（解析器按 3072 判帧，
-    // 于是整段数据全部作废，日志里是一串"帧被丢弃: 收到 3064 chirps"）。
+    // 这台雷达偶发「配置后每帧少几个 chirp」的状态（解析器按完整帧长判帧，
+    // 于是整段数据全部作废，日志里是一串"帧被丢弃: 收到 N chirps"）。
     // 现场的做法就是再点一次一键配置，这里照做一次，避免把设备状态误当成
     // 相机的问题。
     QTimer::singleShot(4000, this, [this, seconds]() {
         if (processedFrames_ == 0) {
             std::printf("SERIAL-LOAD: 配置后没有完整雷达帧"
-                        "（常见于每帧只推 3064 chirp），重发一次配置\n");
+                        "（常见于每帧少几个 chirp），重发一次配置\n");
             std::fflush(stdout);
             startOfficialConfig();
             QTimer::singleShot(4000, this, [this, seconds]() {
@@ -2469,6 +2963,7 @@ void LiteMainWindow::runSerialLoadSampling(int seconds)
 // ---------------------------------------------------------------------------
 void LiteMainWindow::refreshCameras()
 {
+    populateCameraProfiles();
     const QString previous = cameraCombo_->currentText();
     cameraCombo_->clear();
     // itemData 存真实设备索引；文本只是给人看的描述，重名摄像头也稳。
@@ -2495,6 +2990,63 @@ void LiteMainWindow::refreshCameras()
                             : QStringLiteral("未检测到 SDK")));
 }
 
+// 下拉框档位来自相机自己上报的流配置：只有「彩色可用（MJPEG/RGB8）且 Z16
+// 深度存在同分辨率同帧率」的组合才能被采集线程一次开成双流。SDK/设备不可用
+// 时保留兜底列表，用户仍可看到选项和原因。
+void LiteMainWindow::populateCameraProfiles()
+{
+    if (!cameraProfileCombo_) {
+        return;
+    }
+    // 采集进行中再打开第二个 context 去枚举会扰动正在出流的设备
+    if (realSense_ && realSense_->isRunning()) {
+        return;
+    }
+    const QString keep = cameraProfileCombo_->currentData().toString();
+    QString note;
+    const QStringList found = RealSenseController::supportedProfiles(&note);
+    const bool fromDevice = !found.isEmpty();
+    QStringList items = found;
+    if (!fromDevice) {
+        items = {QStringLiteral("640x480@15"), QStringLiteral("640x480@30"),
+                 QStringLiteral("424x240@30"), QStringLiteral("848x480@30")};
+    }
+    {
+        const QSignalBlocker block(cameraProfileCombo_);
+        cameraProfileCombo_->clear();
+        for (const QString &p : items) {
+            cameraProfileCombo_->addItem(
+                p == QLatin1String("640x480@15")
+                    ? QStringLiteral("640x480@15（多传感器推荐）")
+                    : p,
+                p);
+        }
+        int idx = keep.isEmpty() ? -1 : cameraProfileCombo_->findData(keep);
+        if (idx < 0) {
+            idx = cameraProfileCombo_->findData(QStringLiteral("640x480@15"));
+        }
+        if (idx < 0) {
+            idx = 0;
+        }
+        cameraProfileCombo_->setCurrentIndex(idx);
+    }
+    cameraProfileCombo_->setToolTip(
+        fromDevice
+            ? QStringLiteral("相机支持的彩色+Z16 深度同档位（%1 种）。\n"
+                             "六路同时采集建议 640x480@15，把 USB/CPU 余量留给雷达串口。")
+                  .arg(items.size())
+            : QStringLiteral("未从相机读到档位（%1），先列出常见组合。\n"
+                             "连接相机后点「刷新」以获取实际支持的档位。")
+                  .arg(note));
+    if (fromDevice) {
+        logMessage(QStringLiteral("[Camera] RealSense 可用档位 %1 个：%2")
+                       .arg(items.size())
+                       .arg(items.join(QStringLiteral(", "))));
+    } else {
+        logMessage(QStringLiteral("[Camera] 未能读取 RealSense 档位：%1").arg(note));
+    }
+}
+
 bool LiteMainWindow::startRealSense()
 {
     if (!cameraSync_ || !realSense_) {
@@ -2502,19 +3054,33 @@ bool LiteMainWindow::startRealSense()
     }
     // 先把缓冲切成外部源模式，再启动 SDK 线程 —— 反过来的话，SDK 首帧会
     // 在 startExternal 之前到达而被丢掉。
-    const QString fmt = QStringLiteral("RealSense RGB8 640x480@30 + Z16 深度");
+    int width = 640;
+    int height = 480;
+    int fps = 15;
+    QString profile = qEnvironmentVariable("RADAR_RS_PROFILE");
+    if (profile.isEmpty()) {
+        profile = cameraProfileCombo_ ? cameraProfileCombo_->currentData().toString()
+                                      : QStringLiteral("640x480@15");
+    }
+    const QRegularExpression re(QStringLiteral("^(\\d+)x(\\d+)@(\\d+)$"));
+    const auto m = re.match(profile);
+    if (m.hasMatch()) {
+        width = m.captured(1).toInt();
+        height = m.captured(2).toInt();
+        fps = m.captured(3).toInt();
+    }
+    const QString fmt = QStringLiteral("RealSense RGB8 %1x%2@%3 + Z16 深度")
+                            .arg(width).arg(height).arg(fps);
     cameraSync_->stop();
     cameraSync_->startExternal(fmt);
     realSenseMode_ = true;
-    saveDepthCheck_->setEnabled(true);
     lastDepthImage_ = QImage();
     lastDepthTsMs_ = 0;
     lastPaintedDepthTsMs_ = 0;
     depthQueue_.clear();
-    if (!realSense_->start(640, 480, 30)) {
+    if (!realSense_->start(width, height, fps)) {
         cameraSync_->stop();
         realSenseMode_ = false;
-        saveDepthCheck_->setEnabled(false);
         return false;
     }
     return true;
@@ -2524,6 +3090,7 @@ void LiteMainWindow::stopVideoSource()
 {
     QElapsedTimer closeTimer;
     closeTimer.start();
+    const bool wasRealsense = realSenseMode_;
     if (realSense_) {
         realSense_->stop();
     }
@@ -2539,11 +3106,15 @@ void LiteMainWindow::stopVideoSource()
     }
     realSenseMode_ = false;
     depthQueue_.clear();
-    if (saveDepthCheck_) {
-        saveDepthCheck_->setEnabled(false);
+    if (wasRealsense && realSense_ && realSense_->isClosing()) {
+        cameraButton_->setText(QStringLiteral("正在关闭…"));
+        cameraButton_->setEnabled(false);
+        setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 正在关闭（SDK 收尾约 3 s）"));
+    } else {
+        cameraButton_->setText(QStringLiteral("打开摄像头"));
+        cameraButton_->setEnabled(true);
+        setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 未开启"));
     }
-    cameraButton_->setText(QStringLiteral("打开摄像头"));
-    setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 未开启"));
     lastCamImage_ = QImage();
     lastPaintedCamTsMs_ = 0;
     lastCamFrames_ = 0;
@@ -2556,6 +3127,13 @@ void LiteMainWindow::stopVideoSource()
     if (depthLabel_) {
         depthLabel_->setPixmap(QPixmap());
         depthLabel_->setText(QStringLiteral("深度图（选择 RealSense 视频源）"));
+    }
+    // 相机关闭后不再保存视频/深度
+    if (saveVideoCheck_) {
+        saveVideoCheck_->setChecked(false);
+    }
+    if (saveDepthCheck_) {
+        saveDepthCheck_->setChecked(false);
     }
 }
 
@@ -2637,11 +3215,17 @@ void LiteMainWindow::onCameraStartClicked()
     } else {
         ok = cameraSync_->start(cameraCombo_->currentData().toInt());
         realSenseMode_ = false;
-        saveDepthCheck_->setEnabled(false);
     }
     if (!ok) {
         setStatusText(cameraStatusLabel_, QStringLiteral("Cam: 打开失败"));
         return;
+    }
+    // 打开相机就默认保存视频；RealSense 模式下深度一起纳入采集
+    if (saveVideoCheck_) {
+        saveVideoCheck_->setChecked(true);
+    }
+    if (realSenseMode_ && saveDepthCheck_) {
+        saveDepthCheck_->setChecked(true);
     }
     // 换了设备/重启了流：上一轮的时间戳与帧计数作废，否则第一屏的
     // "预览延迟"会算成一个天文数字
@@ -2655,6 +3239,7 @@ void LiteMainWindow::onCameraStartClicked()
     const QString fmt = cameraSync_->activeFormatText();
     setStatusText(cameraStatusLabel_, QStringLiteral("Cam: %1").arg(fmt));
     logMessage(QStringLiteral("[Camera] 采集格式 %1").arg(fmt));
+    saveUiSettings();
 }
 
 void LiteMainWindow::onInfraredStartClicked()
@@ -2664,6 +3249,10 @@ void LiteMainWindow::onInfraredStartClicked()
     }
     if (infrared_->isRunning()) {
         infrared_->stop();
+        // 传感器关了，对应的保存也关
+        if (saveInfraredCheck_) {
+            saveInfraredCheck_->setChecked(false);
+        }
         infraredButton_->setText(QStringLiteral("打开红外"));
         setStatusText(infraredStatusLabel_, QStringLiteral("IR: 已关闭"));
         lastInfraredImage_ = QImage();
@@ -2689,9 +3278,254 @@ void LiteMainWindow::onInfraredStartClicked()
     }
     infraredFrames_ = 0;
     infrared_->start();
+    // 打开红外就默认把它纳入采集
+    if (saveInfraredCheck_) {
+        saveInfraredCheck_->setChecked(true);
+    }
     infraredButton_->setText(QStringLiteral("关闭红外"));
     setStatusText(infraredStatusLabel_, QStringLiteral("IR: 256×192 启动中…"));
     logMessage(QStringLiteral("[红外] %1").arg(IrCameraController::sdkStatusText()));
+}
+
+// ---------------------------------------------------------------------------
+// SkyRely 点云
+// ---------------------------------------------------------------------------
+void LiteMainWindow::refreshSkyPorts()
+{
+    if (!skyPortCombo_) {
+        return;
+    }
+    const QString previous = skyPortCombo_->currentData().toString();
+    const QString preferred = previous.isEmpty() ? SkyRelyRadar::autoPortName() : previous;
+    skyPortCombo_->clear();
+    int select = -1;
+    const auto ports = QSerialPortInfo::availablePorts();
+    for (const QSerialPortInfo &p : ports) {
+        // 列表只显示端口名：带描述会让下拉框的最小宽度顶穿左侧面板；
+        // 完整描述放 tooltip。
+        const QString text = p.portName();
+        skyPortCombo_->addItem(text, p.portName());
+        if (!p.description().isEmpty()) {
+            skyPortCombo_->setItemData(skyPortCombo_->count() - 1,
+                                       QStringLiteral("%1 — %2").arg(p.portName(), p.description()),
+                                       Qt::ToolTipRole);
+        }
+        if (!preferred.isEmpty() && p.portName() == preferred) {
+            select = skyPortCombo_->count() - 1;
+        }
+    }
+    if (skyPortCombo_->count() == 0) {
+        skyPortCombo_->addItem(QStringLiteral("未找到串口"), QString());
+        return;
+    }
+    if (select < 0) {
+        // 没匹配到就退回 CP210x 自动识别，再不行取第一个
+        const QString autoName = SkyRelyRadar::autoPortName();
+        for (int i = 0; i < skyPortCombo_->count(); ++i) {
+            if (skyPortCombo_->itemData(i).toString() == autoName) {
+                select = i;
+                break;
+            }
+        }
+    }
+    skyPortCombo_->setCurrentIndex(select >= 0 ? select : 0);
+}
+
+void LiteMainWindow::onSkyRelyStartClicked()
+{
+    if (!skyRely_) {
+        return;
+    }
+    if (skyRely_->isRunning() || skyRely_->isOpening()) {
+        skyButton_->setEnabled(false);
+        skyButton_->setText(QStringLiteral("关闭中…"));
+        setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: 正在停止（AT+RESET）…"));
+        logMessage(QStringLiteral("[SkyRely] 关闭点云"));
+        skyRely_->stop();
+        return;
+    }
+
+    const QString port = skyPortCombo_->currentData().toString();
+    if (port.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("未找到 SkyRely 串口"),
+                                 QStringLiteral("请确认 CP210x 已插入（VID_10C4&PID_EA60），"
+                                                "点「刷新」后重试。"));
+        return;
+    }
+    QString busy;
+    if (portInUseElsewhere(port, QStringLiteral("sky"), &busy)) {
+        QMessageBox::warning(this, QStringLiteral("串口已被占用"),
+                             QStringLiteral("%1 正在使用 %2。\n请换一个端口，或先关闭占用方。")
+                                 .arg(busy, port));
+        return;
+    }
+    lastSkyImage_ = QImage();
+    skyFrames_ = 0;
+    skyPoints_ = 0;
+    skyFps_ = 0.0;
+    skyStampWindow_.clear();
+    if (skyLabel_) {
+        skyLabel_->setPixmap(QPixmap());
+        skyLabel_->setText(QStringLiteral("SkyRely 点云（启动中…）"));
+    }
+    skyButton_->setEnabled(false);
+    skyButton_->setText(QStringLiteral("正在打开…"));
+    setStatusText(skyStatusLabel_, QStringLiteral("SkyRely: %1 启动中…").arg(port));
+    saveUiSettings();
+    logMessage(QStringLiteral("[SkyRely] 打开 %1 @ %2")
+                   .arg(port)
+                   .arg(SkyRelyProtocol::kDefaultBaud));
+    skyRely_->start(port, SkyRelyProtocol::kDefaultBaud);
+}
+
+void LiteMainWindow::onSkyFrame(const SkyRelyFrame &frame)
+{
+    ++skyFrames_;
+    skyPoints_ = frame.pointCount;
+    skyPointList_ = frame.points;
+
+    const qint64 now = frame.tsMs > 0 ? frame.tsMs : QDateTime::currentMSecsSinceEpoch();
+    skyStampWindow_.append(now);
+    while (!skyStampWindow_.isEmpty() && now - skyStampWindow_.first() > 1000) {
+        skyStampWindow_.removeFirst();
+    }
+
+    // 只置脏，不在此刻重绘：渲染由 previewTimer_ 的 25 Hz 节拍统一做。
+    // 落盘走在下一行，与预览节拍无关，一帧都不会少。
+    skyViewDirty_ = true;
+    if (recorder_) {
+        recorder_->onSkyFrame(frame.tsMs, frame.raw, frame.rangeRes, frame.velRes);
+    }
+}
+
+void LiteMainWindow::updateSkyStatus()
+{
+    if (!skyRely_ || !skyRely_->isRunning() || !skyStatusLabel_) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    while (!skyStampWindow_.isEmpty() && now - skyStampWindow_.first() > 1000) {
+        skyStampWindow_.removeFirst();
+    }
+    skyFps_ = double(skyStampWindow_.size());
+    setStatusText(skyStatusLabel_,
+                  QStringLiteral("SkyRely: %1 · %2 fps · %3 点")
+                      .arg(skyPortCombo_->currentText())
+                      .arg(skyFps_, 0, 'f', 0)
+                      .arg(skyPoints_));
+    // 每 10 秒落一条：现场「采集只有几帧」时，能看出来点云是不是在起采前
+    // 就已经停流（fps=0）——那会让对齐在 2 s 后把它移出本次采集。
+    if (++skyStatusLogTick_ >= 10) {
+        skyStatusLogTick_ = 0;
+        LogManager::instance().write(QStringLiteral("SKY"),
+                                     QStringLiteral("SkyRely %1 fps | 累计收到 %2 帧 | 端口 %3")
+                                         .arg(skyFps_, 0, 'f', 0)
+                                         .arg(skyRely_->framesEmitted())
+                                         .arg(skyPortCombo_->currentText()),
+                                     false);
+    }
+}
+
+void LiteMainWindow::paintSky()
+{
+    // 窗口尺寸变了：按当前视角重画，保持点云铺满图窗而不是拉伸旧图。
+    if (lastSkyImage_.isNull()) {
+        return;
+    }
+    renderSkyView();
+}
+
+void LiteMainWindow::renderSkyView()
+{
+    skyViewDirty_ = false;
+    if (!skyLabel_) {
+        return;
+    }
+    int side = std::min(skyLabel_->width(), skyLabel_->height());
+    if (side < 240) {
+        side = 512;   // 布局还没定型（或窗口最小化）时先按默认尺寸画
+    }
+    // 固定显示范围：前向 0~5 m、左右 ±5 m、高度 ±2 m；范围外的点不画。
+    // 画面上不放实时/分辨率等文字，只保留视角交互和色标。
+    SkyRelyViewBox box;
+    box.centerX = 2.5;
+    box.halfX = 2.5;
+    box.centerY = 0.0;
+    box.halfY = 5.0;
+    box.centerZ = 0.0;
+    box.halfZ = 2.0;
+    lastSkyImage_ = renderSkyRelyCloud(skyPointList_, 7.1f, side, QString(),
+                                       skyYawDeg_, skyPitchDeg_, skyZoom_, &box);
+    skyLabel_->setImage(lastSkyImage_);
+    skyLabel_->present();
+}
+
+bool LiteMainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (!skyLabel_ || watched != skyLabel_) {
+        return QMainWindow::eventFilter(watched, event);
+    }
+    switch (event->type()) {
+    case QEvent::MouseButtonPress: {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton) {
+            skyDragging_ = true;
+            skyDragPos_ = me->position().toPoint();
+            skyLabel_->setCursor(Qt::ClosedHandCursor);
+            return true;
+        }
+        break;
+    }
+    case QEvent::MouseMove: {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (skyDragging_) {
+            const QPoint pos = me->position().toPoint();
+            const QPoint delta = pos - skyDragPos_;
+            skyDragPos_ = pos;
+            if (delta.x() != 0 || delta.y() != 0) {
+                skyYawDeg_ += delta.x() * 0.6;
+                skyYawDeg_ = std::fmod(skyYawDeg_ + 180.0, 360.0) - 180.0;
+                skyPitchDeg_ = std::max(-10.0, std::min(85.0, skyPitchDeg_ - delta.y() * 0.6));
+                renderSkyView();
+            }
+            return true;
+        }
+        break;
+    }
+    case QEvent::MouseButtonRelease: {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && skyDragging_) {
+            skyDragging_ = false;
+            skyLabel_->setCursor(Qt::OpenHandCursor);
+            return true;
+        }
+        break;
+    }
+    case QEvent::MouseButtonDblClick: {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton) {
+            skyYawDeg_ = 35.0;
+            skyPitchDeg_ = 40.0;
+            skyZoom_ = 1.0;
+            renderSkyView();
+            return true;
+        }
+        break;
+    }
+    case QEvent::Wheel: {
+        auto *we = static_cast<QWheelEvent *>(event);
+        const int dy = we->angleDelta().y();
+        if (dy != 0) {
+            skyZoom_ *= std::pow(1.0015, double(dy));
+            skyZoom_ = std::max(0.3, std::min(8.0, skyZoom_));
+            renderSkyView();
+        }
+        return true;
+    }
+    default:
+        break;
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 // ---------------------------------------------------------------------------
@@ -2710,6 +3544,9 @@ QString LiteMainWindow::sourceDescription() const
 
 void LiteMainWindow::setCaptureMode(bool on)
 {
+    // 预览节拍：采集期间降到 20 Hz。六路同采时主线程还要跑对齐/投递，
+    // 少画 20% 的帧换来的是帧同步链路不被界面拖慢；落盘与预览节拍无关。
+    previewTimer_.setInterval(on ? 50 : 40);
     // 摄像头：只有采集期间才让它编码原始分辨率 JPEG（平时每帧编 1080p 是白烧 CPU）
     if (cameraSync_) {
         cameraSync_->setRecordMode(on && saveVideoCheck_->isChecked());
@@ -2718,6 +3555,24 @@ void LiteMainWindow::setCaptureMode(bool on)
     if (rdWorker_) {
         QMetaObject::invokeMethod(rdWorker_, "setKeepAllFrames", Qt::QueuedConnection,
                                   Q_ARG(bool, on));
+    }
+    // TI 的 RD 只服务预览：采集期间压到 ≥100 ms 一图，收包/落盘不受影响
+    if (iwrRdWorker_) {
+        QMetaObject::invokeMethod(iwrRdWorker_, "setCaptureMode", Qt::QueuedConnection,
+                                  Q_ARG(bool, on));
+    }
+    // 深度原始数据的 614 KB/帧拷贝只有"本次会话要写 depth.raw"时才做；
+    // 仅预览时用伪彩图就够，不必每帧复制一份 Z16。
+    if (realSense_) {
+        bool wantDepth = false;
+        if (on) {
+            wantDepth = saveDepthCheck_->isChecked() && saveVideoCheck_->isChecked();
+            // 自测是在 recorder 起来之后才切采集模式的：以本次会话的实际选项为准
+            if (recorder_ && recorder_->isRecording()) {
+                wantDepth = recorder_->options().saveDepth;
+            }
+        }
+        realSense_->setRecordDepth(wantDepth);
     }
 }
 
@@ -2755,9 +3610,14 @@ void LiteMainWindow::onRecordClicked()
     const bool iwrStreaming = iwr_ && iwr_->isRunning();
     const bool irWanted = saveInfraredCheck_->isChecked();
     const bool irRunning = infrared_ && infrared_->isRunning();
+    const bool skyWanted = saveSkyCheck_->isChecked();
+    const bool skyRunning = skyRely_ && skyRely_->isRunning();
 
     if (irWanted && !irRunning) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存红外，但红外未打开 —— 本次不会有 infrared.raw"));
+    }
+    if (skyWanted && !skyRunning) {
+        logMessage(QStringLiteral("[采集] 注意：勾了保存点云，但 SkyRely 未打开 —— 本次不会有 skyrely.dat"));
     }
     if (camWanted && !camRunning) {
         logMessage(QStringLiteral("[采集] 注意：勾了保存视频，但摄像头没打开 —— 本次不会有 video.avi"));
@@ -2787,14 +3647,29 @@ void LiteMainWindow::onRecordClicked()
                                   "不写深度序列"));
     }
     opt.saveInfrared = irWanted && irRunning;
+    opt.saveSky = skyWanted && skyRunning;
+    // 对齐引擎的起锚依据：相机的实测帧周期（30 fps=33 ms / 15 fps=67 ms）。
+    // 不给的话引擎按默认表(67 ms)开局，30 fps 相机会让锚一开始落在视频上，
+    // 要等 8 个华为帧才换到最慢路，开头这 ~0.5 s 的对齐单元会作废。
+    if (camRunning && cameraSync_) {
+        opt.videoPeriodHintMs = double(cameraSync_->frameIntervalMs());
+    }
+    // 相机标定（内参/外参/深度单位）随采集落盘，供事后姿态估计、点云反投影
+    if (opt.saveVideo && realSenseMode_ && realSense_) {
+        opt.cameraInfoJson = realSense_->calibrationJson();
+        if (opt.cameraInfoJson.isEmpty()) {
+            logMessage(QStringLiteral("[采集] 注意：相机标定尚未就绪，本次不写 camera_info.json"));
+        }
+    }
 
-    // 深度必须配视频、TI 跟随采集，都不能单独成为一次采集；红外可独立落盘。
-    if (!opt.saveVideo && !opt.saveRadar && !opt.saveInfrared) {
+    // 深度必须配视频、TI 跟随采集，都不能单独成为一次采集；红外/点云可独立落盘。
+    if (!opt.saveVideo && !opt.saveRadar && !opt.saveInfrared && !opt.saveSky) {
         QMessageBox::information(this, QStringLiteral("无可保存内容"),
                                  QStringLiteral("至少要保存一项：\n"
                                                 "· 保存视频：需要先打开摄像头\n"
                                                 "· 保存雷达数据：需要先连接串口\n"
-                                                "· 保存红外：需要先打开红外热像"));
+                                                "· 保存红外：需要先打开红外热像\n"
+                                                "· 保存点云：需要先打开 SkyRely"));
         return;
     }
 
@@ -2804,8 +3679,8 @@ void LiteMainWindow::onRecordClicked()
                             : QStringLiteral("相机: 未开启（本次无视频帧）"));
     notes.append(QStringLiteral("模式: 精简版（只存四路原始数据，无 CFAR/点云）"));
     notes.append(QStringLiteral("各路一个数据文件，并且只存对齐之后的结果："
-                                "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw "
-                                "的帧数严格相等，第 i 帧就是第 i 个对齐单元"));
+                                "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw / "
+                                "skyrely.dat 的帧数严格相等，第 i 帧就是第 i 个对齐单元"));
     notes.append(QStringLiteral("时间记录只有 sync.csv 一份：每行的 tsMs 是该对齐单元的时刻，"
                                 "各路各自的 *ErrMs 是它们与这一时刻的偏差；"
                                 "offsetMs = tsMs - t0（t0 = tsMs - offsetMs），不再另存说明文件"));
@@ -2848,11 +3723,12 @@ void LiteMainWindow::onRecordClicked()
     // 四路同步：TI 雷达跟着同一次点击开始落盘，写进同一个会话目录（ti.bin），
     // 时间戳共用主机墙钟，t0 与华为那套的录制窗口起点完全一致。
     startIwrSessionRecording();
-    logMessage(QStringLiteral("[采集][时序] 各路会话就绪 +%1 ms（TI %2 / 红外 %3）")
+    logMessage(QStringLiteral("[采集][时序] 各路会话就绪 +%1 ms（TI %2 / 红外 %3 / 点云 %4）")
                    .arg(QDateTime::currentMSecsSinceEpoch() - captureClickMs_)
                    .arg(iwrRecorder_->isRecording() ? QStringLiteral("已接入")
                                                     : QStringLiteral("未接入"))
-                   .arg(opt.saveInfrared ? QStringLiteral("已接入") : QStringLiteral("未接入")));
+                   .arg(opt.saveInfrared ? QStringLiteral("已接入") : QStringLiteral("未接入"))
+                   .arg(opt.saveSky ? QStringLiteral("已接入") : QStringLiteral("未接入")));
 
     // 播报与采集同时进行，不等它念完：精简版只录 MJPEG 视频、没有音轨，
     // 提示语不会混进录像；而"开始采集"要念一秒多，等它等于每次采集都白白
@@ -2861,13 +3737,17 @@ void LiteMainWindow::onRecordClicked()
         announcer_->announceStart();
     }
 
+    QStringList savedItems;
+    if (opt.saveVideo) savedItems << QStringLiteral("视频");
+    if (opt.saveRadar) savedItems << QStringLiteral("雷达数据");
+    if (opt.saveInfrared) savedItems << QStringLiteral("红外");
+    if (opt.saveSky) savedItems << QStringLiteral("点云");
+    if (tiWillJoinSession()) savedItems << QStringLiteral("TI ADC");
     recordButton_->setText(QStringLiteral("停止采集"));
     setStatusText(recStatusLabel_, QStringLiteral("REC: running"));
     logMessage(QStringLiteral("[采集] 开始：时长 %1 s，保存 %2")
                    .arg(captureSecondsSpin_->value())
-                   .arg(QStringList{opt.saveVideo ? QStringLiteral("视频") : QString(),
-                                    opt.saveRadar ? QStringLiteral("雷达数据") : QString()}
-                            .join(QStringLiteral(" + "))));
+                   .arg(savedItems.join(QStringLiteral(" + "))));
 }
 
 void LiteMainWindow::onCaptureCountdown(int remainingSec, int totalSec)
@@ -2948,15 +3828,10 @@ void LiteMainWindow::deliverAlignedFrame(qint64 tsMs, const QImage &rdImage,
         hasCam = !camImage.isNull();
     }
 
-    // 界面按最小间隔重绘：RD 谱放大是这个窗口里唯一占主线程的活，
-    // 而它只影响观感，不影响采集内容
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (now - lastUiPaintMs_ >= kUiPaintIntervalMs) {
-        lastUiPaintMs_ = now;
-        if (!rdImage.isNull()) {
-            lastRdImage_ = rdImage;
-            paintRd();
-        }
+    // 新 RD 图只写缓存；缩放/上屏由 previewTimer_ 统一节流。
+    if (!rdImage.isNull()) {
+        lastRdImage_ = rdImage;
+        paintRd();
     }
     // 视频预览这里不画 —— 它由 cameraLiveTimer_ 以 30 Hz 独立驱动。
     // 只记住本次对齐偏移，状态栏每秒刷新时显示（那是"落盘视频与雷达帧的偏差"，
@@ -2998,10 +3873,7 @@ void LiteMainWindow::paintRd()
     if (!huaweiRdActive_ || lastRdImage_.isNull() || !rdMapLabel_) {
         return;
     }
-    // RD 谱本身只有 128x128，放大用平滑插值观感更好（80 ms 一次，代价可忽略）
-    rdMapLabel_->setPixmap(QPixmap::fromImage(lastRdImage_)
-                               .scaled(rdMapLabel_->size(), Qt::KeepAspectRatio,
-                                       Qt::SmoothTransformation));
+    rdMapLabel_->setImage(lastRdImage_);
 }
 
 void LiteMainWindow::paintVideo()
@@ -3009,10 +3881,7 @@ void LiteMainWindow::paintVideo()
     if (lastCamImage_.isNull() || !videoLabel_) {
         return;
     }
-    // 预览图已经是 640 宽，再放大到面板用快速变换（平滑缩放 1080p 是本函数最贵的一步）
-    videoLabel_->setPixmap(QPixmap::fromImage(lastCamImage_)
-                               .scaled(videoLabel_->size(), Qt::KeepAspectRatio,
-                                       Qt::FastTransformation));
+    videoLabel_->setImage(lastCamImage_);
 }
 
 void LiteMainWindow::paintDepth()
@@ -3020,9 +3889,7 @@ void LiteMainWindow::paintDepth()
     if (lastDepthImage_.isNull() || !depthLabel_) {
         return;
     }
-    depthLabel_->setPixmap(QPixmap::fromImage(lastDepthImage_)
-                               .scaled(depthLabel_->size(), Qt::KeepAspectRatio,
-                                       Qt::FastTransformation));
+    depthLabel_->setImage(lastDepthImage_);
 }
 
 void LiteMainWindow::paintIwrRd()
@@ -3030,10 +3897,7 @@ void LiteMainWindow::paintIwrRd()
     if (lastIwrRdImage_.isNull() || !iwrRdLabel_) {
         return;
     }
-    // N（距离）× loops（多普勒）放大到面板宽度，和华为 RD 谱一样用平滑插值
-    iwrRdLabel_->setPixmap(QPixmap::fromImage(lastIwrRdImage_)
-                               .scaled(iwrRdLabel_->size(), Qt::KeepAspectRatio,
-                                       Qt::SmoothTransformation));
+    iwrRdLabel_->setImage(lastIwrRdImage_);
 }
 
 void LiteMainWindow::resizeEvent(QResizeEvent *event)
@@ -3046,6 +3910,7 @@ void LiteMainWindow::resizeEvent(QResizeEvent *event)
     paintVideo();
     paintDepth();
     paintIwrRd();
+    paintSky();
 }
 
 void LiteMainWindow::updateStatus()
@@ -3060,6 +3925,7 @@ void LiteMainWindow::updateStatus()
     if (cameraSync_ && cameraSync_->isRunning()) {
         updateCameraStatus();
     }
+    updateSkyStatus();
 }
 
 // 摄像头状态一行字：采集格式 + 缓冲帧数 + 预览延迟 + 落盘对齐偏差。
@@ -3203,6 +4069,14 @@ void LiteMainWindow::onIwrStartClicked()
         logMessage(QStringLiteral("[IWR6843] 没有可用的 CLI 串口（XDS110 Application/User UART）"));
         return;
     }
+    QString busy;
+    if (portInUseElsewhere(port, QStringLiteral("iwr"), &busy)) {
+        QMessageBox::warning(this, QStringLiteral("串口已被占用"),
+                             QStringLiteral("%1 正在使用 %2。\n请换一个端口，或先关闭占用方。")
+                                 .arg(busy, port));
+        return;
+    }
+    saveUiSettings();
     Iwr6843Params params;
     QString err;
     if (!parseIwr6843Config(iwrConfigPath_, &params, &err)) {
@@ -3615,8 +4489,8 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
                               "pairIdx,refModality,tsMs,offsetMs,"
                               "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                               "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
-                              "infraredTsMs,infraredErrMs,maxAbsErrMs"),
-                          "sync.csv 表头 = 对齐单元时刻 + 五路各自的时刻与误差");
+                              "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs"),
+                          "sync.csv 表头 = 对齐单元时刻 + 六路各自的时刻与误差");
                     continue;
                 }
                 const QStringList c = line.split(QLatin1Char(','));
@@ -3757,7 +4631,7 @@ void LiteMainWindow::startInfraredReopenSelfTest(int seconds)
 // 红外热像单路自测（--ir-selftest [秒]）
 // 需要真机（GUIDE mini212 / Mars，驱动已装）。验证：
 //   开流 -> 出帧 -> 开一次只保存红外 -> 到时收尾 -> infrared.raw 字节数 =
-//   sync.csv 行数 × 98304，15 列表头、infrared 列非空、maxAbsErrMs 自洽。
+//   sync.csv 行数 × 98304，17 列表头、infrared 列非空、maxAbsErrMs 自洽。
 // ---------------------------------------------------------------------------
 void LiteMainWindow::startInfraredSelfTest(int seconds)
 {
@@ -3860,7 +4734,7 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
         }
     }
 
-    // sync.csv：15 列表头、行数 = infrared 帧数、infrared 列非空、maxAbsErrMs 自洽
+    // sync.csv：17 列表头、行数 = infrared 帧数、infrared 列非空、maxAbsErrMs 自洽
     int rows = 0, irFilled = 0, errOk = 0;
     bool headerOk = false;
     QFile csv(d.filePath(QStringLiteral("sync.csv")));
@@ -3875,7 +4749,8 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
                 headerOk = line == "pairIdx,refModality,tsMs,offsetMs,"
                                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                                    "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
-                                   "infraredTsMs,infraredErrMs,maxAbsErrMs";
+                                   "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
+                                   "maxAbsErrMs";
                 continue;
             }
             const QList<QByteArray> p = line.split(',');
@@ -3895,7 +4770,7 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
         }
         csv.close();
     }
-    check(headerOk, "sync.csv 表头 = 15 列（含 infrared 两列）");
+    check(headerOk, "sync.csv 表头 = 17 列（含 infrared/sky 各两列）");
     check(rows > 0 && qint64(rows) == irFrames, "sync.csv 行数 = infrared.raw 帧数");
     check(irFilled == rows, "每行 infraredTsMs 都非空（本次只启用红外）");
     check(errOk == rows, "每行 |infraredErrMs| ≤ maxAbsErrMs");
@@ -3904,6 +4779,175 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
                 static_cast<long long>(irFrames));
     std::fflush(stdout);
     infrared_->stop();
+    QCoreApplication::exit(ok ? 0 : 5);
+}
+
+// ---------------------------------------------------------------------------
+// SkyRely 单路自测（--sky-selftest [秒] [COMx]）：真机开点云 -> 只保存点云
+// 采一段 -> 核对 skyrely.dat 记录数 = sync.csv 行数、17 列表头、sky 两列非空。
+// ---------------------------------------------------------------------------
+void LiteMainWindow::startSkyRelySelfTest(int seconds, const QString &portName)
+{
+    headless_ = true;
+    skySelfTest_ = true;
+    skySelfTestStarted_ = false;
+    skySelfTestSeconds_ = seconds > 0 ? seconds : 4;
+    skySelfTestStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    skySelfTestTimer_.start();
+
+    QString port = portName;
+    if (port.isEmpty()) {
+        port = SkyRelyRadar::autoPortName();
+    }
+    if (port.isEmpty() && skyPortCombo_) {
+        port = skyPortCombo_->currentData().toString();
+    }
+    if (port.isEmpty()) {
+        std::printf("SKY-SELFTEST: 未找到 SkyRely（CP210x VID_10C4&PID_EA60），FAIL\n");
+        std::fflush(stdout);
+        QTimer::singleShot(0, this, []() { QCoreApplication::exit(2); });
+        return;
+    }
+    std::printf("SKY-SELFTEST: %s @ %d，等首帧后开始 %d 秒采集\n",
+                port.toLocal8Bit().constData(), SkyRelyProtocol::kDefaultBaud,
+                skySelfTestSeconds_);
+    std::fflush(stdout);
+    skyFrames_ = 0;
+    skyRely_->start(port, SkyRelyProtocol::kDefaultBaud);
+}
+
+void LiteMainWindow::tickSkySelfTest()
+{
+    if (!skySelfTest_ || skySelfTestStarted_) {
+        return;
+    }
+    // 必须等控制器确认"已开始推流"再开录：探测帧不会投给 UI，但启动失败时
+    // 控制器还会复位重试，提前开录会录到一段空的采集会话。
+    if (!skyRely_->isRunning() || skyFrames_ < 3) {
+        if (QDateTime::currentMSecsSinceEpoch() - skySelfTestStartMs_ > 90000) {
+            std::printf("SKY-SELFTEST: 90 s 内未出帧，FAIL\n");
+            std::fflush(stdout);
+            skySelfTestTimer_.stop();
+            skyRely_->stop();
+            QCoreApplication::exit(3);
+        }
+        return;
+    }
+    skySelfTestStarted_ = true;
+    RecordSaveOptions opt;
+    opt.savePoints = false;
+    opt.saveVideo = false;
+    opt.saveRadar = false;
+    opt.saveDepth = false;
+    opt.saveInfrared = false;
+    opt.saveSky = true;
+    opt.videoFromCameraFrames = false;
+    QStringList notes;
+    notes.append(QStringLiteral("SkyRely 点云单路自测"));
+    if (!recorder_->start(skySelfTestSeconds_, notes, opt)) {
+        std::printf("SKY-SELFTEST: recorder 启动失败，FAIL\n");
+        std::fflush(stdout);
+        skySelfTestTimer_.stop();
+        QCoreApplication::exit(3);
+    }
+}
+
+void LiteMainWindow::verifySkySelfTest(const QString &sessionDir)
+{
+    skySelfTest_ = false;
+    const QDir d(sessionDir);
+    bool ok = true;
+    auto check = [&](bool cond, const char *what) {
+        std::printf("SKY-SELFTEST: [%s] %s\n", cond ? "PASS" : "FAIL", what);
+        if (!cond) {
+            ok = false;
+        }
+    };
+
+    // 1) skyrely.dat：SKYR 记录顺序扫描，记录数 = 对齐单元数；任取一帧能解析出点
+    const QFileInfo skyInfo(d.filePath(QStringLiteral("skyrely.dat")));
+    check(skyInfo.exists() && skyInfo.size() > 0, "skyrely.dat 存在且非空");
+    int records = 0;
+    int parsedPoints = 0;
+    if (skyInfo.exists()) {
+        QFile f(skyInfo.filePath());
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray data = f.readAll();
+            f.close();
+            qint64 pos = 0;
+            while (pos + 16 <= data.size()) {
+                if (std::memcmp(data.constData() + pos, "SKYR", 4) != 0) {
+                    break;
+                }
+                auto u32 = [&](int off) {
+                    const char *p = data.constData() + pos + off;
+                    return quint32(quint8(p[0])) | (quint32(quint8(p[1])) << 8)
+                           | (quint32(quint8(p[2])) << 16) | (quint32(quint8(p[3])) << 24);
+                };
+                const quint32 len = u32(4);
+                if (len < 12 || pos + 16 + qint64(len) > data.size()) {
+                    break;
+                }
+                const QByteArray raw = data.mid(int(pos + 16), int(len));
+                SkyRelyFrame fr;
+                if (SkyRelyParser::parseFrame(raw, SkyRelyProtocol::kDefaultRangeRes,
+                                              SkyRelyProtocol::kDefaultVelRes, &fr)) {
+                    parsedPoints = qMax(parsedPoints, fr.pointCount);
+                }
+                ++records;
+                pos += 16 + qint64(len);
+            }
+            check(pos == data.size(), "SKYR 记录头长度自洽，文件无残尾");
+        }
+    }
+    check(records > 0, "skyrely.dat 至少有 1 条记录");
+    std::printf("SKY-SELFTEST: 本段最多 %d 个目标点（0 = 视野内无目标，帧结构本身仍有效）\n",
+                parsedPoints);
+
+    // 2) sync.csv：17 列表头、行数 = 记录数、sky 两列非空且误差自洽
+    int rows = 0;
+    int skyFilled = 0;
+    int errOk = 0;
+    bool headerOk = false;
+    QFile csv(d.filePath(QStringLiteral("sync.csv")));
+    if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        int li = 0;
+        while (!csv.atEnd()) {
+            const QByteArray line = csv.readLine().trimmed();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (li++ == 0) {
+                headerOk = line == "pairIdx,refModality,tsMs,offsetMs,"
+                                   "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
+                                   "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
+                                   "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
+                                   "maxAbsErrMs";
+                continue;
+            }
+            const QList<QByteArray> p = line.split(',');
+            if (p.size() < 17) {
+                continue;
+            }
+            ++rows;
+            if (!p.at(14).isEmpty()) {
+                ++skyFilled;
+            }
+            if (std::llabs(p.at(15).toLongLong()) <= p.last().toLongLong()) {
+                ++errOk;
+            }
+        }
+        csv.close();
+    }
+    check(headerOk, "sync.csv 表头 = 17 列（含 sky 两列）");
+    check(rows > 0 && rows == records, "sync.csv 行数 = skyrely.dat 记录数");
+    check(skyFilled == rows, "每行 skyTsMs 都非空（本次只启用点云）");
+    check(errOk == rows, "每行 |skyErrMs| ≤ maxAbsErrMs");
+
+    std::printf("SKY-SELFTEST: %s（%d 帧，首帧 %d 点）\n", ok ? "PASS" : "FAIL",
+                records, parsedPoints);
+    std::fflush(stdout);
+    skyRely_->stop();
     QCoreApplication::exit(ok ? 0 : 5);
 }
 

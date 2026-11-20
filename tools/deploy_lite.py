@@ -26,7 +26,7 @@ Windows 的加载器只会从「exe 所在目录 → 系统目录 → 当前目�
       RadarSystemLite.exe      启动器（tools/launcher）：把 bin/ 与 libs/* 注入
                                PATH、设好工作目录与 RADAR_APP_ROOT，再拉起主程序
       使用说明.txt
-      commond_official.txt     一键配置读的官方序列（65 行，含 #delay）
+      commond_official.txt     一键配置读的官方序列（含 #delay 时序标注）
       iwr6843_config.txt       IWR6843 那条链路的配置（31 条 mmwDemo CLI 命令）
       bin/                     主程序 + Qt6 模块 + qt.conf
       libs/<类别>/              第三方与工具链 DLL（启动器运行时枚举，不写死）
@@ -119,23 +119,102 @@ FFMPEG_HINTS = ("avcodec", "avformat", "avutil", "swscale", "swresample",
                 "ass", "fontconfig", "expat", "fribidi", "datrie", "thai",
                 "graphite2", "lzo", "snappy", "srt", "ssh", "xml2")
 
-# 随包分发的数据文件：(仓库内路径, 包内文件名)
-# commond_official.txt 才是「一键雷达配置」真正读的那份（官方上位机日志逐帧
-# 提取，65 行含 #delay 时序标注）；commond/commond.txt 是 43 条的精简清单，
+# 随包分发的数据文件：(仓库内路径, 包内相对路径)
+# commond_official.txt 是「一键配置」真正读的那份（官方上位机日志逐帧提取，
+# 含 #delay 时序标注）；commond/commond.txt 是 43 条的精简清单，
 # 程序不读它，别搞混。
 DATA_FILES = [
-    ("commond/commond_official.txt", "commond_official.txt"),
-    # IWR6843 那条链路的配置（31 条 mmwDemo CLI 命令），程序按
-    # 包根/config/ → 包根/ → exe 目录 的顺序找，放包根就能被找到
-    ("config/iwr6843_config.txt", "iwr6843_config.txt"),
+    ("commond/commond_official.txt", "config/commond_official.txt"),
+    # IWR6843 那条链路的 mmwDemo CLI 配置，程序按
+    # 包根/config/ → 包根/ → exe 目录 的顺序找
+    ("config/iwr6843_config.txt", "config/iwr6843_config.txt"),
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
+    # 骨骼工具（估计 + 3D 查看）：只处理已采集目录，不需要相机在线；
+    # 依赖见同目录 requirements-pose3d.txt（Python 3.10~3.12，mediapipe 0.10.x）
+    ("tools/pose/pose3d_offline.py", "tools/pose/pose3d_offline.py"),
+    ("tools/pose/pose3d_view.py", "tools/pose/pose3d_view.py"),
+    ("tools/pose/requirements-pose3d.txt", "tools/pose/requirements-pose3d.txt"),
+    # DCA1000 UDP 应答探针（只依赖 Python 标准库），用于区分 TI 无数据是
+    # 程序问题还是 PC<->DCA 网络/防火墙问题
+    ("tools/dca_ping.py", "tools/dca_ping.py"),
 ]
 
-# 验证报告随包分发（docs/ 下所有「验证报告-*.txt」，逐个映射到包根）。
-# 在 main() 里动态展开，避免每加一份报告都要改这里。
-def validation_reports():
-    docs = Path(__file__).resolve().parent.parent / "docs"
-    return [(p.as_posix(), p.name) for p in sorted(docs.glob("验证报告-*.txt"))]
+# 运行期动态加载、导入表扫描看不到的库；缺了对应功能直接不可用。
+# realsense2.dll / GuideUSB2LiveStream.dll 都是 LoadLibrary 加载，
+# libusb0.dll 是红外 SDK 的同目录依赖，三个必须一起进 bin/。
+RUNTIME_LIBS = [
+    "bin/realsense2.dll",
+    "bin/GuideUSB2LiveStream.dll",
+    "bin/libusb0.dll",
+]
+
+# Windows 自带、不需要随包分发的系统 DLL（导入表闭包校验用）。
+SYSTEM_DLLS = {
+    "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll",
+    "shlwapi.dll", "ole32.dll", "oleaut32.dll", "imm32.dll", "shcore.dll",
+    "winmm.dll", "wtsapi32.dll", "comdlg32.dll", "d3d9.dll", "d3d12.dll",
+    "dxgi.dll", "dwmapi.dll", "evr.dll", "mf.dll", "mfplat.dll",
+    "mfreadwrite.dll", "propsys.dll", "dxva2.dll", "uxtheme.dll",
+    "setupapi.dll", "ws2_32.dll", "iphlpapi.dll", "dbghelp.dll", "version.dll",
+    "crypt32.dll", "bcrypt.dll", "ncrypt.dll", "secur32.dll", "wldap32.dll",
+    "psapi.dll", "powrprof.dll", "userenv.dll", "netapi32.dll",
+    "normaliz.dll", "dwrite.dll", "d2d1.dll", "opengl32.dll", "glu32.dll",
+    "msvcrt.dll", "winhttp.dll", "wininet.dll", "rpcrt4.dll", "hid.dll",
+    "cfgmgr32.dll", "authz.dll", "avrt.dll", "dnsapi.dll", "mpr.dll",
+    "mswsock.dll", "usp10.dll", "winusb.dll", "ntdll.dll", "combase.dll",
+    "oleacc.dll", "uiautomationcore.dll", "d3d11.dll", "d3d10.dll",
+    "d3d10_1.dll", "d3d9on12.dll", "vulkan-1.dll", "dcomp.dll",
+    "windowscodecs.dll", "msimg32.dll", "wtsapi32.dll",
+}
+
+
+def verify_package(out, media_backend):
+    """发布包完整性自检：必需文件 + Qt 插件 + 全部 PE 的导入表闭包。
+
+    任何非系统 DLL 缺失、必需插件缺失都视为失败 —— 现场只会表现为
+    "双击没反应/某个功能静默不可用"，必须在打包时就拦住。
+    """
+    problems = []
+    for rel in ["RadarSystemLite.exe", "使用说明.txt",
+                "config/commond_official.txt", "config/iwr6843_config.txt",
+                "tools/DcaNetworkSetup.exe",
+                "tools/pose/pose3d_offline.py", "tools/pose/pose3d_view.py",
+                "tools/pose/requirements-pose3d.txt",
+                "tools/dca_ping.py",
+                "tools/红外驱动/安装红外驱动.bat", "tools/红外驱动/libusb0.sys",
+                "bin/RadarSystemLiteCore.exe", "bin/qt.conf"]:
+        if not (out / rel).is_file():
+            problems.append("缺少 %s" % rel)
+    for rel in RUNTIME_LIBS:
+        if not (out / rel).is_file():
+            problems.append("缺少 %s（运行时 LoadLibrary 加载，导入表扫描看不到）" % rel)
+    for rel in list(KEEP_PLUGINS) + MEDIA_PLUGINS[media_backend]:
+        if not (out / "plugins" / rel).is_file():
+            problems.append("缺少插件 plugins/%s" % rel)
+
+    pes = [p for p in out.rglob("*")
+           if p.is_file() and p.suffix.lower() in (".exe", ".dll")]
+    present = {p.name.lower() for p in pes}
+    missing = {}
+    for p in pes:
+        for dep in pe_imports(p):
+            low = dep.lower()
+            if low in SYSTEM_DLLS or low.startswith("api-ms-win-"):
+                continue
+            if low not in present:
+                missing.setdefault(dep, set()).add(str(p.relative_to(out)))
+
+    for dep, users in sorted(missing.items()):
+        problems.append("缺少 %s（被 %s 引用）" % (dep, ", ".join(sorted(users)[:3])))
+    if problems:
+        print("  [完整性检查] FAIL")
+        for msg in problems:
+            print("    - " + msg)
+        return False
+    print("  [完整性检查] PASS：%d 个 PE 文件，导入表闭包与必需的运行时库/插件齐全"
+          % len(pes))
+    return True
+
 
 # qt.conf 放在 bin/（主程序同目录）。Qt 以 exe 所在目录为基准解析这里的相对
 # 路径，所以 ../plugins 指回包根的 plugins/。没有它 Qt 会去 Qt 安装目录或
@@ -212,8 +291,8 @@ def main():
                          "不传则自动探测常见位置。两个 DLL 必须一起放到 bin/，"
                          "因为 SDK 运行时 LoadLibrary 加载且依赖 libusb0.dll")
     ap.add_argument("--netsetup", default=None,
-                    help="DCA1000 网口配置工具 exe；提供则复制到包根 "
-                         "DcaNetworkSetup.exe")
+                    help="DCA1000 网口配置工具 exe；不传则在 exe 同目录/仓库 build_lite "
+                         "下自动查找 DcaNetworkSetup.exe（缺失即失败）")
     args = ap.parse_args()
 
     exe = Path(args.exe)
@@ -234,9 +313,14 @@ def main():
         qt_plugin_root = Path(args.qt_bin).parent / "plugins"
 
     # ---- 清空输出目录（旧包里的残留一律不保留） ----
+    # 但 captures/ 和 logs/ 是用户在发布包里攒下的采集数据与运行日志，
+    # 刷新程序时必须原地保留，绝不能被打包脚本删掉。
+    keep_dirs = {"captures", "logs"}
     if out.exists():
         for item in out.iterdir():
             if item.is_dir():
+                if item.name in keep_dirs:
+                    continue
                 shutil.rmtree(item)
             else:
                 item.unlink()
@@ -247,11 +331,21 @@ def main():
     shutil.copy2(launcher, out / root_exe_name)
 
     # ---- DCA 网口配置工具（独立 exe，和主程序权限解耦） ----
-    if args.netsetup:
-        netsetup = Path(args.netsetup)
-        if not netsetup.is_file():
-            sys.exit("找不到 DCA 网口配置工具: %s" % netsetup)
-        shutil.copy2(netsetup, out / "DcaNetworkSetup.exe")
+    # IWR6843 换电脑后必须把千兆网口配成 192.168.33.x，这个工具是现场必需品，
+    # 不能像以前那样"给了才拷"。
+    netsetup = Path(args.netsetup) if args.netsetup else None
+    if netsetup is None:
+        for cand in (exe.parent / "DcaNetworkSetup.exe",
+                     repo / "build_lite" / "DcaNetworkSetup.exe"):
+            if cand.is_file():
+                netsetup = cand
+                break
+    if netsetup is None or not netsetup.is_file():
+        sys.exit("找不到 DcaNetworkSetup.exe：请先构建 DcaNetworkSetup 目标，"
+                 "或用 --netsetup 指定路径")
+    (out / "tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(netsetup, out / "tools" / "DcaNetworkSetup.exe")
+    print("  DCA 网口配置工具: tools/DcaNetworkSetup.exe（%s）" % netsetup)
 
     # ---- 主程序进 bin/ ----
     bin_dir = out / "bin"
@@ -369,31 +463,33 @@ def main():
     if bad:
         sys.exit("以下 DLL 不在启动器的搜索目录内，程序会起不来：%s" % bad)
 
-    # ---- 数据文件（含所有验证报告） ----
+    # ---- 数据文件（使用说明 + 程序必需的两份配置；验证报告不进发布包） ----
     data_copied = []
-    all_data = list(DATA_FILES) + validation_reports()
+    all_data = list(DATA_FILES)
     for rel, name in all_data:
         src = repo / rel
         if src.is_file():
-            shutil.copy2(src, out / name)
+            dst = out / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
             data_copied.append(name)
         else:
             print("  [警告] 缺少数据文件: %s" % rel)
 
     # ---- 红外热像驱动 + 一键安装脚本 ----
     # 摄像头内核驱动 libusb0.sys 每台新电脑要装一次（绿色程序本身不装驱动）。
-    # 整目录拷到包根「红外驱动/」，现场右键 bat 管理员运行即可，不必翻手册。
+    # 放 tools/红外驱动/，与 DCA 网口工具一起归到 tools/ 下。
     ir_src = repo / "tools" / "ir_driver"
     ir_dst_name = "红外驱动"
     ir_copied = []
     if ir_src.is_dir():
-        ir_dst = out / ir_dst_name
+        ir_dst = out / "tools" / ir_dst_name
         ir_dst.mkdir(parents=True, exist_ok=True)
         for f in sorted(ir_src.iterdir()):
             if f.is_file():
                 shutil.copy2(f, ir_dst / f.name)
                 ir_copied.append(f.name)
-        print("  红外驱动 %d 个: %s/" % (len(ir_copied), ir_dst_name))
+        print("  红外驱动 %d 个: tools/%s/" % (len(ir_copied), ir_dst_name))
     else:
         print("  [警告] 缺少红外驱动目录: %s" % ir_src)
 
@@ -422,6 +518,11 @@ def main():
         print("                 %s" % ", ".join(files))
         if fallback.get(d):
             print("                 [未分类，落兜底] %s" % ", ".join(sorted(fallback[d])))
+
+    # ---- 完整性检查：缺库/缺插件直接失败，不产出"看起来正常"的包 ----
+    print()
+    if not verify_package(out, args.media_backend):
+        sys.exit("发布包完整性检查失败，请按上面的缺项补齐后重新打包")
 
 
 if __name__ == "__main__":

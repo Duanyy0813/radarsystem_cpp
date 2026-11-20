@@ -10,15 +10,18 @@
 #include <QTimer>
 #include <QVector>
 
+#include "SkyRelyRadar.h"  // SkyRelyFrame：回放点云交给 UI 按当前视角重绘
+
 // ---------------------------------------------------------------------------
 // 采集文件夹回放器
 //
 // 输入是「开始采集」生成的会话目录（video.avi / depth.raw / huawei.dat /
-// ti.bin / infrared.raw + sync.csv），按 sync.csv 里每一行的 offsetMs 时间轴
-// 把各路已保存的帧重新投给对应的显示链路。与旧的「单文件回放」区别：
-//   · 旧回放只读一个 huawei.dat，按固定 10 MB/s 灌给解析器，其它四路空白；
-//   · 这里按录制时的真实帧间隔同步回放所有保存过的通道，RD/视频/深度/红外
-//     看到的是同一时刻的画面。
+// ti.bin / infrared.raw / skyrely.dat + sync.csv），按 sync.csv 里每一行的
+// offsetMs 时间轴把各路已保存的帧重新投给对应的显示链路。
+//
+// 行与帧号的关系是「该列非空的行」：锚（雷达）每帧都有一行，其余各路缺帧时
+// 该列为空、数据文件里也没有对应帧。所以第 k 帧 = 该列第 k 个非空行，回放要
+// 给每一路各维护一个游标，不能拿行号直接当帧号。
 //
 // 只读不写：回放绝不会改写采集目录里的任何文件。
 // TI 这一路直接把 ti.bin 的整帧 ADC 交给 Iwr6843RdWorker，不经过 UDP —— 这样
@@ -42,7 +45,7 @@ public:
         int frames = 0;              // sync.csv 行数（对齐单元数）
         qint64 durationMs = 0;
         QString refModality;
-        Channel video, depth, huawei, ti, infrared;
+        Channel video, depth, huawei, ti, infrared, sky;
         int videoWidth = 0;
         int videoHeight = 0;
         QStringList disabled;        // 未保存的通道名（回放在日志里说明）
@@ -66,6 +69,9 @@ public:
     qint64 deliveredVideo() const { return delivered_[2]; }
     qint64 deliveredDepth() const { return delivered_[3]; }
     qint64 deliveredInfrared() const { return delivered_[4]; }
+    qint64 deliveredSky() const { return delivered_[5]; }
+    // 该通道本次采集一共存了多少帧（= sync.csv 该列非空的行数）
+    qint64 storedFrames(int channel) const;
     void resetCounters();
 
 signals:
@@ -76,6 +82,8 @@ signals:
     void videoFrame(const QImage &image, qint64 tsMs);
     void depthFrame(const QImage &image, qint64 tsMs);
     void infraredFrame(const QImage &image, qint64 tsMs);
+    // 点云回放只传解析结果；视角/取景由 UI 统一渲染（与实时共用一套交互）。
+    void skyFrame(const SkyRelyFrame &frame, qint64 tsMs);
     void progress(int frame, int total);
     void playbackStopped();
     void loopRestarted();   // 一轮播完、准备从头开始（下游解析器应复位）
@@ -86,26 +94,36 @@ private slots:
 private:
     bool readSync(QString *error);
     bool indexAvi(QString *error);
+    // skyrely.dat 是可变长记录（SKYR + 长度 + RangeRes/VelRes + 设备帧），
+    // 顺序扫一遍建索引，回放时才能按对齐单元号直接定位。
+    bool indexSky(QString *error);
     QByteArray readAt(QFile &file, qint64 offset, qint64 size);
     QImage renderDepth(const QByteArray &z16) const;
     void deliverOne(int index, qint64 tsMs);
 
     Summary summary_;
     QVector<qint64> offsetsMs_;      // 每个对齐单元相对 t0 的毫秒数
-    QVector<qint64> aviOffsets_;
+    QVector<quint8> presentMask_;    // 同长度：第 c 位 = 该行第 c 路有帧
+    QVector<qint64> aviOffsets_;     // 视频帧索引（第 k 个 = 第 k 个非空 video 行）
     QVector<qint64> aviSizes_;
+    QVector<qint64> skyOffsets_;    // 记录里设备帧的起始偏移
+    QVector<int> skySizes_;         // 设备帧字节数
+    QVector<float> skyRangeRes_;
+    QVector<float> skyVelRes_;
 
     QFile huaweiFile_;
     QFile tiFile_;
     QFile depthFile_;
     QFile infraredFile_;
+    QFile skyFile_;
     QFile aviFile_;
 
     QTimer timer_;
     QElapsedTimer clock_;      // 本轮播放的相对时间轴
     QElapsedTimer wallClock_;  // 全程单调递增，给下游做时间戳（循环回放不能倒退）
     qint64 baseMs_ = 0;
-    int next_ = 0;
+    int next_ = 0;             // 下一个要投的对齐单元（sync.csv 行号）
+    int cursor_[6] = {0, 0, 0, 0, 0, 0};   // 各路已投递到数据文件的第几帧
     qint64 loopAt_ = -1;   // >=0 表示本轮播完、等待从头开始
-    qint64 delivered_[5] = {0, 0, 0, 0, 0};
+    qint64 delivered_[6] = {0, 0, 0, 0, 0, 0};
 };

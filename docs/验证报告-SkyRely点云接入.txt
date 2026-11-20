@@ -1,0 +1,156 @@
+﻿验证报告：SkyRely 点云作为第 6 路模态接入（2026-11-17）
+=========================================================
+
+目标
+----
+在原有五路同步（RGB / 深度 / 红外 / 华为 RD / IWR6843 RD）之外，把
+SkyRely SKY32B750（RC7711C，PeopleTrack 固件 V2.2.8.14）的点云作为第 6 路：
+实时预览、与其他路按同一时间轴对齐落盘、按采集文件夹同步回放。
+
+设备与协议（已由 SDK 文档 + 固件源码 + 实抓数据核对）
+----------------------------------------------------
+  · USB：CP210x（VID_10C4&PID_EA60），本次在 COM14，波特率 2,000,000。
+  · 帧：55 AA | len(4, LE，仅 payload) | time(2) | numTLV(1) |
+        [type(1)=01 | num(2) | num × 9 B]
+  · 目标 9 B：d1 距离索引(2) + d2 速度索引(1) + d3 方位索引(1)
+        + d4 俯仰索引(1) + pow 绝对功率(4)
+  · r = d1 × RangeRes（0.024790 m）；v = (d2 − 32) × VelRes（0.125200 m/s）；
+    az/el = asin(idx/64)，idx ≥ 64 用 (idx−128)/64；X 前向 / Y 横向 / Z 高度。
+  · 命令：AT+PROG=02（点云）、AT+TIME=20（测量间隔，写 flash）、AT+START。
+  · 0 个目标的帧（payload 长 6）是合法帧，解析必须接受。
+
+实现
+----
+新增：
+  src_lite/SkyRelyRadar.h / .cpp
+    · SkyRelyParser：字节流重同步、状态行解析（RangeRes/VelRes）、帧校验、
+      XYZ/速度/角度计算；实时与回放共用。
+    · renderSkyRelyCloud：斜视 3D 散点（固定尺寸方点、按高度着色、地面网格、
+      高度色标）。雷达位置只画红点（不再加「雷达」文字），橙色箭头从原点
+      沿 +X（照射方向）指到 5 m 并带箭头，地面两条虚线表示 ±60° 方位边界
+      （原来的竖向高度轴已去掉，避免被误读成照射方向）。
+      界面用固定显示范围（SkyRelyViewBox）：前向 0~5 m、左右 -5~5 m、
+      高度 -2~2 m，中心 (2.5,0,0)、包围球半径 6 m；范围外的点不画。
+      网格按 matplotlib 三面式画法：底面 XY 网格（z=-2 m）+ 远端两面墙的
+      XZ/YZ 网格（Z 步长 1 m），网格面外缘（底面四周 + 两墙顶边/竖边）
+      勾出显示体积；三轴逐 1 m 标注刻度数字，轴端标 X/Y/Z 轴名。
+      不再画 ±60° 方位虚线，避免与参考风格不一致。图窗内不再绘制时间/点数/分辨率等覆盖文字（旧版左上角
+      信息框已去掉），只保留色标与操作提示。比例不随后续帧点云或旋转变化
+      （早期按帧自动取景会造成缩放/平移抖动）；支持 yaw/pitch/zoom 参数，
+      实时采集与回放调用同一函数，避免观感漂移。
+      viewBox 为空时保留按帧自动取景，仅工作线程缩略图使用。
+    · SkyRelyWorker / SkyRelyRadar：独立 skyrely-serial 线程；2 Mbps 串口、
+      握手/配置/启动、停止只关本程序转发。
+修改：
+  src/SessionAlign.h/.cpp      通道 5 → 6（Sky），默认周期 40 ms
+  src/RecordingManager.h/.cpp   saveSky、skyrely.dat、sync.csv 17 列
+  src_lite/LiteMainWindow.*     第 6 块预览、SkyRely 控制组、保存点云、
+                                采集起停、--sky-selftest
+  src_lite/CaptureReplay.*      skyrely.dat 的 SKYR 记录索引与回放
+  CMakeLists.txt                加入 SkyRelyRadar
+  main_lite.cpp                 新增 --sky-selftest
+  tools/check_capture.py        17 列（同时兼容旧 15 列）、skyrely.dat 检查
+
+落盘格式
+--------
+skyrely.dat 为变长记录逐帧追加，一条对齐单元一条记录：
+    'SKYR'(4) | 设备帧长 u32 LE | RangeRes f32 LE | VelRes f32 LE | 设备原始帧
+第 i 条记录 = sync.csv 第 i 行。记录头自带分辨率，回放不依赖设备当前配置。
+sync.csv 新增 skyTsMs / skyErrMs 两列，总列数 17；旧 15 列目录仍可回放。
+
+验证过程中发现并修复的真实问题
+------------------------------
+1) AT+PROG 必须两位数字
+   发 AT+PROG=2 时固件按未知命令处理：把整条命令原样回显 + AT+ERR，设备不会
+   进入点云模式。改为补零的 AT+PROG=02 后正常返回 AT+OK=02。
+
+2) 固件按「字节间空闲超时」切分命令，不是按换行
+   Usart_Protocol.c 只有 REC 空闲若干轮后才处理一条命令。QSerialPort 是事件
+   驱动写：工作线程 sleep 时写通知器跑不了，几条命令被攒在一起一次性发出，
+   设备把它们当成一条未知命令（回显 + AT+ERR）。改为每次写完
+   waitForBytesWritten + 命令之间留空闲，并逐条等 AT+OK 再发下一条。
+
+3) 阻塞探测没有推进事件循环，readyRead 永远不来
+   启动探测阶段若只用 waitForReadyRead 轮询，QSerialPort 的读通知在阻塞的
+   槽里得不到派发，表现为"握手/配置都成功，但一帧都收不到"。probe 循环中
+   加 QCoreApplication::processEvents 后帧立即到达；同时要求至少 3 帧才算
+   启动成功，避免把复位前的残留单帧误判成"已在推流"。
+
+4) AT+TIME 写 flash，RTC 唤醒周期在开机时读取
+   App_Func.c 在启动时按 flash 里的 Standby_Time 配置 RTC，随后每发一帧就
+   DeepSleep 等下一次唤醒。因此写完 TIME 立即 START 仍可能沿用旧周期
+   （默认 1000 → 数秒才一帧）。需要让新周期生效必须复位一次。
+
+5) 停止推流没有专用指令，只能复位；复位后必须等它真正生效再关串口
+   固件没有 AT+STOP。工作模式下收到**任意字节**就执行 WDT_RstNow()（看门狗
+   比较值写 0，立即复位），复位后 WorkMode=0，点云流停止。若只写命令就关
+   串口/退进程，字节可能还压在 USB 缓冲里，设备会继续推流——这正是"退出后
+   雷达仍在运行"的原因。现在的关闭流程：清空接收缓冲 → 发 AT+RESET →
+   丢弃重启前的残留帧 → 连续 300 ms 无新帧才判定已停流（失败补发一次）→
+   关串口。程序退出时析构函数用 BlockingQueuedConnection 等这套流程跑完，
+   再结束串口线程。实测（Python 独立测量）：复位后 0.3 s 即可响应 AT，
+   发复位到数据流静默 0.49 s（最后一条数据在 0.18 s）。
+
+验证结果（本机真机，COM14）
+---------------------------
+A. SkyRely 单路端到端自测（--sky-selftest 5 COM14）
+   PASS：126 帧，skyrely.dat 8640 B，SKYR 记录 126 = sync.csv 行数 126；
+   17 列表头正确；每行 skyTsMs 非空、|skyErrMs| ≤ maxAbsErrMs；
+   末次采集本段最多 17 个目标点。
+   连续稳定性：修正为长驻会话后连跑 10 次，10/10 PASS，单次 3~4 s。
+   改为"退出即停雷达"后再连跑 3 次：3/3 PASS，单次约 7.8 s（4 s 采集 +
+   启动/核验），每次退出后立刻用 pyserial 以 2 Mbps 读 COM14 2.5 s，
+   收到 0 字节，确认设备不再推流且下一轮仍能重新启动。
+
+B. 数据独立复核（不依赖 C++ 代码）
+   用 Python 直接解析 skyrely.dat：SKYR 记录头长度全部自洽、无残尾；
+   一次 75 帧的样本共 1020 点，逐点物理范围：
+     r 0.124~5.156 m，v −2.504~2.629 m/s，
+     az −62.95°~79.86°，el −72.39°~79.86°，
+     x 0.047~3.463 m，y −3.425~2.405 m，z −1.692~1.330 m
+   与固件公式、SDK 文档一致。
+   tools/check_capture.py 对该目录逐项 PASS："全部正常"。
+
+C. 采集文件夹回放（--replay-selftest）
+   126 行目录：sky=1，3 秒投递 77 帧，其余通道未启用自动跳过，PASS。
+   旧 15 列目录（84 行、仅红外）：sky=0，红外正常投递，PASS（向后兼容）。
+
+D. 编译
+   RadarSystemLite 与完整版 RadarSystem 均编译通过；共享的 SessionAlign /
+   RecordingManager 改动未破坏主程序。
+
+E. 点云视角交互
+   用 --replay-selftest 回放真实采集目录，向 ⑥ 预览窗注入鼠标事件并截屏：
+   左键拖动后网格方向随之改变（偏航/俯仰生效）；滚轮 8 格放大后网格与点的
+   间距按比例放大、缩小后收回；双击恢复 35°/40°/1×。默认固定显示范围
+   （前向 0~5 m、左右 -5~5 m、高度 -2~2 m）且网格按 matplotlib 三面式
+   （底面 XY + 远端两面墙 XZ/YZ）后，连续帧的网格间距与位置不再变化，
+   消除了按帧自动取景造成的抖动；范围外的点被裁掉。图窗内的实时/点数/
+   分辨率等信息框已取消，只保留高度色标与「拖动旋转 · 滚轮缩放 ·
+   双击复位」提示。照射方向箭头（到 5 m）与红点雷达位置在回放截图中确认；
+   三轴刻度数字与 X/Y/Z 轴名显示正常，红点旁不再有「雷达」字样；
+   ±60° 方位虚线已随参考风格一并去掉。点尺寸保持 5 px 起（随图窗略增）。
+
+未覆盖项与说明
+--------------
+  · 本机当前只有 SkyRely 一台设备，无法做 6 路同时在线的真机联采；
+    对齐引擎的改动只是枚举/数组扩到 6 路与默认周期，Sky 单路已经真实走过
+    enable/push/配对/提交/sync.csv 全链路，回放也验证了 6 路枚举。
+  · 关闭点云 / 退出程序都会复位设备并确认停流（约 1.2 s）；再次打开走
+    「复位 → 读开机参数表 → 按需补写 → START」，实测打开到出流约 0.9 s。
+  · 界面「关闭」与程序退出走同一个 closePort；自测覆盖了退出路径，
+    「关闭后不退出、再点打开」代码路径相同。
+  · 官方固件（V2.2.8.14 实测 / V2.2.7.9 源码）确认：没有 STOP 命令，工作
+    模式下收到任意字节即看门狗复位；AT+START 立即生效；AT+PROG 立即生效；
+    AT+TIME 只写 flash，RTC 周期在**开机**时配置，因此只有 TIME 变化才需要
+    再复位一次。启动本身不需要重启。开机时固件会主动打印 TIME/PROG 参数表，
+    程序据此避免重复写 flash 与多余复位，这就是之前“启动慢（最长 15 s）”
+    的来源——旧流程每次打开都做被动探测 + 重复写 TIME + 无条件复位。
+  · 若换到一台 flash 里 TIME 仍是出产值的新设备，第一次打开会多一次复位
+    （写 TIME → 重启），约多 1 s；之后都走快速路径。
+
+复现命令（build_lite 目录，PATH 含 Qt6 bin）
+--------------------------------------------
+    RadarSystemLiteCore.exe --sky-selftest 5 COM14
+    RadarSystemLiteCore.exe --replay-selftest captures\capture_<时间戳> 3
+    python tools\check_capture.py captures\capture_<时间戳>

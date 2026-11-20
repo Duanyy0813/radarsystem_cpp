@@ -39,6 +39,9 @@ public:
 
 public slots:
     void setParams(const Iwr6843Params &params);
+    // 采集期间为 true：RD 谱图只是预览（ti.bin 落盘与它无关），上屏至少压到
+    // 100 ms 一帧；退出采集立刻恢复原节奏。收包/落盘从头到尾不受影响。
+    void setCaptureMode(bool on);
     // gapFilled=true 表示这一帧的字节流里补过零（有丢包），相位已经不连续：
     // 直接不出图，界面保持上一帧，避免整幅谱突然换脸那种「跳变」。
     void enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled = false);
@@ -89,6 +92,8 @@ private:
     int forcedMaxDisplayFps_ = 0;
     double computeMsEwma_ = 0.0;
     qint64 lastAcceptedTsMs_ = 0;
+    // 采集期间强制 ≥100 ms 一图（预览专用；收包/落盘走别的线程，不受影响）
+    bool captureMode_ = false;
 
     // 上屏的 dB 直接取本帧实测值，不做任何时域滤波：画面/数值就是这一帧
     // 传感器读到的数据。想让画面稳，唯一正确的方向是把「读」做稳（不丢包、

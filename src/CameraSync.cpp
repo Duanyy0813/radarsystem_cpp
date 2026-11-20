@@ -175,6 +175,7 @@ CameraSyncController::CameraSyncController(QObject *parent)
 
 CameraSyncController::~CameraSyncController()
 {
+    disconnect(this, nullptr, nullptr, nullptr);
     stop();
 }
 
@@ -354,11 +355,13 @@ void CameraSyncController::stopIngest()
 {
     if (ingestThread_.isRunning()) {
         ingestThread_.quit();
-        // 有界等待：正常一个事件循环就退出；若相机驱动回调卡住，最多等
-        // 300 ms 就返回 UI，线程退出后由 QThread::finished 的 deleteLater 回收。
-        if (!ingestThread_.wait(300)) {
-            ingest_ = nullptr;
-            return;
+        // 有界等待：正常一个事件循环就退出。超时说明线程还活着，不能把
+        // ingest_ 置空后继续用同一个 QThread 重启（旧线程仍在投帧）；
+        // 只在关闭路径强制终止，保证后续 start/析构不会撞上运行中的线程。
+        if (!ingestThread_.wait(1200)) {
+            emit cameraError(QStringLiteral("相机采集线程未及时退出，已强制终止"));
+            ingestThread_.terminate();
+            ingestThread_.wait(500);
         }
     }
     ingest_ = nullptr; // 由 QThread::finished 的 deleteLater 回收
@@ -411,8 +414,12 @@ void CameraSyncController::stop()
     stopIngest();
     if (convertThread_.isRunning()) {
         convertThread_.quit();
-        // 同上：转换线程只做 JPEG 解码/缩放，没有硬件等待，300 ms 足够收尾
-        convertThread_.wait(300);
+        // 同上：转换线程只做 JPEG 解码/缩放，没有硬件等待，1.2 s 足够收尾；
+        // 超时则强制终止，避免下一次 start 复用仍在运行的 QThread。
+        if (!convertThread_.wait(1200)) {
+            convertThread_.terminate();
+            convertThread_.wait(500);
+        }
     }
     delete sink_;
     sink_ = nullptr;

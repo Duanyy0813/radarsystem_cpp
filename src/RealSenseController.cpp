@@ -2,6 +2,11 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStringList>
 
 #include <algorithm>
@@ -110,6 +115,53 @@ QImage colorizeDepth(const std::uint16_t *z, int w, int h, double scale,
     return img;
 }
 
+// rs2_distortion -> 可读名字。数值与 rs_types.h 一致（2.59.1）。
+QString distortionName(int model)
+{
+    switch (model) {
+    case 0: return QStringLiteral("none");
+    case 1: return QStringLiteral("modified_brown_conrady");
+    case 2: return QStringLiteral("inverse_brown_conrady");
+    case 3: return QStringLiteral("brown_conrady");
+    case 4: return QStringLiteral("fisheye");
+    case 5: return QStringLiteral("brown_conrady_k6");
+    default: return QStringLiteral("unknown");
+    }
+}
+
+QJsonObject intrinsicsJson(const RealSense::Intrinsics &in)
+{
+    QJsonObject o;
+    o[QStringLiteral("fx")] = double(in.fx);
+    o[QStringLiteral("fy")] = double(in.fy);
+    o[QStringLiteral("ppx")] = double(in.ppx);
+    o[QStringLiteral("ppy")] = double(in.ppy);
+    o[QStringLiteral("model")] = distortionName(in.model);
+    o[QStringLiteral("modelId")] = in.model;
+    QJsonArray coeffs;
+    for (float c : in.coeffs) {
+        coeffs.append(double(c));
+    }
+    o[QStringLiteral("coeffs")] = coeffs;
+    return o;
+}
+
+QJsonObject extrinsicsJson(const RealSense::Extrinsics &e)
+{
+    QJsonObject o;
+    QJsonArray r;
+    for (float v : e.rotation) {
+        r.append(double(v));
+    }
+    QJsonArray t;
+    for (float v : e.translation) {
+        t.append(double(v));
+    }
+    o[QStringLiteral("rotation")] = r;
+    o[QStringLiteral("translation")] = t;
+    return o;
+}
+
 } // namespace
 
 // 公开入口：采集预览（本文件 run()）与回放模块（CaptureReplay）共用同一实现，
@@ -171,11 +223,16 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
     clearErr();
     bool usb2 = false;
     QString usbTypeText;
+    QString deviceName;
+    QString deviceSerial;
+    QString deviceFirmware;
     // 彩色传感器实际支持的 MJPEG 档位。空 = 设备根本不支持 MJPEG。
     QStringList colorMjpegFps;  // 当前请求分辨率下可用的帧率
     QStringList colorMjpegAll;  // 全部 MJPEG 档，仅用于诊断输出
     QStringList colorFmtSeen;   // 彩色传感器实际给出的格式（诊断"枚举是否工作"）
     int colorProfileCount = 0;
+    bool colorRgb15 = false;    // 当前分辨率是否有 RGB8/BGR8 15fps 档
+    bool depth15 = false;       // 当前分辨率是否有 Z16 15fps 档
     if (dev0) {
         const char *name = api.get_device_info(dev0, RealSense::InfoName, &err);
         clearErr();
@@ -186,6 +243,9 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         const char *usb = api.get_device_info(dev0, RealSense::InfoUsbType, &err);
         clearErr();
         usbTypeText = QString::fromLatin1(usb ? usb : "");
+        deviceName = QString::fromUtf8(name ? name : "?");
+        deviceSerial = QString::fromUtf8(sn ? sn : "?");
+        deviceFirmware = QString::fromUtf8(fw ? fw : "?");
         usb2 = usbTypeText.startsWith(QLatin1Char('2'));
         emit info(QStringLiteral("[RealSense] 设备 %1  序列号 %2  固件 %3  USB %4")
                       .arg(QString::fromUtf8(name ? name : "?"),
@@ -222,6 +282,10 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                 int pw = 0, ph = 0;
                 api.get_video_stream_resolution(p, &pw, &ph, &err);
                 clearErr();
+                if (stream == RealSense::StreamDepth && format == RealSense::FormatZ16
+                    && pw == width && ph == height && fps == 15) {
+                    depth15 = true;
+                }
                 if (stream != RealSense::StreamColor) {
                     continue;
                 }
@@ -246,6 +310,12 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                     }
                 }
                 if (format != RealSense::FormatMJPEG) {
+                    // USB2 降速回退到 RGB8@15 前，先确认该分辨率真有 15fps
+                    if (pw == width && ph == height && fps == 15
+                        && (format == RealSense::FormatRGB8
+                            || format == RealSense::FormatBGR8)) {
+                        colorRgb15 = true;
+                    }
                     continue;
                 }
                 colorMjpegAll << QStringLiteral("%1x%2@%3").arg(pw).arg(ph).arg(fps);
@@ -300,15 +370,24 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                       .arg(colorFmtSeen.isEmpty() ? QStringLiteral("无")
                                                   : colorFmtSeen.join(QStringLiteral("/"))));
         if (usb2 && runFps > 15) {
-            runFps = 15;
-            emit info(QStringLiteral(
-                "[RealSense] 相机协商在 USB %1（不是 USB3）：RGB8 回退后双流 %2fps "
-                "已吃满这条链路（≈46 MB/s），和雷达串口同时工作会互相抢带宽。"
-                "本次自动降到 %3fps。要恢复 %2fps：把相机直插主板 USB3 口"
-                "（蓝色，不要经过 USB 集线器），并用 USB3 数据线")
-                          .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
-                          .arg(fps)
-                          .arg(runFps));
+            if (colorRgb15 && depth15) {
+                runFps = 15;
+                emit info(QStringLiteral(
+                    "[RealSense] 相机协商在 USB %1（不是 USB3）：RGB8 回退后双流 %2fps "
+                    "已吃满这条链路（≈46 MB/s），和雷达串口同时工作会互相抢带宽。"
+                    "本次自动降到 %3fps。要恢复 %2fps：把相机直插主板 USB3 口"
+                    "（蓝色，不要经过 USB 集线器），并用 USB3 数据线")
+                              .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
+                              .arg(fps)
+                              .arg(runFps));
+            } else {
+                // 比如 848x480 / 1280x720 没有 15fps 档，硬降会直接开流失败
+                emit info(QStringLiteral(
+                    "[RealSense] 相机在 USB %1 且该分辨率没有 RGB8+Z16 的 15fps 档，保持 %2fps；"
+                    "带宽不足时请换 USB3 口或改选 640x480 档")
+                              .arg(usbTypeText.isEmpty() ? QStringLiteral("2") : usbTypeText)
+                              .arg(runFps));
+            }
         }
         api.config_enable_stream(cfg, RealSense::StreamColor, -1, width, height,
                                  RealSense::FormatRGB8, runFps, &err);
@@ -386,6 +465,109 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         }
         api.delete_device(profDev);
     }
+
+    // ---- 相机标定：彩色/深度内参、深度的米/单位、两路外参 ----
+    // 从 pipeline 实际协商到的 profile 读（而不是按请求参数猜）：请求的档位
+    // 可能被 SDK 换成另一条（比如 MJPEG 回退 RGB8、USB2 自动降速）。
+    {
+        QJsonObject cal;
+        cal[QStringLiteral("source")] = QStringLiteral("RealSense");
+        cal[QStringLiteral("savedAtMs")] = double(QDateTime::currentMSecsSinceEpoch());
+        cal[QStringLiteral("frameTimestamp")] = QStringLiteral("global_time_unix_ms");
+        QJsonObject dev;
+        dev[QStringLiteral("name")] = deviceName;
+        dev[QStringLiteral("serial")] = deviceSerial;
+        dev[QStringLiteral("firmware")] = deviceFirmware;
+        dev[QStringLiteral("usb")] = usbTypeText;
+        cal[QStringLiteral("device")] = dev;
+
+        void *streams = api.pipeline_profile_get_streams(profile, &err);
+        clearErr();
+        const int profileCount =
+            streams ? api.get_stream_profiles_count(streams, &err) : 0;
+        clearErr();
+        const void *colorSp = nullptr;
+        const void *depthSp = nullptr;
+        int colorFps = 0, depthFps = 0;
+        for (int k = 0; k < profileCount; ++k) {
+            const void *sp = api.get_stream_profile(streams, k, &err);
+            clearErr();
+            if (!sp) {
+                continue;
+            }
+            int stream = 0, format = 0, index = 0, uid = 0, fps = 0;
+            api.get_stream_profile_data(sp, &stream, &format, &index, &uid, &fps,
+                                        &err);
+            clearErr();
+            if (stream == RealSense::StreamColor && !colorSp) {
+                colorSp = sp;
+                colorFps = fps;
+            } else if (stream == RealSense::StreamDepth && !depthSp) {
+                depthSp = sp;
+                depthFps = fps;
+            }
+        }
+
+        if (colorSp) {
+            RealSense::Intrinsics in;
+            api.get_video_stream_intrinsics(colorSp, &in, &err);
+            if (!err) {
+                QJsonObject color;
+                color[QStringLiteral("width")] = in.width;
+                color[QStringLiteral("height")] = in.height;
+                color[QStringLiteral("fps")] = colorFps;
+                color[QStringLiteral("format")] =
+                    colorMjpeg ? QStringLiteral("MJPEG") : QStringLiteral("RGB8");
+                color[QStringLiteral("intrinsics")] = intrinsicsJson(in);
+                cal[QStringLiteral("color")] = color;
+            }
+            clearErr();
+        }
+        if (depthSp) {
+            RealSense::Intrinsics in;
+            api.get_video_stream_intrinsics(depthSp, &in, &err);
+            if (!err) {
+                QJsonObject depth;
+                depth[QStringLiteral("width")] = in.width;
+                depth[QStringLiteral("height")] = in.height;
+                depth[QStringLiteral("fps")] = depthFps;
+                depth[QStringLiteral("format")] = QStringLiteral("Z16");
+                depth[QStringLiteral("depthScaleMPerUnit")] = depthScale;
+                depth[QStringLiteral("intrinsics")] = intrinsicsJson(in);
+                cal[QStringLiteral("depth")] = depth;
+            }
+            clearErr();
+        }
+        if (colorSp && depthSp) {
+            RealSense::Extrinsics c2d;
+            api.get_extrinsics(colorSp, depthSp, &c2d, &err);
+            const bool okC2D = !err;
+            clearErr();
+            RealSense::Extrinsics d2c;
+            api.get_extrinsics(depthSp, colorSp, &d2c, &err);
+            const bool okD2C = !err;
+            clearErr();
+            if (okC2D || okD2C) {
+                QJsonObject ex;
+                if (okC2D) {
+                    ex[QStringLiteral("colorToDepth")] = extrinsicsJson(c2d);
+                }
+                if (okD2C) {
+                    ex[QStringLiteral("depthToColor")] = extrinsicsJson(d2c);
+                }
+                cal[QStringLiteral("extrinsics")] = ex;
+            }
+        }
+        if (streams) {
+            api.delete_stream_profiles_list(streams);
+        }
+        emit calibrationReady(
+            QString::fromUtf8(QJsonDocument(cal).toJson(QJsonDocument::Indented)));
+        if (!cal.contains(QStringLiteral("color"))
+            || !cal.contains(QStringLiteral("depth"))) {
+            emit info(QStringLiteral("[RealSense] 未能读到完整内参（彩色/深度 profile）"));
+        }
+    }
     emit info(QStringLiteral("[RealSense] 双流 %1x%2@%3  %4 + Z16，"
                              "深度标定 %5 m/LSB，帧时间戳=墙钟")
                   .arg(width).arg(height).arg(runFps)
@@ -436,7 +618,10 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
             }
         }
         err = nullptr;
-        void *frameset = api.pipeline_wait_for_frames(pipe, 1000, &err);
+        // 250 ms 足够覆盖 30 fps 的正常帧间隔，同时把「停止」的响应上限
+        // 压到 250 ms —— 原先 1000 ms 的超时会让关闭按钮偶尔卡满一秒，
+        // 也让 stop() 不敢等太久，最终把仍在运行的线程留在后台（见 stop()）。
+        void *frameset = api.pipeline_wait_for_frames(pipe, 250, &err);
         if (!frameset || err) {
             clearErr();
             if (frameset) {
@@ -600,13 +785,19 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
                 }
             }
             if (!staleDepth) {
-                out.depthZ16 = QByteArray(
-                    static_cast<const char *>(depthData),
-                    qsizetype(std::int64_t(depthW) * depthH * 2));
+                // Z16 只在本会话要写 depth.raw 时复制：614 KB/帧 × 30 fps 的
+                // 内存带宽和分配抖动，只做预览时纯属浪费。
+                const bool wantZ16 = recordDepth_
+                                     && recordDepth_->load(std::memory_order_relaxed);
+                if (wantZ16) {
+                    out.depthZ16 = QByteArray(
+                        static_cast<const char *>(depthData),
+                        qsizetype(std::int64_t(depthW) * depthH * 2));
+                }
                 out.depthPreview = colorizeDepthPreview(
-                    out.depthZ16.constData(), depthW, depthH, depthScale,
-                    &out.centerDistanceM);
-                out.depthValid = !out.depthZ16.isEmpty() && !out.depthPreview.isNull();
+                    depthData, depthW, depthH, depthScale, &out.centerDistanceM);
+                out.depthValid = !out.depthPreview.isNull()
+                                 && (!wantZ16 || !out.depthZ16.isEmpty());
             } else {
                 const int seen = stats_->staleDepth.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (seen == 1 || (seen % 60) == 0) {
@@ -635,13 +826,22 @@ void RealSenseWorker::run(int width, int height, int fps, const QString &appDir)
         api.release_frame(frameset);
     }
 
+    QElapsedTimer teardown;
+    teardown.start();
     api.pipeline_stop(pipe, &err);
     clearErr();
+    const qint64 stopMs = teardown.elapsed();
     api.delete_pipeline_profile(profile);
     api.delete_pipeline(pipe);
     api.delete_config(cfg);
     api.delete_context(ctx);
-    api.unload();
+    const qint64 ctxMs = teardown.elapsed() - stopMs;
+    // 不在这里 FreeLibrary：librealsense 卸载 DLL 时会等它内部的线程池退出，
+    // 实测多路同时跑时能耗 3 s 以上，正是「关闭摄像头卡死 / 退出闪退」的
+    // 来源。保持 DLL 常驻到进程结束（操作系统会回收），只释放 pipeline/context。
+    // 收尾耗时直接写日志：现场关闭慢时能看出卡在 pipeline_stop 还是 context。
+    emit info(QStringLiteral("[RealSense] 收尾 pipeline_stop=%1 ms context=%2 ms")
+                  .arg(stopMs).arg(ctxMs));
     emit stopped();
 }
 
@@ -705,20 +905,191 @@ QString RealSenseController::libraryPath()
     return path;
 }
 
+QStringList RealSenseController::supportedProfiles(QString *note)
+{
+    auto setNote = [note](const QString &t) {
+        if (note) {
+            *note = t;
+        }
+    };
+    QStringList out;
+    if (!sdkAvailable()) {
+        setNote(sdkStatusText());
+        return out;
+    }
+    RealSense::Api api;
+    std::string loadErr;
+    if (!api.load(QCoreApplication::applicationDirPath().toStdWString(), &loadErr)) {
+        setNote(QStringLiteral("SDK 加载失败：%1").arg(QString::fromStdString(loadErr)));
+        return out;
+    }
+    void *err = nullptr;
+    void *ctx = api.create_context(RealSense::kApiVersion, &err);
+    if (!ctx || err) {
+        setNote(QStringLiteral("打开 RealSense context 失败（设备被占用？）：%1")
+                    .arg(QString::fromStdString(api.message(err))));
+        api.clear(err);
+        api.unload();
+        return out;
+    }
+
+    void *list = api.query_devices(ctx, &err);
+    const int devCount = list ? api.get_device_count(list, &err) : 0;
+    api.clear(err);
+
+    QStringList colorKeys;  // 彩色能用 MJPEG/RGB8/BGR8 出流的档位
+    QStringList depthKeys;  // Z16 深度档位
+    if (devCount > 0) {
+        void *dev = api.create_device(list, 0, &err);
+        api.clear(err);
+        if (dev) {
+            void *sensors = api.query_sensors(dev, &err);
+            const int sensorCount = sensors ? api.get_sensors_count(sensors, &err) : 0;
+            api.clear(err);
+            for (int i = 0; i < sensorCount; ++i) {
+                void *sensor = api.create_sensor(sensors, i, &err);
+                api.clear(err);
+                if (!sensor) {
+                    continue;
+                }
+                void *plist = api.get_stream_profiles(sensor, &err);
+                api.clear(err);
+                const int pcount = plist ? api.get_stream_profiles_count(plist, &err) : 0;
+                api.clear(err);
+                for (int k = 0; k < pcount; ++k) {
+                    const void *p = api.get_stream_profile(plist, k, &err);
+                    api.clear(err);
+                    if (!p) {
+                        continue;
+                    }
+                    int stream = 0, format = 0, index = 0, uid = 0, fps = 0;
+                    api.get_stream_profile_data(p, &stream, &format, &index, &uid,
+                                                &fps, &err);
+                    api.clear(err);
+                    int w = 0, h = 0;
+                    api.get_video_stream_resolution(p, &w, &h, &err);
+                    api.clear(err);
+                    if (w <= 0 || h <= 0 || fps <= 0) {
+                        continue;
+                    }
+                    const QString key =
+                        QStringLiteral("%1x%2@%3").arg(w).arg(h).arg(fps);
+                    if (stream == RealSense::StreamColor
+                        && (format == RealSense::FormatMJPEG
+                            || format == RealSense::FormatRGB8
+                            || format == RealSense::FormatBGR8)) {
+                        if (!colorKeys.contains(key)) {
+                            colorKeys << key;
+                        }
+                    } else if (stream == RealSense::StreamDepth
+                               && format == RealSense::FormatZ16) {
+                        if (!depthKeys.contains(key)) {
+                            depthKeys << key;
+                        }
+                    }
+                }
+                if (plist) {
+                    api.delete_stream_profiles_list(plist);
+                }
+                api.delete_sensor(sensor);
+            }
+            if (sensors) {
+                api.delete_sensor_list(sensors);
+            }
+            api.delete_device(dev);
+        }
+    }
+    if (list) {
+        api.delete_device_list(list);
+    }
+    api.delete_context(ctx);
+    api.unload();
+
+    if (devCount <= 0) {
+        setNote(QStringLiteral("没有检测到 RealSense 设备"));
+        return out;
+    }
+    // 采集线程只开一组双流，所以彩色与深度必须在同分辨率同帧率上都存在
+    for (const QString &k : colorKeys) {
+        if (depthKeys.contains(k)) {
+            out << k;
+        }
+    }
+    auto parse = [](const QString &s, int *w, int *h, int *fps) {
+        const QStringList wh =
+            s.section(QLatin1Char('@'), 0, 0).split(QLatin1Char('x'));
+        *w = wh.value(0).toInt();
+        *h = wh.value(1).toInt();
+        *fps = s.section(QLatin1Char('@'), 1, 1).toInt();
+    };
+    std::sort(out.begin(), out.end(), [&parse](const QString &a, const QString &b) {
+        int aw = 0, ah = 0, af = 0, bw = 0, bh = 0, bf = 0;
+        parse(a, &aw, &ah, &af);
+        parse(b, &bw, &bh, &bf);
+        if (aw * ah != bw * bh) {
+            return aw * ah < bw * bh;
+        }
+        if (af != bf) {
+            return af < bf;
+        }
+        return a < b;
+    });
+    if (out.isEmpty()) {
+        setNote(QStringLiteral("设备没有彩色与深度同档位的组合"));
+    }
+    return out;
+}
+
 RealSenseController::RealSenseController(QObject *parent)
     : QObject(parent)
 {
     qRegisterMetaType<RealSenseFrame>("RealSenseFrame");
+    // 线程真正结束后再回收 worker 并通知界面。pipeline_stop 约 3 s，放在
+    // worker 线程里做；stop() 只负责发出停止请求，不阻塞主线程。
+    connect(&thread_, &QThread::finished, this, [this]() {
+        if (worker_) {
+            delete worker_;
+            worker_ = nullptr;
+        }
+        closing_ = false;
+        formatText_.clear();
+        deviceText_.clear();
+        emit stopped();
+    });
 }
 
 RealSenseController::~RealSenseController()
 {
+    // 本对象是窗口的 QObject 子对象，析构发生在 ~LiteMainWindow 之后：此时
+    // 窗口的派生部分已经销毁，stop() 里再 emit 直连槽会访问已析构成员。
+    disconnect(this, nullptr, nullptr, nullptr);
     stop();
+    // pipeline_stop 实测约 3.1 s；退出路径可以等它，避免强杀 SDK 线程。
+    QElapsedTimer dt;
+    dt.start();
+    const bool dtorDone = !thread_.isRunning() || thread_.wait(6000);
+    if (!dtorDone) {
+        // 驱动/DLL 卡死时的最后兜底：QThread 在运行状态下析构会 abort 整个
+        // 进程，比强制终止更糟。terminate 只在进程退出路径使用。
+        thread_.terminate();
+        thread_.wait(1000);
+    }
+    if (!thread_.isRunning()) {
+        delete worker_;
+        worker_ = nullptr;
+    }
 }
 
 bool RealSenseController::start(int width, int height, int fps)
 {
     stop();
+    // 上一轮线程若还在 pipeline_stop 收尾，绝不能在同一 QThread 上再
+    // moveToThread / 重建 worker：旧 worker 继续回调、新 worker 抢同一线程，
+    // 退出时 QThread 仍在运行会直接把进程 abort。
+    if (thread_.isRunning() || closing_) {
+        emit errorOccurred(QStringLiteral("相机正在关闭（SDK 收尾约 3 s），请稍后再打开"));
+        return false;
+    }
     if (!sdkAvailable()) {
         emit errorOccurred(sdkStatusText());
         return false;
@@ -729,7 +1100,8 @@ bool RealSenseController::start(int width, int height, int fps)
     stats_.emitted.store(0, std::memory_order_relaxed);
     stats_.staleDepth.store(0, std::memory_order_relaxed);
     lowBandwidth_ = false;
-    worker_ = new RealSenseWorker(&stopRequested_, &stats_);
+    calibrationJson_.clear();
+    worker_ = new RealSenseWorker(&stopRequested_, &stats_, &recordDepth_);
     worker_->moveToThread(&thread_);
 
     RealSenseWorker *w = worker_;
@@ -765,6 +1137,11 @@ bool RealSenseController::start(int width, int height, int fps)
                 lowBandwidth_ = text.contains(QStringLiteral("自动降速"));
                 emit formatChanged(text);
             });
+    connect(w, &RealSenseWorker::calibrationReady, this,
+            [this](const QString &json) {
+                calibrationJson_ = json;
+                emit calibrationReady(json);
+            });
     // SDK 加载失败 / 设备掉线时 run() 会提前返回；不 quit 的话线程会一直挂着
     // 空事件循环，isRunning() 也永远是 true。
     connect(w, &RealSenseWorker::stopped, &thread_, &QThread::quit);
@@ -773,43 +1150,37 @@ bool RealSenseController::start(int width, int height, int fps)
     // profileChanged 一到就覆盖。
     formatText_ = QStringLiteral("RealSense 双流 %1x%2@%3 + Z16 深度")
                       .arg(width).arg(height).arg(fps);
-    thread_.start(QThread::HighPriority);
+    // 相机线程只做 SDK 取帧 + 深度伪彩，不参与串口收包；降回普通优先级，
+    // 避免与华为/ TI 的高优先级收包线程抢 CPU 造成雷达端 CDC 丢包。
+    thread_.start(QThread::NormalPriority);
     return true;
 }
 
 void RealSenseController::stop()
 {
     if (!thread_.isRunning()) {
-        delete worker_;
-        worker_ = nullptr;
-        formatText_.clear();
-        deviceText_.clear();
+        // worker 由 finished 回调回收；这里不再手动删，避免和回调竞争。
+        if (!closing_ && !worker_) {
+            formatText_.clear();
+            deviceText_.clear();
+        }
         return;
     }
     stopRequested_.store(true, std::memory_order_relaxed);
-    // 必须先 quit 再 wait：run() 是跑在线程事件循环里的槽，quit 会在它这次
-    // 返回后结束事件循环；反过来会白等满 3 s。wait_for_frames 有 1 s 超时，
-    // 所以正常 1 s 内就能收干净。
+    closing_ = true;
     thread_.quit();
-    // 等待收紧到 600 ms：wait_for_frames 有 1 s 超时，但 stopRequested_ 一置位
-    // 轮询就会立刻醒来，正常几十毫秒退出。3 s 上限会让「关闭摄像头」在
-    // 驱动刚好卡在取帧时把 UI 线程拖住三秒。
-    if (!thread_.wait(600)) {
-        emit errorOccurred(QStringLiteral("RealSense 采集线程未在 600 ms 内退出"));
-        // 线程还在跑时不能删它的对象；宁可留一个待回收对象，也不能 UAF。
-        worker_ = nullptr;
-        formatText_.clear();
-        deviceText_.clear();
-        return;
+    // 给常见情况一个短等待，线程立刻退出时调用方无感；pipeline_stop 需要
+    // 约 3 s，就让它留在后台，finished 回调负责清理并发 stopped()。
+    const bool done = thread_.wait(400);
+    if (!done) {
+        emit info(QStringLiteral("[RealSense] 正在关闭相机（SDK 收尾约 3 s，界面可继续操作）"));
     }
-    // 线程已停，deleteLater 不会再被派发，直接删。
-    delete worker_;
-    worker_ = nullptr;
     formatText_.clear();
     deviceText_.clear();
 }
 
 bool RealSenseController::isRunning() const
 {
-    return thread_.isRunning();
+    // 关闭中不再算"在采集"：帧可能还会到，但上层已停止转发/落盘。
+    return thread_.isRunning() && !closing_;
 }

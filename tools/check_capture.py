@@ -9,15 +9,17 @@
 只读，不改任何文件。按 sync.csv 表头自动识别两种结构：
 
 【新结构（优先）】在线对齐后只写对齐帧，sync.csv 是唯一的时间记录：
-    video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw（按启用情况）
-    sync.csv   15 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
+    video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw / skyrely.dat（按启用情况）
+    sync.csv   17 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
                depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
-               infraredTsMs,infraredErrMs,maxAbsErrMs
+               infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
     目录里只有上述数据文件 + sync.csv，不再有 metadata.json / session.json /
-    ti_metadata.json 或任何 *_timestamps.csv（出现即 WARN）。
-    各数据文件帧数严格相等，第 i 帧 = sync.csv 第 i 行；未启用通道两列留空。
+    ti_metadata.json 或任何 *_timestamps.csv（出现即 WARN）；RealSense 采集会多
+    一个 camera_info.json（内参/外参/深度单位），有则校验内容完整。
+    各数据文件帧数 = sync.csv 该列非空的行数；锚（雷达）每行都有，其余各路缺帧
+    时该列留空、数据文件里少对应帧；未启用通道两列全程留空。
     检查项：无说明文件；表头/pairIdx/tsMs/offsetMs/*ErrMs/maxAbsErrMs 逐项回算；
-    未启用列同时留空；t0 由 tsMs - offsetMs 反推；各路帧数=行数、字节数从文件
+    通道列成对填写或留空；t0 由 tsMs - offsetMs 反推；各路帧数=该列有效行数、字节数从文件
     本身核对；AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样、红外原始动态照常检查。
 
 【旧结构（兼容）】四路各一个数据文件 + 一份自己的时间戳表：
@@ -68,14 +70,16 @@ CHIRP_TAIL = 4
 
 OK, WARN = "  ok  ", " WARN "
 
-# 新结构（在线对齐后只写对齐帧）：sync.csv 固定 15 列，一行 = 一个对齐单元
-SYNC_NEW_HEADER = [
+# 新结构（在线对齐后只写对齐帧）：sync.csv 当前 17 列，一行 = 一个对齐单元。
+# 15 列是加入 SkyRely 之前的历史结构（只有前五路），回放/检查仍要能读。
+SYNC_NEW_HEADER_17 = [
     "pairIdx", "refModality", "tsMs", "offsetMs",
     "videoTsMs", "videoErrMs", "depthTsMs", "depthErrMs",
     "huaweiTsMs", "huaweiErrMs", "tiTsMs", "tiErrMs",
-    "infraredTsMs", "infraredErrMs", "maxAbsErrMs",
+    "infraredTsMs", "infraredErrMs", "skyTsMs", "skyErrMs", "maxAbsErrMs",
 ]
-NEW_MODS = ("video", "depth", "huawei", "ti", "infrared")
+SYNC_NEW_HEADER_15 = [c for c in SYNC_NEW_HEADER_17 if c not in ("skyTsMs", "skyErrMs")]
+NEW_MODS = ("video", "depth", "huawei", "ti", "infrared", "sky")
 TS_TABLES = ("video_timestamps.csv", "depth_timestamps.csv",
              "huawei_timestamps.csv", "ti_timestamps.csv", "infrared_timestamps.csv")
 
@@ -542,15 +546,38 @@ def check_new(report, dirpath):
            "只有数据文件 + sync.csv（无 metadata/session/ti_metadata/时间戳表）"
            if not extra else f"出现说明文件：{', '.join(extra)}（应删除）")
 
+    # 相机标定（只有 RealSense 采集才写）：内参/深度单位/外参必须齐全。
+    # 姿态估计、点云反投影都要用；没有这个文件时不做要求（UVC 采集没有）。
+    cal_path = os.path.join(dirpath, "camera_info.json")
+    if os.path.isfile(cal_path):
+        try:
+            with open(cal_path, encoding="utf-8") as f:
+                cal = json.load(f)
+            ci = cal["color"]["intrinsics"]
+            di = cal["depth"]["intrinsics"]
+            good = (float(ci.get("fx", 0)) > 0 and float(di.get("fy", 0)) > 0
+                    and float(cal["depth"].get("depthScaleMPerUnit", 0)) > 0
+                    and bool(cal.get("extrinsics")))
+            report(OK if good else WARN,
+                   "camera_info.json：彩色 fx=%.1f fy=%.1f | 深度 fx=%.1f fy=%.1f | "
+                   "深度单位 %s m | 外参%s"
+                   % (ci.get("fx", 0), ci.get("fy", 0), di.get("fx", 0), di.get("fy", 0),
+                      cal["depth"].get("depthScaleMPerUnit"),
+                      "齐" if cal.get("extrinsics") else "缺"))
+        except (OSError, KeyError, ValueError, TypeError) as e:
+            report(WARN, f"camera_info.json 解析失败：{e}")
+
     # 2. sync.csv 表头与逐项回算
     print("\n-- sync.csv（对齐单元表，新结构）--")
     with open(os.path.join(dirpath, "sync.csv"), encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, [])
         raw_rows = list(reader)
-    report(OK if header == SYNC_NEW_HEADER else WARN,
-           "表头为固定 15 列（pairIdx..maxAbsErrMs）" if header == SYNC_NEW_HEADER
-           else f"表头不符：期望 {SYNC_NEW_HEADER}，实际 {header}")
+    header_ok = header in (SYNC_NEW_HEADER_17, SYNC_NEW_HEADER_15)
+    report(OK if header_ok else WARN,
+           f"表头为已知的新结构（{len(header)} 列，pairIdx..maxAbsErrMs）" if header_ok
+           else f"表头不符：期望 {SYNC_NEW_HEADER_17}，实际 {header}")
+    mods = tuple(m for m in NEW_MODS if m + "TsMs" in header)
     rows = [dict(zip(header, r)) for r in raw_rows if any(x.strip() for x in r)]
     if not rows:
         report(WARN, "sync.csv 只有表头")
@@ -565,7 +592,7 @@ def check_new(report, dirpath):
            f"t0Ms 有效且各行一致（={t0}，由 tsMs - offsetMs 反推）")
 
     # 启用通道：*TsMs 列任意一行非空即视为启用
-    enabled = [m for m in NEW_MODS
+    enabled = [m for m in mods
                if any(r.get(m + "TsMs", "").strip() for r in rows)]
     print(f"  启用通道（按 sync.csv 列）：{', '.join(enabled) if enabled else '无'}")
 
@@ -579,30 +606,43 @@ def check_new(report, dirpath):
     report(OK if all(intv(r.get("offsetMs")) == intv(r.get("tsMs")) - t0 for r in rows) else WARN,
            "offsetMs = tsMs - t0 逐行回算")
 
-    err_ok = max_ok = empty_ok = ref_ok = True
+    err_ok = max_ok = blank_ok = ref_ok = True
+    present = {m: 0 for m in mods}   # 各通道实际存了几帧（= 该列非空的行数）
     for r in rows:
         ts = intv(r.get("tsMs"))
+        refname = r.get("refModality")
         errs = []
-        for m in NEW_MODS:
+        for m in mods:
             tv = r.get(m + "TsMs", "").strip()
             ev = r.get(m + "ErrMs", "").strip()
-            if m in enabled:
-                if not tv or not ev:
-                    empty_ok = False
-                    continue
-                e = intv(ev)
-                if e != intv(tv) - ts:
-                    err_ok = False
-                if r.get("refModality") == m and (e != 0 or intv(tv) != ts):
-                    ref_ok = False
-                errs.append(abs(e))
-            elif tv or ev:
-                empty_ok = False
+            if m not in enabled:
+                if tv or ev:
+                    blank_ok = False
+                continue
+            if not tv and not ev:
+                # 该组这一路缺帧（断流/没配上）：列留空，数据文件里也没有这一帧。
+                # 锚那一路必须有帧（雷达完整性优先），缺了才是问题。
+                if m == refname:
+                    blank_ok = False
+                continue
+            if not tv or not ev:
+                blank_ok = False      # 两列必须成对出现
+                continue
+            present[m] += 1
+            e = intv(ev)
+            if e != intv(tv) - ts:
+                err_ok = False
+            if m == refname and (e != 0 or intv(tv) != ts):
+                ref_ok = False
+            errs.append(abs(e))
         if errs and intv(r.get("maxAbsErrMs")) != max(errs):
             max_ok = False
-    report(OK if empty_ok else WARN, "启用列逐行填写、未启用列 *TsMs/*ErrMs 同时留空")
+    counts_txt = " ".join(f"{m}={present[m]}" for m in enabled)
+    print(f"  各通道落盘帧数：{counts_txt}（缺帧的组该列留空）")
+    report(OK if blank_ok else WARN,
+           "启用列 *TsMs/*ErrMs 成对填写或同时留空，锚那一路每行都有")
     report(OK if err_ok else WARN, "*ErrMs = *TsMs - tsMs 逐行回算")
-    report(OK if max_ok else WARN, "maxAbsErrMs = 各启用通道 |ErrMs| 的最大值")
+    report(OK if max_ok else WARN, "maxAbsErrMs = 各已填通道 |ErrMs| 的最大值")
     report(OK if ref_ok else WARN, "refModality 那一路 *TsMs = tsMs、*ErrMs = 0")
     refs = {r.get("refModality") for r in rows}
     report(OK if refs and refs <= set(enabled) else WARN,
@@ -624,7 +664,10 @@ def check_new(report, dirpath):
                   f"{1e6/usec:.3f} fps | 时长 {frames*usec/1e6:.3f} s")
             report(OK if frames == avi.get("total") == avi.get("idx1") else WARN,
                    "AVI 帧块数 = avih 声明 = idx1 条目")
-            report(OK if frames == n else WARN, "video.avi 帧数 = sync 行数")
+            nv = present.get("video", 0)
+            report(OK if frames == nv else WARN,
+                   f"video.avi 帧数 {frames} = sync 有效 video 行 {nv}" if frames == nv
+                   else f"video.avi 帧数 {frames} ≠ sync 有效 video 行 {nv}（有缺帧未留空？）")
 
     if "depth" in enabled:
         raw_path = pick(dirpath, "depth.raw", "depth_u16.raw")
@@ -632,14 +675,18 @@ def check_new(report, dirpath):
         w = intv((avi or {}).get("w"))
         h = intv((avi or {}).get("h"))
         fb = w * h * 2
+        nd = present.get("depth", 0)
         if not raw_path or fb <= 0:
             report(WARN, "depth 已启用但缺少 depth.raw 或 video.avi 无法确定宽高")
         else:
             size = os.path.getsize(raw_path)
             print(f"  depth.raw: {w}x{h} {size} B（每帧 {fb} B）")
-            report(OK if size == n * fb else WARN, "depth.raw 字节数 = sync 行数 × 宽×高×2")
+            report(OK if size == nd * fb else WARN,
+                   f"depth.raw 字节数 = sync 有效 depth 行 {nd} × 宽×高×2"
+                   if size == nd * fb
+                   else f"depth.raw {size} B ≠ 有效 depth 行 {nd} × 每帧 {fb} B")
             with open(raw_path, "rb") as f:
-                mid = (n // 2) * fb + (h // 2) * w * 2
+                mid = (nd // 2) * fb + (h // 2) * w * 2
                 f.seek(mid)
                 sample = f.read(min(w * 2, 4096))
             vals = struct.unpack_from("<%dH" % (len(sample) // 2), sample)
@@ -648,49 +695,55 @@ def check_new(report, dirpath):
 
     if "huawei" in enabled:
         dat = pick(dirpath, "huawei.dat", "raw_serial.dat")
+        nh = present.get("huawei", 0)
         if not dat:
             report(WARN, "huawei 已启用但缺少 huawei.dat")
         else:
             raw = scan_raw(dat)
             complete = len(raw["complete"])
-            partial = [g for g in raw["groups"] if g[1] != CHIRP_PER_FRAME]
+            partial = [g for g in raw["groups"]
+               if g[1] != CHIRP_PER_FRAME]
             print(f"  huawei.dat: {raw['bytes']} B | ICLH 包 {raw['bags']} | "
                   f"完整帧 {complete} | 前导 {raw['head_bytes']} B / 尾 {raw['tail_bytes']} B")
             report(OK if raw["bad_tail"] == 0 else WARN,
                    "ICLT 包尾校验全部通过" if raw["bad_tail"] == 0
                    else f"ICLT 包尾校验失败 {raw['bad_tail']} 次")
             report(OK if not partial else WARN,
-                   "无残帧（每个 frameNum 组 3072 chirp）" if not partial
+                   "无残帧（每个 frameNum 组 = 完整帧 chirp 数）" if not partial
                    else f"含 {len(partial)} 个残帧")
             report(OK if raw["head_bytes"] == 0 and raw["tail_bytes"] == 0 else WARN,
                    "帧首/帧尾无游离字节")
-            report(OK if complete == n else WARN,
-                   f"huawei.dat 完整帧数 {complete} = sync 行数 {n}")
-            report(OK if raw["bytes"] % n == 0 else WARN,
+            report(OK if complete == nh else WARN,
+                   f"huawei.dat 完整帧数 {complete} = sync 有效 huawei 行 {nh}"
+                   if complete == nh
+                   else f"huawei.dat 完整帧数 {complete} ≠ sync 有效 huawei 行 {nh}")
+            report(OK if nh > 0 and raw["bytes"] % nh == 0 else WARN,
                    "huawei.dat 字节数能被帧数整除（定长帧）")
 
     if "ti" in enabled:
         binp = pick(dirpath, "ti.bin")
+        nt = present.get("ti", 0)
         if not binp:
             report(WARN, "ti 已启用但缺少 ti.bin")
         else:
             size = os.path.getsize(binp)
-            fb = size // n if n else 0
-            print(f"  ti.bin: {size} B（{n} 帧，每帧 {fb} B）")
-            report(OK if fb > 0 and size == n * fb else WARN,
-                   "ti.bin 字节数 = sync 行数 × 每帧字节（定长帧）")
+            fb = size // nt if nt else 0
+            print(f"  ti.bin: {size} B（有效 ti 行 {nt}，每帧 {fb} B）")
+            report(OK if fb > 0 and size == nt * fb else WARN,
+                   f"ti.bin 字节数 = sync 有效 ti 行 {nt} × 每帧字节（定长帧）")
 
     if "infrared" in enabled:
         ir = pick(dirpath, "infrared.raw")
         fb = 256 * 192 * 2   # 98304 B/帧，int16 小端 256×192
+        ni = present.get("infrared", 0)
         if not ir:
             report(WARN, "infrared 已启用但缺少 infrared.raw")
         else:
             size = os.path.getsize(ir)
             frames = size // fb if fb else 0
             print(f"  infrared.raw: {size} B（{frames} 帧，每帧 {fb} B）")
-            report(OK if fb > 0 and size == n * fb else WARN,
-                   "infrared.raw 字节数 = sync 行数 × 98304（定长帧）")
+            report(OK if fb > 0 and size == ni * fb else WARN,
+                   f"infrared.raw 字节数 = sync 有效 infrared 行 {ni} × 98304（定长帧）")
             with open(ir, "rb") as f:
                 first = f.read(fb)
             if len(first) == fb:
@@ -699,6 +752,41 @@ def check_new(report, dirpath):
                 dyn = max(vals) - min(vals)
                 report(OK if dyn > 20 else WARN,
                        f"红外原始值有动态（首帧 max-min={dyn} counts，非全平）")
+
+    if "sky" in enabled:
+        sk = pick(dirpath, "skyrely.dat")
+        ns = present.get("sky", 0)
+        if not sk:
+            report(WARN, "sky 已启用但缺少 skyrely.dat")
+        else:
+            data = open(sk, "rb").read()
+            pos = 0
+            recs = 0
+            max_pts = 0
+            bad = 0
+            while pos + 16 <= len(data):
+                if data[pos:pos + 4] != b"SKYR":
+                    bad += 1
+                    break
+                ln, rres, vres = struct.unpack_from("<Iff", data, pos + 4)
+                raw = data[pos + 16:pos + 16 + ln]
+                if len(raw) != ln or ln < 6 or raw[:2] != b"\x55\xaa":
+                    bad += 1
+                    break
+                flen = struct.unpack_from("<I", raw, 2)[0]
+                ntlv, typ, cnt = struct.unpack_from("<BBH", raw, 8)
+                if flen != ln - 6 or ntlv != 1 or typ != 1 or flen != 6 + cnt * 9:
+                    bad += 1
+                max_pts = max(max_pts, cnt)
+                recs += 1
+                pos += 16 + ln
+            print(f"  skyrely.dat: {len(data)} B | SKYR 记录 {recs} | 单帧最多 {max_pts} 点")
+            report(OK if pos == len(data) and bad == 0 else WARN,
+                   "SKYR 记录头/设备帧长全部自洽（无残尾）")
+            report(OK if recs == ns else WARN,
+                   f"skyrely.dat 记录数 {recs} = sync 有效 sky 行 {ns}"
+                   if recs == ns
+                   else f"skyrely.dat 记录数 {recs} ≠ sync 有效 sky 行 {ns}")
 
 
 def check(dirpath):
@@ -894,7 +982,8 @@ def check(dirpath):
           f"包头前导 {raw['head_bytes']} B / 尾部残余 {raw['tail_bytes']} B")
     report(OK if raw["bad_tail"] == 0 else WARN,
            "无包尾校验失败" if raw["bad_tail"] == 0 else f"包尾校验失败 {raw['bad_tail']} 次")
-    partial = [g for g in raw["groups"] if g[1] != CHIRP_PER_FRAME]
+    partial = [g for g in raw["groups"]
+               if g[1] != CHIRP_PER_FRAME]
     print(f"  帧组 {len(raw['groups'])} 个（完整 {len(raw['complete'])}，"
           f"首尾半帧 {[(g[0], g[1]) for g in partial]}）")
     report(OK if not partial else WARN,

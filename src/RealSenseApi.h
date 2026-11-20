@@ -75,6 +75,26 @@ enum CameraInfo : int
 inline constexpr int kApiVersion = 25901; // 2.59.1
 inline constexpr double kDefaultDepthScale = 0.001; // m / 1 LSB（D4xx 出厂默认）
 
+// rs2_video_stream_profile / rs2_extrinsics 的纯 C 布局。字段顺序来自
+// rs_types.h（int/float 均 4 字节，MSVC 与 GCC 布局一致）。
+struct Intrinsics
+{
+    int width = 0;
+    int height = 0;
+    float ppx = 0.0f;
+    float ppy = 0.0f;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    int model = 0;   // rs2_distortion：0 none … 5 brown_conrady_k6
+    float coeffs[5] = {};
+};
+
+struct Extrinsics
+{
+    float rotation[9] = {};     // 行主序旋转矩阵
+    float translation[3] = {};  // 米
+};
+
 // ---------------------------------------------------------------------------
 // 动态库搜索顺序。appDir 传 QCoreApplication::applicationDirPath()（发布包里
 // 是 bin/），这样随包附带的 DLL 优先于机器上装的 SDK。
@@ -172,6 +192,10 @@ struct Api
     RS2_DECL(void,                 delete_pipeline, void *);
     RS2_DECL(void *,               pipeline_start_with_config, void *, void *, void **);
     RS2_DECL(void *,               pipeline_profile_get_device, void *, void **);
+    // pipeline 实际协商到的流 profile 列表（取内参/外参用）
+    RS2_DECL(void *,               pipeline_profile_get_streams, void *, void **);
+    RS2_DECL(void,                 get_video_stream_intrinsics, const void *, Intrinsics *, void **);
+    RS2_DECL(void,                 get_extrinsics, const void *, const void *, Extrinsics *, void **);
     RS2_DECL(void,                 delete_pipeline_profile, void *);
     RS2_DECL(void,                 pipeline_stop, void *, void **);
     RS2_DECL(void *,               pipeline_wait_for_frames, void *, unsigned int, void **);
@@ -256,6 +280,9 @@ struct Api
         RS2_SYM(delete_pipeline)
         RS2_SYM(pipeline_start_with_config)
         RS2_SYM(pipeline_profile_get_device)
+        RS2_SYM(pipeline_profile_get_streams)
+        RS2_SYM(get_video_stream_intrinsics)
+        RS2_SYM(get_extrinsics)
         RS2_SYM(delete_pipeline_profile)
         RS2_SYM(pipeline_stop)
         RS2_SYM(pipeline_wait_for_frames)

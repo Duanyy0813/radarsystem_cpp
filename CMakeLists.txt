@@ -85,6 +85,8 @@ add_executable(RadarSystemLite
     src_lite/CaptureReplay.cpp
     src_lite/Iwr6843RdWorker.h
     src_lite/Iwr6843RdWorker.cpp
+    src_lite/SkyRelyRadar.h
+    src_lite/SkyRelyRadar.cpp
     src/SerialManager.h
     src/DataArrival.h
     src/SerialManager.cpp

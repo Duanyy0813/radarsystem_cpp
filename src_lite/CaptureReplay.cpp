@@ -2,6 +2,7 @@
 
 #include "IrCameraController.h"
 #include "RealSenseController.h"   // colorizeDepthPreview：与实时预览同一伪彩实现
+#include "SkyRelyRadar.h"          // 点云解析与渲染：与实时链路共用
 
 #include <QDir>
 #include <QFile>
@@ -33,6 +34,20 @@ QString cell(const QStringList &row, int col)
     return (col >= 0 && col < row.size()) ? row.at(col).trimmed() : QString();
 }
 
+quint32 leU32(const char *p)
+{
+    return quint32(quint8(p[0])) | (quint32(quint8(p[1])) << 8)
+           | (quint32(quint8(p[2])) << 16) | (quint32(quint8(p[3])) << 24);
+}
+
+float leF32(const char *p)
+{
+    const quint32 bits = leU32(p);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 } // namespace
 
 CaptureReplay::CaptureReplay(QObject *parent) : QObject(parent)
@@ -53,8 +68,13 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
     stop();
     summary_ = Summary();
     offsetsMs_.clear();
+    presentMask_.clear();
     aviOffsets_.clear();
     aviSizes_.clear();
+    skyOffsets_.clear();
+    skySizes_.clear();
+    skyRangeRes_.clear();
+    skyVelRes_.clear();
     resetCounters();
 
     const QDir dir(dirPath);
@@ -79,6 +99,7 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
         {&summary_.video,    "video.avi",     "camera.avi"},
         {&summary_.depth,    "depth.raw",     "depth_u16.raw"},
         {&summary_.infrared, "infrared.raw",  nullptr},
+        {&summary_.sky,      "skyrely.dat",   nullptr},
     };
     for (const FileSpec &spec : specs) {
         QString path = dir.filePath(QString::fromLatin1(spec.name));
@@ -95,9 +116,10 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
         return false;
     }
 
-    // 逐路核对定长帧，不对的通道直接停用（日志里会给原因），不让坏数据污染显示
-    const qint64 n = summary_.frames;
-    auto checkFixed = [&](Channel &ch, qint64 expected, const char *name) -> bool {
+    // 逐路核对定长帧，不对的通道直接停用（日志里会给原因），不让坏数据污染显示。
+    // 期望帧数 = sync.csv 里该列非空的行数（该路缺帧的那些行没有对应数据帧）。
+    auto checkFixed = [&](int bit, Channel &ch, qint64 frameBytes,
+                          const char *name) -> bool {
         if (!ch.enabled) {
             return false;
         }
@@ -109,22 +131,28 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
         }
         const qint64 bytes = f.size();
         f.close();
-        if (expected > 0) {
-            if (bytes != n * expected) {
+        const qint64 count = storedFrames(bit);
+        if (count <= 0) {
+            ch.enabled = false;
+            summary_.notes << QStringLiteral("%1: sync.csv 没有任何有效帧").arg(QLatin1String(name));
+            return false;
+        }
+        if (frameBytes > 0) {
+            if (bytes != count * frameBytes) {
                 ch.enabled = false;
                 summary_.notes << QStringLiteral("%1: 文件 %2 B ≠ 帧数 %3 × 每帧 %4")
-                                   .arg(QLatin1String(name)).arg(bytes).arg(n).arg(expected);
+                                   .arg(QLatin1String(name)).arg(bytes).arg(count).arg(frameBytes);
                 return false;
             }
-            ch.frameBytes = expected;
+            ch.frameBytes = frameBytes;
         } else {
-            if (bytes <= 0 || bytes % n != 0) {
+            if (bytes <= 0 || bytes % count != 0) {
                 ch.enabled = false;
                 summary_.notes << QStringLiteral("%1: 文件 %2 B 不能按 %3 帧整除")
-                                   .arg(QLatin1String(name)).arg(bytes).arg(n);
+                                   .arg(QLatin1String(name)).arg(bytes).arg(count);
                 return false;
             }
-            ch.frameBytes = bytes / n;
+            ch.frameBytes = bytes / count;
         }
         return true;
     };
@@ -135,23 +163,23 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
         summary_.notes << QStringLiteral("video: AVI 索引失败：%1")
                            .arg(error ? *error : QStringLiteral("未知原因"));
     }
-    if (summary_.video.enabled && aviOffsets_.size() != n) {
+    if (summary_.video.enabled && aviOffsets_.size() != storedFrames(0)) {
         if (error) {
-            *error = QStringLiteral("video.avi 帧数（%1）与 sync.csv 行数（%2）不符")
-                         .arg(aviOffsets_.size()).arg(n);
+            *error = QStringLiteral("video.avi 帧数（%1）与 sync.csv 有效 video 行数（%2）不符")
+                         .arg(aviOffsets_.size()).arg(storedFrames(0));
         }
-        summary_.notes << QStringLiteral("video: AVI 帧数 %1 ≠ sync 行数 %2")
-                           .arg(aviOffsets_.size()).arg(n);
+        summary_.notes << QStringLiteral("video: AVI 帧数 %1 ≠ sync 有效行 %2")
+                           .arg(aviOffsets_.size()).arg(storedFrames(0));
         summary_.video.enabled = false;
     }
 
-    if (checkFixed(summary_.huawei, 0, "huawei")) {
+    if (checkFixed(2, summary_.huawei, 0, "huawei")) {
         huaweiFile_.setFileName(summary_.huawei.file);
         if (!huaweiFile_.open(QIODevice::ReadOnly)) {
             summary_.huawei.enabled = false;
         }
     }
-    if (checkFixed(summary_.ti, 0, "ti")) {
+    if (checkFixed(3, summary_.ti, 0, "ti")) {
         tiFile_.setFileName(summary_.ti.file);
         if (!tiFile_.open(QIODevice::ReadOnly)) {
             summary_.ti.enabled = false;
@@ -159,7 +187,7 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
     }
     if (summary_.depth.enabled && summary_.video.enabled) {
         const qint64 fb = qint64(summary_.videoWidth) * summary_.videoHeight * 2;
-        if (fb > 0 && checkFixed(summary_.depth, fb, "depth")) {
+        if (fb > 0 && checkFixed(1, summary_.depth, fb, "depth")) {
             depthFile_.setFileName(summary_.depth.file);
             if (!depthFile_.open(QIODevice::ReadOnly)) {
                 summary_.depth.enabled = false;
@@ -172,10 +200,20 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
         summary_.depth.enabled = false;
         summary_.notes << QStringLiteral("depth: 没有可用的 video.avi 无法确定 Z16 宽高");
     }
-    if (checkFixed(summary_.infrared, 256 * 192 * 2, "infrared")) {
+    if (checkFixed(4, summary_.infrared, 256 * 192 * 2, "infrared")) {
         infraredFile_.setFileName(summary_.infrared.file);
         if (!infraredFile_.open(QIODevice::ReadOnly)) {
             summary_.infrared.enabled = false;
+        }
+    }
+    if (summary_.sky.enabled) {
+        if (indexSky(error)) {
+            skyFile_.setFileName(summary_.sky.file);
+            if (!skyFile_.open(QIODevice::ReadOnly)) {
+                summary_.sky.enabled = false;
+            }
+        } else {
+            summary_.sky.enabled = false;
         }
     }
     if (summary_.video.enabled) {
@@ -186,9 +224,9 @@ bool CaptureReplay::load(const QString &dirPath, QString *error)
     }
 
     const Channel *all[] = {&summary_.video, &summary_.depth, &summary_.huawei,
-                            &summary_.ti, &summary_.infrared};
-    const char *names[] = {"video", "depth", "huawei", "ti", "infrared"};
-    for (int i = 0; i < 5; ++i) {
+                            &summary_.ti, &summary_.infrared, &summary_.sky};
+    const char *names[] = {"video", "depth", "huawei", "ti", "infrared", "sky"};
+    for (int i = 0; i < 6; ++i) {
         if (!all[i]->enabled) {
             summary_.disabled << QString::fromLatin1(names[i]);
         }
@@ -245,10 +283,11 @@ bool CaptureReplay::readSync(QString *error)
         {&summary_.huawei,   columnIndex(header, QStringLiteral("huaweiTsMs"))},
         {&summary_.ti,       columnIndex(header, QStringLiteral("tiTsMs"))},
         {&summary_.infrared, columnIndex(header, QStringLiteral("infraredTsMs"))},
+        {&summary_.sky,      columnIndex(header, QStringLiteral("skyTsMs"))},
     };
 
     QVector<qint64> rawOff;
-    QVector<bool> seen(5, false);
+    QVector<bool> seen(6, false);
     qint64 firstTs = 0, firstOff = 0;
     bool first = true;
     while (!in.atEnd()) {
@@ -273,12 +312,16 @@ bool CaptureReplay::readSync(QString *error)
             first = false;
         }
         rawOff << off;
-        // 列里出现时间戳才算这一路启用；文件在 load() 里再逐路核对
-        for (int i = 0; i < 5; ++i) {
+        // 列里有时间戳才算这一路在这一组有帧；文件在 load() 里再逐路核对。
+        // mask 决定该行要不要给这一路投帧（缺帧的组该列留空）。
+        quint8 mask = 0;
+        for (int i = 0; i < 6; ++i) {
             if (cols[i].index >= 0 && !cell(row, cols[i].index).isEmpty()) {
+                mask = quint8(mask | (1 << i));
                 seen[i] = true;
             }
         }
+        presentMask_ << mask;
     }
     if (rawOff.isEmpty()) {
         if (error) {
@@ -287,10 +330,10 @@ bool CaptureReplay::readSync(QString *error)
         return false;
     }
     summary_.frames = rawOff.size();
-    Channel *chs[5] = {&summary_.video, &summary_.depth, &summary_.huawei,
-                       &summary_.ti, &summary_.infrared};
-    const char *names[5] = {"video", "depth", "huawei", "ti", "infrared"};
-    for (int i = 0; i < 5; ++i) {
+    Channel *chs[6] = {&summary_.video, &summary_.depth, &summary_.huawei,
+                       &summary_.ti, &summary_.infrared, &summary_.sky};
+    const char *names[6] = {"video", "depth", "huawei", "ti", "infrared", "sky"};
+    for (int i = 0; i < 6; ++i) {
         if (!seen[i]) {
             chs[i]->enabled = false;
             chs[i]->file.clear();
@@ -371,6 +414,58 @@ bool CaptureReplay::indexAvi(QString *error)
     return true;
 }
 
+bool CaptureReplay::indexSky(QString *error)
+{
+    QFile f(summary_.sky.file);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = f.errorString();
+        }
+        summary_.notes << QStringLiteral("sky: 文件打不开");
+        return false;
+    }
+    const QByteArray data = f.readAll();
+    f.close();
+
+    qint64 pos = 0;
+    while (pos + 16 <= data.size()) {
+        if (std::memcmp(data.constData() + pos, "SKYR", 4) != 0) {
+            const qint64 next = data.indexOf("SKYR", int(pos + 1));
+            if (next < 0) {
+                break;
+            }
+            pos = next;
+            continue;
+        }
+        const quint32 len = leU32(data.constData() + pos + 4);
+        if (len < 12 || len > 65536 || pos + 16 + qint64(len) > data.size()) {
+            const qint64 next = data.indexOf("SKYR", int(pos + 1));
+            if (next < 0) {
+                break;
+            }
+            pos = next;
+            continue;
+        }
+        skyOffsets_ << (pos + 16);
+        skySizes_ << int(len);
+        skyRangeRes_ << leF32(data.constData() + pos + 8);
+        skyVelRes_ << leF32(data.constData() + pos + 12);
+        pos += 16 + qint64(len);
+    }
+
+    if (skyOffsets_.isEmpty()) {
+        summary_.notes << QStringLiteral("sky: skyrely.dat 里没有 SKYR 记录");
+        return false;
+    }
+    if (skyOffsets_.size() != storedFrames(5)) {
+        summary_.notes << QStringLiteral("sky: 记录数 %1 ≠ sync 有效 sky 行数 %2")
+                              .arg(skyOffsets_.size()).arg(storedFrames(5));
+        return false;
+    }
+    summary_.sky.frameBytes = 0; // 变长记录，按索引取
+    return true;
+}
+
 QByteArray CaptureReplay::readAt(QFile &file, qint64 offset, qint64 size)
 {
     if (offset < 0 || size <= 0 || !file.isOpen()) {
@@ -399,32 +494,37 @@ QImage CaptureReplay::renderDepth(const QByteArray &z16) const
 void CaptureReplay::deliverOne(int index, qint64 tsMs)
 {
     const qint64 ts = tsMs;
-    if (summary_.huawei.enabled && index < summary_.frames) {
-        const QByteArray bytes = readAt(huaweiFile_, index * summary_.huawei.frameBytes,
+    const quint8 mask = presentMask_.value(index, 0);
+    // 该路在这一组没有对齐帧（sync 列为空）：不投，也不推进它的游标
+    if (summary_.huawei.enabled && (mask & 0x04)) {
+        const QByteArray bytes = readAt(huaweiFile_, qint64(cursor_[2]++) * summary_.huawei.frameBytes,
                                         summary_.huawei.frameBytes);
         if (!bytes.isEmpty()) {
             ++delivered_[0];
             emit huaweiFrame(bytes, ts);
         }
     }
-    if (summary_.ti.enabled && index < summary_.frames) {
-        const QByteArray adc = readAt(tiFile_, index * summary_.ti.frameBytes,
+    if (summary_.ti.enabled && (mask & 0x08)) {
+        const QByteArray adc = readAt(tiFile_, qint64(cursor_[3]++) * summary_.ti.frameBytes,
                                       summary_.ti.frameBytes);
         if (!adc.isEmpty()) {
             ++delivered_[1];
             emit tiFrame(adc, ts);
         }
     }
-    if (summary_.video.enabled && index < aviOffsets_.size()) {
-        const QByteArray jpg = readAt(aviFile_, aviOffsets_[index], aviSizes_[index]);
-        const QImage img = QImage::fromData(jpg, "JPG");
-        if (!img.isNull()) {
-            ++delivered_[2];
-            emit videoFrame(img, ts);
+    if (summary_.video.enabled && (mask & 0x01)) {
+        const int k = cursor_[0]++;
+        if (k < aviOffsets_.size()) {
+            const QByteArray jpg = readAt(aviFile_, aviOffsets_[k], aviSizes_[k]);
+            const QImage img = QImage::fromData(jpg, "JPG");
+            if (!img.isNull()) {
+                ++delivered_[2];
+                emit videoFrame(img, ts);
+            }
         }
     }
-    if (summary_.depth.enabled && index < summary_.frames) {
-        const QByteArray z16 = readAt(depthFile_, index * summary_.depth.frameBytes,
+    if (summary_.depth.enabled && (mask & 0x02)) {
+        const QByteArray z16 = readAt(depthFile_, qint64(cursor_[1]++) * summary_.depth.frameBytes,
                                       summary_.depth.frameBytes);
         const QImage img = renderDepth(z16);
         if (!img.isNull()) {
@@ -432,12 +532,26 @@ void CaptureReplay::deliverOne(int index, qint64 tsMs)
             emit depthFrame(img, ts);
         }
     }
-    if (summary_.infrared.enabled && index < summary_.frames) {
-        const QByteArray raw = readAt(infraredFile_, index * summary_.infrared.frameBytes,
+    if (summary_.infrared.enabled && (mask & 0x10)) {
+        const QByteArray raw = readAt(infraredFile_,
+                                      qint64(cursor_[4]++) * summary_.infrared.frameBytes,
                                       summary_.infrared.frameBytes);
         if (raw.size() == int(summary_.infrared.frameBytes)) {
             ++delivered_[4];
             emit infraredFrame(IrCameraController::renderRaw(raw, 256, 192, 1), ts);
+        }
+    }
+    if (summary_.sky.enabled && (mask & 0x20)) {
+        const int k = cursor_[5]++;
+        if (k < skyOffsets_.size()) {
+            const QByteArray raw = readAt(skyFile_, skyOffsets_.at(k), skySizes_.at(k));
+            SkyRelyFrame frame;
+            if (SkyRelyParser::parseFrame(raw, skyRangeRes_.at(k), skyVelRes_.at(k),
+                                          &frame)) {
+                frame.tsMs = ts;
+                ++delivered_[5];
+                emit skyFrame(frame, ts);
+            }
         }
     }
     emit progress(index + 1, summary_.frames);
@@ -493,9 +607,25 @@ void CaptureReplay::stop()
     }
 }
 
+qint64 CaptureReplay::storedFrames(int channel) const
+{
+    if (channel < 0 || channel >= 6) {
+        return 0;
+    }
+    const quint8 bit = quint8(1 << channel);
+    qint64 n = 0;
+    for (quint8 m : presentMask_) {
+        if (m & bit) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 void CaptureReplay::resetCounters()
 {
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         delivered_[i] = 0;
+        cursor_[i] = 0;
     }
 }

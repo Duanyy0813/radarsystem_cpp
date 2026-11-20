@@ -14,6 +14,7 @@
 #include "RadarParser.h"
 #include "RealSenseController.h"
 #include "SerialManager.h"
+#include "SkyRelyRadar.h"
 
 class CameraSyncController;
 class CountdownAnnouncer;
@@ -30,6 +31,7 @@ class QPushButton;
 class QSpinBox;
 class QTextEdit;
 class QImage;
+class LiveView;
 
 // 精简版主窗口：只做「配置雷达 → 收数据 → 出 RD 谱 → 采视频和原始数据」。
 //
@@ -100,14 +102,21 @@ public:
     // 用来验证"界面卡顿不影响三路采集"——TI 那一路的帧间隔应当纹丝不动。
     void startSessionSelfTest(int seconds, int stallMs = 0);
     // 红外单路自测（--ir-selftest <秒>）：需要 Mars 真机，开流出帧后录 infrared.raw，
-    // 核对字节数/帧数与 sync.csv 15 列表头，然后退出。
+    // 核对字节数/帧数与 sync.csv 17 列表头，然后退出。
     void startInfraredSelfTest(int seconds);
     // 红外重复开关自测（--ir-reopen-selftest <秒>）：同一进程内 开->关->开，
     // 验证长驻会话方案下第二次开启能恢复出图、关闭期间不再转发帧。
     void startInfraredReopenSelfTest(int seconds);
+    // SkyRely 单路自测（--sky-selftest <秒> [COMx]）：真机开点云 -> 只保存点云
+    // 采一段 -> 核对 skyrely.dat 记录数、sync.csv 17 列表头与 sky 两列。
+    void startSkyRelySelfTest(int seconds, const QString &portName = QString());
     // 采集文件夹回放自测（--replay-selftest <目录> [秒]）：按真实时间轴回放
     // 会话目录里的全部已保存通道，核对各路确实投递了帧后退出（不需要真机）。
     void startFolderReplaySelfTest(const QString &dirPath, int seconds);
+
+protected:
+    // 点云预览的鼠标交互：左键拖动旋转，滚轮缩放，双击复位视角。
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void refreshPorts();
@@ -116,10 +125,7 @@ private slots:
 
     // 雷达配置
     void startOfficialConfig();
-    void loadCommandsFromFile();
-    void sendPendingCommands();
-    void stopRadar();     // 暂停：让雷达停止推流（进命令模式）
-    void continueRadar(); // 继续：退出命令模式，恢复推流
+    void stopRadar();     // 停推流（进命令模式），--rs-serial-selftest 收尾用
 
     // 数据源（无雷达时回放采集文件夹 / 自测回放单个 dat）
     void loadDataFile();
@@ -131,11 +137,13 @@ private slots:
     void onReplayVideo(const QImage &image, qint64 tsMs);
     void onReplayDepth(const QImage &image, qint64 tsMs);
     void onReplayInfrared(const QImage &image, qint64 tsMs);
+    void onReplaySky(const SkyRelyFrame &frame, qint64 tsMs);
     void onReplayProgress(int frame, int total);
     void onReplayStopped();
 
     // 摄像头
     void refreshCameras();
+    void populateCameraProfiles();
     void onCameraStartClicked();
     void onRealSenseFrame(const RealSenseFrame &frame);
     void stopVideoSource();
@@ -162,6 +170,12 @@ private slots:
 private:
     void buildUi();
     void buildDataPipeline();
+    // 记住上次的端口/档位/采集选项，下次启动直接恢复；避免每次重插设备都要重选。
+    void loadUiSettings();
+    void saveUiSettings() const;
+    // 同一个物理串口不能被两路同时打开：华为 / SkyRely / IWR6843 三路共用
+    // COM 命名空间。who 填 "huawei" / "sky" / "iwr"，返回占用者描述。
+    bool portInUseElsewhere(const QString &port, const QString &who, QString *detail) const;
     // 状态栏长文本统一入口：完整文本放 tooltip，界面上按当前宽度省略显示。
     // 配合 QSizePolicy::Ignored，避免「启动摄像头后状态串变长 → 控件 sizeHint
     // 把整行撑宽 → 窗口超出 1080x720 屏幕」。
@@ -186,6 +200,7 @@ private:
     void clearHuaweiRd();
     void paintDepth();
     void paintIwrRd();
+    void paintSky();
     // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
     bool startRealSense();
 
@@ -228,7 +243,7 @@ private:
     // ---- 红外热像（GUIDE mini212 / Mars，独立第五路）----
     // 动态加载 SDK；回调线程 memcpy 原始 int16 + 打戳，UI 只显示最新帧。
     IrCameraController *infrared_ = nullptr;
-    QLabel *infraredLabel_ = nullptr;
+    LiveView *infraredLabel_ = nullptr;
     QImage lastInfraredImage_;
     qint64 infraredFrames_ = 0;     // UI 侧收到的红外帧数（状态栏/自测）
     bool irSelfTest_ = false;       // --ir-selftest：收尾后校验并退出
@@ -239,6 +254,40 @@ private:
     void tickInfraredSelfTest();
     void onInfraredStartClicked();
     void verifyInfraredSelfTest(const QString &sessionDir);
+
+    // ---- SkyRely 点云（SKY32B750 / RC7711C，独立第六路）----
+    // 串口 2 Mbps；帧在工作线程里解析并画成 3D 斜视图，UI 只缩放上屏。
+    SkyRelyRadar *skyRely_ = nullptr;
+    LiveView *skyLabel_ = nullptr;
+    QComboBox *skyPortCombo_ = nullptr;
+    QPushButton *skyRefreshButton_ = nullptr;
+    QPushButton *skyButton_ = nullptr;
+    QLabel *skyStatusLabel_ = nullptr;
+    QImage lastSkyImage_;
+    QVector<SkyRelyPoint> skyPointList_;   // 最近一帧点云（UI 侧按当前视角重绘）
+    double skyYawDeg_ = 35.0;              // 视角：偏航
+    double skyPitchDeg_ = 40.0;            // 视角：俯仰
+    double skyZoom_ = 1.0;                 // 滚轮缩放（1 = 固定显示范围）
+    QPoint skyDragPos_;
+    bool skyDragging_ = false;
+    // 点云图只在预览节拍里重绘：数据帧照常全速收/存，渲染跟界面刷新率走。
+    bool skyViewDirty_ = false;
+    void renderSkyView();
+    qint64 skyFrames_ = 0;       // UI 侧收到的点云帧数（状态栏/自测）
+    int skyPoints_ = 0;          // 最近一帧点数
+    double skyFps_ = 0.0;        // 最近一秒实际帧率
+    QVector<qint64> skyStampWindow_; // 最近 1 s 的帧时刻（算 fps）
+    bool skySelfTest_ = false;
+    bool skySelfTestStarted_ = false;
+    int skySelfTestSeconds_ = 4;
+    qint64 skySelfTestStartMs_ = 0;
+    QTimer skySelfTestTimer_;
+    void refreshSkyPorts();
+    void onSkyRelyStartClicked();
+    void onSkyFrame(const SkyRelyFrame &frame);
+    void updateSkyStatus();
+    void tickSkySelfTest();
+    void verifySkySelfTest(const QString &sessionDir);
 
     // ---- 摄像头 / RealSense ----
     CameraSyncController *cameraSync_ = nullptr;
@@ -275,6 +324,7 @@ private:
     int lastCamFrames_ = 0;   // 上一秒的累计入库帧数（算相机实际 fps 用）
     int camStatusLogTick_ = 0; // 相机统计落日志的节拍（每秒 +1，满 10 写一条）
     void updateCameraStatus();
+    int skyStatusLogTick_ = 0; // SkyRely 统计落日志的节拍（同上）
 
     // ---- 采集 ----
     RecordingManager *recorder_ = nullptr;
@@ -330,13 +380,10 @@ private:
     QPushButton *disconnectButton_ = nullptr;
 
     QPushButton *officialConfigButton_ = nullptr;
-    QPushButton *loadCmdButton_ = nullptr;
-    QPushButton *sendCmdButton_ = nullptr;
-    QPushButton *stopCmdButton_ = nullptr;
-    QPushButton *continueCmdButton_ = nullptr;
     QLabel *cfgStatusLabel_ = nullptr;
 
     QComboBox *cameraCombo_ = nullptr;
+    QComboBox *cameraProfileCombo_ = nullptr; // 640x480@30 / @15 等兼容档
     QPushButton *cameraRefreshButton_ = nullptr;
     QPushButton *cameraButton_ = nullptr;
     QLabel *cameraStatusLabel_ = nullptr;
@@ -344,6 +391,7 @@ private:
     QPushButton *infraredButton_ = nullptr;
     QLabel *infraredStatusLabel_ = nullptr;
     QCheckBox *saveInfraredCheck_ = nullptr;
+    QCheckBox *saveSkyCheck_ = nullptr;
 
     QCheckBox *saveVideoCheck_ = nullptr;
     QCheckBox *saveRadarCheck_ = nullptr;
@@ -354,14 +402,17 @@ private:
     QLabel *recStatusLabel_ = nullptr;
     QLabel *recCountdownLabel_ = nullptr;
 
-    QLabel *videoLabel_ = nullptr;
-    QLabel *rdMapLabel_ = nullptr;
-    QLabel *depthLabel_ = nullptr;
+    LiveView *videoLabel_ = nullptr;
+    LiveView *rdMapLabel_ = nullptr;
+    LiveView *depthLabel_ = nullptr;
     QLabel *rxRateLabel_ = nullptr;
     QLabel *frameRateLabel_ = nullptr;
     QLabel *parserLabel_ = nullptr;
     QTextEdit *logText_ = nullptr;
     QPushButton *loadDataButton_ = nullptr;
+    // 六路预览共用这一个 25 Hz 节拍：新帧只写进各自的缓存，真正缩放/上屏
+    // 由它统一驱动。传感器信号槽里不再做 QPixmap/QImage 缩放。
+    QTimer previewTimer_;
 
     // ---- IWR6843（TI IWR6843 + DCA1000EVM）----
     // 与华为那条链路（串口 ICLH 字节流）完全并行的第二条采集通道：
@@ -377,7 +428,7 @@ private:
     QPushButton *iwrStopButton_ = nullptr;
     QCheckBox *iwrSaveCheck_ = nullptr;
     QLabel *iwrStatusLabel_ = nullptr;
-    QLabel *iwrRdLabel_ = nullptr;
+    LiveView *iwrRdLabel_ = nullptr;
     QString iwrStatsText_;       // 最近一次统计行（峰值要叠加在它后面，别互相覆盖）
     QImage lastIwrRdImage_;
     qint64 iwrRdFrames_ = 0;     // 收到的 RD 图数量（自测核对用）
@@ -405,12 +456,7 @@ private:
     QTimer rateTimer_;    qint64 rxBytesThisSecond_ = 0;    int framesThisSecond_ = 0;
     qint64 processedFrames_ = 0;
     double parserFps_ = 0.0;
-    qint64 lastUiPaintMs_ = 0;
     QImage lastRdImage_;   // 缓存的最后一帧 RD 谱（resize 时重画用）
     bool huaweiRdActive_ = false; // 串口连着且链路在出数；断开时清掉 RD，防止残留谱图停留
     QImage lastCamImage_;  // 缓存的最后一帧视频预览
-    // 界面重绘最小间隔。RD 图 128x128 放大到面板是这个窗口里唯一会占主线程的活；
-    // 数据链路（解析/处理/落盘）都在别的线程，与它无关。视频预览另有 30 Hz 的
-    // 实时时钟（cameraLiveTimer_），不受这里限制。
-    static constexpr qint64 kUiPaintIntervalMs = 40;
 };

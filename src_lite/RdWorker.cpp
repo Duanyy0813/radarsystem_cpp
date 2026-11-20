@@ -21,6 +21,10 @@ using Complex = std::complex<double>;
 using FftwComplex = fftw_complex;
 constexpr double kPi = 3.14159265358979323846;
 
+// 采集期间 RD 预览的最小间隔（10 fps）。再快人眼也分辨不出，但每帧 FFT
+// 在低配机上要占掉一个核的两三成。
+constexpr int kCapturePreviewIntervalMs = 100;
+
 // ---------------------------------------------------------------------------
 // FFT 基础设施（与完整版同一套约束，见 src/ProcessingWorker.cpp 的说明）：
 //   * 计划进程级共享，每个长度只建一次；
@@ -218,12 +222,14 @@ void RdWorker::processPending()
     // 一次调度把队列里能算的都算完，避免每帧一次跨线程往返
     for (;;) {
         RadarFrame frame;
+        bool keepAll = false;
         {
             QMutexLocker locker(&mutex_);
             if (queue_.isEmpty()) {
                 scheduled_ = false;
                 return;
             }
+            keepAll = keepAll_;
             if (!keepAll_) {
                 // 实时优先：处理跟不上时丢掉旧帧，界面永远显示最新画面。
                 // 采集期间 keepAll_ 为 true，一帧都不丢。
@@ -237,7 +243,26 @@ void RdWorker::processPending()
         if (frame.realSamples.isEmpty()) {
             continue;
         }
-        const QImage rd = buildRd(frame);
+        // 采集期间 RD 谱图只是预览：落盘用的是原始串口字节 + 帧时间戳 +
+        // chirp/采样数，谱图本身不进文件。这里把预览压到 ≥100 ms 一帧，
+        // 跳过的帧仍然照常 emit（对齐/录像一帧不少），FFT 少算一大半。
+        // 进入/退出采集时重置节拍，保证切换后第一帧立刻出图。
+        if (keepAll != previewInCapture_) {
+            previewInCapture_ = keepAll;
+            lastPreviewValid_ = false;
+        }
+        const bool previewDue = !keepAll || !lastPreviewValid_
+                                || lastPreview_.elapsed() >= kCapturePreviewIntervalMs;
+        QImage rd;
+        if (previewDue) {
+            rd = buildRd(frame);
+            if (lastPreviewValid_) {
+                lastPreview_.restart();
+            } else {
+                lastPreview_.start();
+                lastPreviewValid_ = true;
+            }
+        }
         emit frameProcessed(rd, frame.timestamp.toMSecsSinceEpoch(),
                             frame.chirpCount, frame.sampleCount);
     }

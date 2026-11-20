@@ -100,8 +100,17 @@ struct RecordSaveOptions
     bool videoFromCameraFrames = false;
     // RealSense 深度原始序列（depth.raw）。只有外部视频源真正有深度帧时才有内容。
     bool saveDepth = false;
+    // 相机实际帧周期（ms，0=未知）。对齐引擎用它给视频/深度通道起锚：
+    // 30 fps 相机(33 ms) 与 15 fps(67 ms) 的「最慢通道」不是同一个，
+    // 用固定默认值会让前 ~0.5 s 锚在错的一路上，整段开头十几帧被丢。
+    double videoPeriodHintMs = 0.0;
     // 红外热像原始序列（infrared.raw，int16 小端 256×192/帧）。独立于相机/深度。
     bool saveInfrared = false;
+    // SkyRely 点云原始帧（skyrely.dat，自描述记录：SKYR + 长度 + 分辨率 + 设备帧）
+    bool saveSky = false;
+    // RealSense 标定 JSON（内参/外参/深度单位），非空时写 camera_info.json。
+    // 姿态估计/点云反投影需要它；UVC 摄像头没有，留空即可。
+    QString cameraInfoJson;
 };
 
 // 写线程的一次性配置。参数多了用一个结构传，免得位置参数越排越长。
@@ -114,8 +123,11 @@ struct RecordWriterConfig
     bool saveRadar = false;
     bool saveDepth = false;
     bool saveInfrared = false;
+    bool saveSky = false;
     bool videoFromCameraFrames = false;
+    double videoPeriodHintMs = 0.0;  // 见 RecordSaveOptions::videoPeriodHintMs
     QJsonObject tiParams;           // 空 = 本次没有 TI 那一路
+    QString cameraInfoJson;         // 见 RecordSaveOptions::cameraInfoJson
 };
 
 // 写线程工作对象：四路帧先在对齐引擎里配对，配上了才写文件。
@@ -149,6 +161,8 @@ public slots:
     void saveTiFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     // 红外热像整帧（int16 小端原始 A/D）。进红外通道参与配对。
     void saveInfraredFrame(qint64 tsMs, const QByteArray &raw, int width, int height);
+    // SkyRely 点云整帧（完整 55 AA 设备帧）。范围/速度分辨率随帧记录。
+    void saveSkyFrame(qint64 tsMs, const QByteArray &raw, float rangeRes, float velRes);
     // 收尾：flush 对齐引擎（把还能凑出的组写完）、关所有文件、写 metadata。
     void finish(const QJsonObject &meta);
 
@@ -173,6 +187,7 @@ private:
     QFile depthFile_;    // depth.raw：uint16 小端、行主序、逐帧连续追加
     QFile tiFile_;       // ti.bin：TI 原始 ADC 整帧连续追加
     QFile infraredFile_; // infrared.raw：int16 小端、行主序、逐帧连续追加
+    QFile skyFile_;      // skyrely.dat：SKYR 记录（长度 + 分辨率 + 设备原始帧）
     QFile syncCsv_;      // sync.csv：对齐结果时间戳（唯一的时间记录）
     MjpegAviWriter video_;
 
@@ -206,6 +221,10 @@ private:
     int infraredWidth_ = 0;
     int infraredHeight_ = 0;
 
+    // SkyRely 统计
+    qint64 skyBytes_ = 0;
+    int skyFrames_ = 0;
+
     int huaweiFrames_ = 0;    // 写进 huawei.dat 的帧数
     qint64 huaweiBytes_ = 0;
 };
@@ -220,6 +239,7 @@ private:
 //   huawei.dat             ③ 华为雷达串口整帧字节（帧边界对齐，可回放）
 //   ti.bin                 ④ TI IWR6843 原始 ADC 整帧
 //   infrared.raw           ⑤ 红外热像 int16 小端原始 A/D 整帧（256×192）
+//   skyrely.dat            ⑥ SkyRely 点云：SKYR 记录头 + 设备原始帧（变长）
 //   sync.csv               对齐结果时间戳：一行 = 一个对齐单元，各路各自的时刻与误差
 //   采集目录里只有上述数据文件 + sync.csv，不再写任何说明性文件（metadata
 //   / session / ti_metadata 等）。t0 由每行 tsMs - offsetMs 反推。
@@ -289,6 +309,8 @@ public slots:
     void onTiFrame(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     // 红外热像整帧（任意线程可调，帧从 SDK 回调线程经 UI 转发到这里）。
     void onInfraredFrame(qint64 tsMs, const QByteArray &raw, int width, int height);
+    // SkyRely 点云整帧（任意线程可调，串口/UI 转发到这里）。
+    void onSkyFrame(qint64 tsMs, const QByteArray &raw, float rangeRes, float velRes);
     // 本次采集有没有 TI 那一路（由 startIwrSessionRecording 在 start 之后告知）
     void setTiParams(const QJsonObject &params) { tiParams_ = params; }
     bool tiEnabled() const { return !tiParams_.isEmpty(); }
@@ -310,6 +332,7 @@ signals:
                          double depthScale, const QByteArray &z16);
     void tiFrameReady(const QByteArray &frame, qint64 tsMs, int packetsInFrame, bool gapFilled);
     void infraredFrameReady(qint64 tsMs, const QByteArray &raw, int width, int height);
+    void skyFrameReady(qint64 tsMs, const QByteArray &raw, float rangeRes, float velRes);
     void rawBytesReady(const QByteArray &data);   // 内部：主线程 -> 写线程
     void writerFinishRequested(const QJsonObject &meta);
 

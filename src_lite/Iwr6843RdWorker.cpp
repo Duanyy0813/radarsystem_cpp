@@ -77,15 +77,29 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
 
 int Iwr6843RdWorker::throttleIntervalMsLocked() const
 {
+    // 采集期间预览至少 100 ms 一图：RD 计算只服务屏幕，ti.bin 的每一帧
+    // 都由 UDP 收包线程直接进对齐队列，跟这里出多少张图无关。
+    const int captureFloor = captureMode_ ? 100 : 0;
     if (forcedMaxDisplayFps_ > 0) {
-        return std::max(1, 1000 / forcedMaxDisplayFps_);
+        return std::max(captureFloor, std::max(1, 1000 / forcedMaxDisplayFps_));
     }
     if (computeMsEwma_ <= 30.0) {
-        return 0;   // 17 ms 一帧以内不必限；台机和快笔记本行为不变
+        return captureFloor;   // 17 ms 一帧以内不必限；台机和快笔记本行为不变
     }
     // 让 RD 的 CPU 占用约一半：算 40 ms 就 80 ms 出一图（12.5 fps），
     // 算 100 ms 就压到 5 fps。上限 200 ms 防止极端慢机器画面彻底不动。
-    return int(std::min(200.0, 2.0 * computeMsEwma_));
+    return std::max(captureFloor, int(std::min(200.0, 2.0 * computeMsEwma_)));
+}
+
+void Iwr6843RdWorker::setCaptureMode(bool on)
+{
+    QMutexLocker lock(&mutex_);
+    if (captureMode_ == on) {
+        return;
+    }
+    captureMode_ = on;
+    // 切换后第一帧立刻出图：否则进入采集后可能还要等满一个间隔
+    lastAcceptedTsMs_ = 0;
 }
 
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)

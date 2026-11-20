@@ -655,15 +655,23 @@ Iwr6843Radar::Iwr6843Radar(QObject *parent)
 
 Iwr6843Radar::~Iwr6843Radar()
 {
+    disconnect(this, nullptr, nullptr, nullptr);
     stop();
     if (cliOpened_ && serial_ && serial_->isOpen()) {
         serial_->close();
         cliOpened_ = false;
     }
     serialThread_.quit();
-    serialThread_.wait(3000);
+    if (!serialThread_.wait(3000)) {
+        serialThread_.terminate();
+        serialThread_.wait(1000);
+    }
     udpThread_.quit();
-    udpThread_.wait(3000);
+    if (!udpThread_.wait(3000)) {
+        // 运行中的 QThread 析构会 abort 进程；退出路径上最后兜底强制终止
+        udpThread_.terminate();
+        udpThread_.wait(1000);
+    }
 }
 
 namespace

@@ -233,6 +233,7 @@ IrCameraController::IrCameraController(QObject *parent)
 
 IrCameraController::~IrCameraController()
 {
+    disconnect(this, nullptr, nullptr, nullptr);
     shutdown();
 }
 
@@ -342,11 +343,15 @@ void IrCameraController::shutdown()
     // 收尾要 closestream 500ms + exit 300ms + 循环 33ms，给 2500 ms 上限
     thread_.quit();
     if (!thread_.wait(2500)) {
-        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 2500 ms 内退出"));
-        worker_ = nullptr;   // 线程还在跑，不能删它的对象
-        return;
+        emit errorOccurred(QStringLiteral("[红外] 采集线程未在 2500 ms 内退出，继续等待"));
+        // 不能把 worker_ 置空后让 QThread 继续跑：析构运行中的 QThread 会
+        // 直接 abort 进程。再等一轮，仍不退才强制终止（只在进程退出路径）。
+        if (!thread_.wait(3000)) {
+            thread_.terminate();
+            thread_.wait(1000);
+        }
     }
-    if (worker_) {
+    if (!thread_.isRunning() && worker_) {
         // 先摘掉回调桥并留出在途回调的退出窗口，再删 worker，防止 UAF。
         worker_->detachCallbacks();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

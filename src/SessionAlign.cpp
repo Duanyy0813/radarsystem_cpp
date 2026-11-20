@@ -4,14 +4,27 @@
 
 namespace
 {
-// 各路帧间隔的经验初值（ms）：视频/深度 30 fps、华为 12.5 fps、TI 20 fps、
-// 红外 31 fps。只用来决定「一开始谁当锚」，跑到几帧后就被实测中位数取代。
-const double kDefaultPeriodMs[] = {33.0, 33.0, 80.0, 50.0, 32.0};
+// 各路帧间隔的经验初值（ms）：视频/深度默认 15 fps、华为约 15.8 fps（一帧
+// 63 ms）、TI 20 fps、红外 31 fps、SkyRely 约 25 fps。只用来决定「一开始谁
+// 当锚」，跑到几帧后就被实测中位数取代。
+// 视频必须按现场默认档位给初值：写成 33 会把 15 fps 的相机误当成快通道，锚
+// 落到更快的华为上，误差每帧累积 3~4 ms，十几帧后超过容差，整段只剩开头几帧。
+const double kDefaultPeriodMs[] = {67.0, 67.0, 63.0, 50.0, 32.0, 40.0};
+
+// 「雷达优先」的启动宽限：雷达一帧都还没到（串口刚连/刚上电）时最多等
+// 这么久；超过就按普通规则选锚，避免雷达沉默时整段录不到其他通道。
+// 雷达之后恢复出帧会立刻切回华为锚。
+constexpr qint64 kRadarAnchorGraceMs = 500;
+
+// 起采缓冲窗口：点击开始后先在各路队列里攒一小段，等每一路都出过帧再提交
+// 第 0 组。这样第 0 组就用「时间上最近」的帧配对，而不是「谁先到谁说了算」；
+// 相机解码（+45 ms）、雷达串口组帧（+60 ms）这类链路延迟不会再让某一路
+// 在第 0 组留空。窗口有上限，不会因为某一路真的没接而一直等。
+constexpr qint64 kStartupWindowMs = 250;
 } // namespace
 
 void SessionAligner::reset(qint64 t0Ms)
 {
-    Q_UNUSED(t0Ms);
     for (int i = 0; i < ChannelCount; ++i) {
         q_[i].clear();
         samples_[i].clear();
@@ -20,17 +33,41 @@ void SessionAligner::reset(qint64 t0Ms)
         lastTs_[i] = 0;
         pushed_[i] = 0;
         dropped_[i] = 0;
+        missing_[i] = 0;
     }
     anchor_ = ChannelCount;
     haveRef_ = false;
     refTs_ = 0;
     refFrame_ = Frame();
+    startTs_ = t0Ms;
+    startTs_ = t0Ms;
     latestSeenTs_ = 0;
     emitted_ = 0;
     droppedGroups_ = 0;
     anchorSwitches_ = 0;
     silentChannels_ = 0;
-    timeoutGroups_ = 0;
+}
+
+void SessionAligner::setPeriodHint(Channel ch, double periodMs)
+{
+    if (ch < 0 || ch >= ChannelCount || periodMs <= 0.0) {
+        return;
+    }
+    // 已有实测样本就不覆盖：中位数比任何外部提示都准
+    if (!samples_[ch].isEmpty()) {
+        return;
+    }
+    period_[ch] = periodMs;
+    reevaluateAnchor(true);
+}
+
+void SessionAligner::setPreferRadarAnchor(bool on)
+{
+    if (preferRadarAnchor_ == on) {
+        return;
+    }
+    preferRadarAnchor_ = on;
+    reevaluateAnchor(true);
 }
 
 void SessionAligner::enable(Channel ch, bool on)
@@ -60,6 +97,8 @@ const char *SessionAligner::channelName(Channel ch)
         return "ti";
     case Infrared:
         return "infrared";
+    case Sky:
+        return "sky";
     default:
         return "?";
     }
@@ -90,11 +129,25 @@ void SessionAligner::updatePeriod(Channel ch, qint64 ts)
 
 void SessionAligner::reevaluateAnchor(bool force)
 {
-    // 锚 = 帧间隔最大的那一路（帧率最低）。未启用的通道不参与。
+    // 锚 = 帧间隔最大的那一路（帧率最低）。未启用的通道不参与；断流的通道
+    // 也不参与（否则它靠旧的周期估计一直占着锚，出不了任何单元）。
+    // 只要有一路真的出过帧，就只在这些「出过帧」的通道里选：默认周期表只是
+    // 经验值，把还没启动的设备（比如晚 1 s 才出图的相机）当成锚，会让真正
+    // 在出帧的那一路降级成普通通道、帧被大量裁掉。
+    bool anyPushed = false;
+    for (int c = 0; c < ChannelCount; ++c) {
+        if (enabled_[c] && pushed_[c] > 0) {
+            anyPushed = true;
+            break;
+        }
+    }
     Channel best = ChannelCount;
     double bestPeriod = 0.0;
     for (int c = 0; c < ChannelCount; ++c) {
-        if (!enabled_[c] || period_[c] <= 0.0) {
+        if (!enabled_[c] || period_[c] <= 0.0 || isStalled(Channel(c))) {
+            continue;
+        }
+        if (anyPushed && pushed_[c] <= 0) {
             continue;
         }
         if (best == ChannelCount || period_[c] > bestPeriod) {
@@ -102,28 +155,58 @@ void SessionAligner::reevaluateAnchor(bool force)
             bestPeriod = period_[c];
         }
     }
+    // 雷达完整性优先：华为启用且没断流时，锚固定为华为（它还没出第一帧的
+    // 启动窗口内也算）。否则 25 fps 的 Sky（40 ms）先出帧会把锚抢走，
+    // 63 ms 的华为帧在组间被裁掉，要等攒够 8 个样本才切回来（实测前 12 组
+    // 锚在 sky、丢了 3 帧雷达）。华为真断流后 isStalled 为真，这里自动让位；
+    // 雷达一直没帧超过 kRadarAnchorGraceMs 也按普通规则选，防止整段录不到
+    // 其他通道（雷达恢复出帧后会被 preferSwitch 立刻切回）。
+    const bool withinStartup =
+        latestSeenTs_ <= 0 || latestSeenTs_ - startTs_ < kRadarAnchorGraceMs;
+    const bool preferRadar = preferRadarAnchor_ && enabled_[Huawei]
+                             && !isStalled(Huawei)
+                             && (pushed_[Huawei] > 0 || withinStartup);
+    if (preferRadar) {
+        best = Huawei;
+        bestPeriod = period_[Huawei];
+    }
     if (best == ChannelCount) {
-        anchor_ = ChannelCount;
-        haveRef_ = false;
+        // 当下没有可用的通道（全部断流）：保持现状，等下一帧再判
+        if (anchor_ == ChannelCount || !enabled_[anchor_]) {
+            anchor_ = ChannelCount;
+            haveRef_ = false;
+        }
         return;
     }
-    if (anchor_ == ChannelCount || force) {
+    // 锚还没出过一帧（设备晚启动/根本没接）：直接换到真正在出帧的一路，
+    // 不能等它攒够 8 个间隔样本 —— 那段时间它的帧会被当成普通通道大量裁掉。
+    const bool anchorSilent = anchor_ != ChannelCount && pushed_[anchor_] == 0;
+    // 雷达优先时不等「新锚慢 3% + 两路各 8 个样本」：华为一恢复就立刻切回，
+    // 否则恢复前那 ~0.5 s 的雷达帧仍会被更快的锚裁掉。
+    const bool preferSwitch = preferRadar && anchor_ != ChannelCount
+                              && anchor_ != Huawei;
+    if (anchor_ == ChannelCount || force || anchorSilent || preferSwitch) {
         if (anchor_ != best) {
             if (haveRef_) {
                 ++droppedGroups_;
                 haveRef_ = false;
             }
             anchor_ = best;
+            if (anchorSilent || preferSwitch) {
+                ++anchorSwitches_;
+            }
         }
         return;
     }
     if (best == anchor_) {
         return;
     }
-    // 换锚等于换对齐单元的节奏，代价是丢掉手头没配完的那一组，所以要求：
-    // 新锚的估计已经有足够样本（>= 4 个间隔）+ 明显更慢（> 1.3 倍），
-    // 免得两路帧率接近时来回切。
-    if (samples_[best].size() < 4 || bestPeriod <= period_[anchor_] * 1.3) {
+    // 换锚等于换对齐单元的节奏，代价是丢掉手头没配完的那一组。要求两路都
+    // 有足够样本，且新锚确实更慢。1.03 倍即可：15 fps 相机（67 ms）与华为
+    // （63 ms）只差 6%，原来要求慢 1.3 倍，导致锚永远停在更快的华为上，误差
+    // 逐帧累积后整段只剩开头几帧。
+    if (samples_[best].size() < 8 || samples_[anchor_].size() < 8
+        || bestPeriod <= period_[anchor_] * 1.03) {
         return;
     }
     if (haveRef_) {
@@ -171,43 +254,50 @@ void SessionAligner::trim(Channel ch)
     v.remove(0, earliest);
 }
 
-void SessionAligner::pickRef()
+bool SessionAligner::pickRef()
 {
     if (anchor_ == ChannelCount) {
-        return;
+        return false;
     }
     QVector<Frame> &v = q_[anchor_];
     if (v.isEmpty()) {
-        return;
+        return false;
     }
     refFrame_ = v.first();
     refTs_ = refFrame_.tsMs;
     haveRef_ = true;
+    return true;
 }
 
 bool SessionAligner::step()
 {
+    // 先处理断流：从未出过帧的通道停用；锚断流则换基准，让录制继续。
+    dropStalledChannels();
     if (!haveRef_) {
         pickRef();
         if (!haveRef_) {
             return false;
         }
     }
-    // 等太久：这一组配不上了。顺手把「从头到尾一帧都没出过」的通道踢出本次
-    // 对齐 —— 否则它会让后面每一组都在这里超时，整段采集录不到东西。
-    if (latestSeenTs_ - refTs_ > kGiveUpMs) {
-        dropCurrentGroup();
-        return true;
-    }
+    // 其余各路最多再等 kWaitAfterRefMs，让最近邻能拿到「t 之后」的候选。
+    // 等不到也不丢锚帧：那一路在本组留空，照常提交（雷达完整性优先）。
+    // 已经断流（> kStallMs 没有新帧）的通道不再参与等待：它等不来新帧，只会
+    // 把每一组都拖满 150 ms，锚队列积压到上限后反而开始丢锚帧。
+    bool allReady = true;
     for (int c = 0; c < ChannelCount; ++c) {
-        if (!enabled_[c] || c == anchor_) {
+        if (!enabled_[c] || c == anchor_ || isStalled(Channel(c))) {
             continue;
         }
-        // 还没收到任何帧，或最后收到的那帧仍在 t 之前 —— 说明 t 之后的候选
-        // 还没到，现在选出来的只是「前向最近邻」，误差会多出半个帧周期。
         if (q_[c].isEmpty() || q_[c].last().tsMs <= refTs_) {
-            return false;
+            allReady = false;
+            break;
         }
+    }
+    // 起采第一组给更长的缓冲窗口：等各路把第一帧都送进队列，再用最近邻
+    // 选帧。之后的组仍按 150 ms（锚周期短，等不起太久）。
+    const qint64 waitMs = emitted_ == 0 ? kStartupWindowMs : kWaitAfterRefMs;
+    if (!allReady && latestSeenTs_ - refTs_ < waitMs) {
+        return false;
     }
     emitGroup();
     return true;
@@ -218,14 +308,12 @@ void SessionAligner::emitGroup()
     Group g;
     g.refTsMs = refTs_;
     g.frames[anchor_] = refFrame_;
+    g.has[anchor_] = true;
     g.errMs[anchor_] = 0;
 
     qint64 maxAbsErr = 0;
     for (int c = 0; c < ChannelCount; ++c) {
-        if (c == anchor_) {
-            continue;
-        }
-        if (!enabled_[c]) {
+        if (c == anchor_ || !enabled_[c]) {
             continue;
         }
         // 队列短（<= 8），线性扫一眼就是最近的
@@ -239,44 +327,36 @@ void SessionAligner::emitGroup()
             }
         }
         if (!best) {
-            // 这一路此刻一帧都没有：整组作废（不能拿上一组的帧顶替）
-            ++droppedGroups_;
-            if (!q_[anchor_].isEmpty()) {
-                q_[anchor_].removeFirst();
-            }
-            haveRef_ = false;
-            return;
+            ++missing_[c];   // 这一路此刻一帧都没有：本组留空
+            continue;
+        }
+        // 容差 = 两路各自的半帧 + 1 ms，正好是双向最近邻的理论上限；
+        // 超过说明这一刻这一路根本没有对齐的帧（断流/掉帧）—— 宁可缺这一路，
+        // 也不拿错位的帧充数，更不丢锚帧。
+        const double tol = period_[anchor_] * 0.5 + period_[c] * 0.5 + 1.0;
+        if (double(qAbs(bestDiff)) > tol) {
+            ++missing_[c];
+            continue;
         }
         g.frames[c] = *best;
+        g.has[c] = true;
         g.errMs[c] = best->tsMs - refTs_;
         maxAbsErr = qMax(maxAbsErr, qAbs(g.errMs[c]));
-        // 容差 = 两路各自的半帧 + 1 ms，正好是双向最近邻的理论上限；
-        // 超过说明这一刻这一路根本没有对齐的帧（断流/掉帧）。
-        const double tol = period_[anchor_] * 0.5 + period_[c] * 0.5 + 1.0;
-        if (double(qAbs(g.errMs[c])) > tol) {
-            g.warnChannels << QString::fromLatin1(channelName(Channel(c)));
-        }
     }
     g.maxAbsErrMs = maxAbsErr;
 
-    // 超容差的组不写盘：这一组四路的时间对不上，留着只会让下游拿到错位的数据
-    const bool ok = g.warnChannels.isEmpty();
-    if (ok) {
-        if (emit_) {
-            emit_(g);
-        }
-        ++emitted_;
-    } else {
-        ++droppedGroups_;
+    if (emit_) {
+        emit_(g);
     }
+    ++emitted_;
 
-    // 消费：锚这一帧用掉了；其他路把「选中的那一帧及更早的」全部删掉，
-    // 剩下的（比选中帧更晚的）留给后面的对齐单元。
+    // 消费：锚这一帧用掉了；有值的通道把「选中的那一帧及更早的」删掉，
+    // 剩下的留给后面的对齐单元。缺帧的通道不动队列（可能只是还没到）。
     if (!q_[anchor_].isEmpty()) {
         q_[anchor_].removeFirst();
     }
     for (int c = 0; c < ChannelCount; ++c) {
-        if (!enabled_[c] || c == anchor_) {
+        if (!enabled_[c] || c == anchor_ || !g.has[c]) {
             continue;
         }
         const qint64 cut = g.frames[c].tsMs;
@@ -291,26 +371,68 @@ void SessionAligner::emitGroup()
     haveRef_ = false;
 }
 
-void SessionAligner::dropCurrentGroup()
+bool SessionAligner::isStalled(Channel ch) const
 {
-    ++droppedGroups_;
-    ++timeoutGroups_;
+    if (ch < 0 || ch >= ChannelCount || !enabled_[ch]) {
+        return false;
+    }
+    if (pushed_[ch] <= 0) {
+        // 一直没出过帧：起采后过了 kStallMs 就当作断流
+        return startTs_ > 0 && latestSeenTs_ > 0 && latestSeenTs_ - startTs_ > kStallMs;
+    }
+    return lastTs_[ch] > 0 && latestSeenTs_ - lastTs_[ch] > kStallMs;
+}
+
+bool SessionAligner::dropStalledChannels()
+{
+    if (latestSeenTs_ <= 0) {
+        return false;
+    }
+    bool changed = false;
     for (int c = 0; c < ChannelCount; ++c) {
-        if (!enabled_[c] || c == anchor_) {
+        if (!enabled_[c] || pushed_[c] > 0 || !isStalled(Channel(c))) {
             continue;
         }
-        if (pushed_[c] == 0) {
-            // 从头到尾没有过一帧（设备没接/没出数据）：退出本次对齐，
-            // 免得它把每一组都拖到超时。
-            enabled_[c] = false;
-            ++silentChannels_;
+        // 从头到尾没有过一帧（设备没接/没出数据）：退出本次对齐，免得每组
+        // 都要把「等 t 之后的帧」白等满 kWaitAfterRefMs。列一直留空。
+        enabled_[c] = false;
+        ++silentChannels_;
+        changed = true;
+        if (notice_) {
+            notice_(QStringLiteral("[对齐] %1 开始后一直没有帧，已退出本次对齐")
+                        .arg(QString::fromLatin1(channelName(Channel(c)))));
         }
     }
-    if (anchor_ != ChannelCount && !q_[anchor_].isEmpty()) {
-        q_[anchor_].removeFirst();
+    // 锚断流或被停用：换到仍活着的最慢一路继续出单元。断流的通道保持启用，
+    // 恢复后按普通通道参与配对；它断流期间的组在该列留空，已有帧不受影响。
+    const bool anchorLost = anchor_ != ChannelCount
+                            && (!enabled_[anchor_] || isStalled(anchor_));
+    if (anchorLost) {
+        Channel best = ChannelCount;
+        for (int c = 0; c < ChannelCount; ++c) {
+            const auto ch = Channel(c);
+            if (ch == anchor_ || !enabled_[c] || isStalled(ch)) {
+                continue;
+            }
+            if (best == ChannelCount || period_[c] > period_[best]) {
+                best = ch;
+            }
+        }
+        if (best != ChannelCount) {
+            const Channel old = anchor_;
+            anchor_ = best;
+            haveRef_ = false;
+            ++anchorSwitches_;
+            changed = true;
+            if (notice_) {
+                notice_(QStringLiteral("[对齐] %1 不再出帧（收 %2 帧），改以 %3 为锚继续出单元")
+                            .arg(QString::fromLatin1(channelName(old)))
+                            .arg(pushed_[old])
+                            .arg(QString::fromLatin1(channelName(best))));
+            }
+        }
     }
-    haveRef_ = false;
-    reevaluateAnchor();
+    return changed;
 }
 
 void SessionAligner::push(Channel ch, const Frame &f)
@@ -319,6 +441,9 @@ void SessionAligner::push(Channel ch, const Frame &f)
         return;
     }
     latestSeenTs_ = qMax(latestSeenTs_, f.tsMs);
+    if (startTs_ <= 0) {
+        startTs_ = f.tsMs;
+    }
     ++pushed_[ch];
     updatePeriod(ch, f.tsMs);
     q_[ch].append(f);
@@ -338,31 +463,10 @@ int SessionAligner::flush()
         return 0;
     }
     const int before = emitted_;
-    // 收尾不再等「t 之后的帧」：剩下的锚帧直接用现有最近帧凑，误差超容差的
-    // 那几组会在 emitGroup 里被判为不合格而丢弃。最多丢末尾一组的代价，
-    // 换来「文件末尾不留半截」。
-    for (int guard = 0; guard < 512; ++guard) {
-        if (!haveRef_) {
-            pickRef();
-            if (!haveRef_) {
-                break;
-            }
-        }
-        bool allHave = true;
-        for (int c = 0; c < ChannelCount; ++c) {
-            if (!enabled_[c] || c == anchor_) {
-                continue;
-            }
-            if (q_[c].isEmpty()) {
-                allHave = false;
-                break;
-            }
-        }
-        if (!allHave) {
-            // 有一路彻底没帧了，剩下的锚帧全部作废
-            droppedGroups_ += q_[anchor_].size();
-            q_[anchor_].clear();
-            haveRef_ = false;
+    // 收尾不再等「t 之后的帧」：剩下的锚帧全部提交，其余各路用手上已有的帧
+    // 做最近邻，凑不上的（没帧/超容差）在该组留空。锚帧一帧都不丢。
+    for (int guard = 0; guard < 4096; ++guard) {
+        if (!haveRef_ && !pickRef()) {
             break;
         }
         emitGroup();
