@@ -19,14 +19,15 @@
 //   3. 脉冲维均值 MTI：每个距离单元先减掉本 TX/RX 慢时间序列的复均值
 //      （频域上等价于把零速 bin 置零，静止目标与静止杂波被抑制）
 //   4. 脉冲（chirp）维度加 Hann 窗
-//   5. 慢时间维补零到 2×loops（当前 64→128）后 dopplerFFT —— 只加密频率采样，
-//      不延长观测时长；零速仍在中间行（第 loops 行）
+//   5. 慢时间维 loops 点 dopplerFFT（与脉冲数一致，不补零）
 //   6. 多普勒维 fftshift —— 零速移到中间行
 //   7. 所有虚拟通道（numTx × numRx）的功率非相干累加
 //
-// 距离维仍是 128 点 FFT（不补零），这一点与华为那条链路不同（那边 128→256
-// 补零）；但上屏配色改成与华为一致：线性功率 / 本帧最大功率，不是 dB 相对
+// 距离维 N 点 FFT（N = 采样数）、多普勒维 loops 点 FFT（loops = 脉冲数），
+// 均不补零；注意与华为那条链路不同（那边距离维 128→256 补零）；但上屏配色改成与华为一致：线性功率 / 本帧最大功率，不是 dB 相对
 // 中值。dB 仍算，只用于状态栏的峰值读数与 SNR 检出判定，不参与配色。
+// 唯一的例外是标定模式（setDbScale）：以噪声中值为 0 dB 的 SNR 色标
+// （0..+60 dB，仍是 jet）。
 //
 // 不做去直流、不置 guard、不做时域平滑。这些"看起来更干净"的操作都会改变
 // RD 谱本身，读到的就不再是雷达这一帧的数据了。
@@ -42,6 +43,13 @@ public slots:
     // 采集期间为 true：RD 谱图只是预览（ti.bin 落盘与它无关），上屏至少压到
     // 100 ms 一帧；退出采集立刻恢复原节奏。收包/落盘从头到尾不受影响。
     void setCaptureMode(bool on);
+    // 标定模式：false 时跳过慢时间复均值（不做均值 MTI），角反/静止目标
+    // 会留在零速行；只影响预览，ti.bin 始终是原始 ADC。
+    void setMtiEnabled(bool on);
+    // 标定模式配套：按 SNR 着色（仍用 jet）——10·log10(p / 全图噪声中值)，
+    // 0..+60 dB 铺满色图。关 MTI 后 0.15 m 的静止泄漏比目标高 20~30 dB，
+    // 若以本帧最大值为满量程，目标会被压暗到几乎看不见。
+    void setDbScale(bool on);
     // gapFilled=true 表示这一帧的字节流里补过零（有丢包），相位已经不连续：
     // 直接不出图，界面保持上一帧，避免整幅谱突然换脸那种「跳变」。
     void enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled = false);
@@ -52,8 +60,8 @@ public:
     qint64 skippedGapFrames() const { return skippedGapFrames_.load(std::memory_order_relaxed); }
 
 signals:
-    // 与华为 RD 同向：横向 x = 距离 bin（宽 N），纵向 y = 速度行（高 2×loops），
-    // 零速在中间行（第 loops 行）。RGB32。
+    // 与华为 RD 同向：横向 x = 距离 bin（宽 N），纵向 y = 速度行（高 loops），
+    // 零速在中间行（第 loops/2 行）。RGB32。
     void rdImageReady(const QImage &image, qint64 frameTsMs);
     // 本帧最强的那个单元（距离像素 x、显示行 y）与相对噪声中值的 dB。
     // 不做任何区域排除：最强点在哪就报哪，零速行也不例外（MTI 之后零速行只剩
@@ -94,6 +102,8 @@ private:
     qint64 lastAcceptedTsMs_ = 0;
     // 采集期间强制 ≥100 ms 一图（预览专用；收包/落盘走别的线程，不受影响）
     bool captureMode_ = false;
+    std::atomic<bool> mtiEnabled_{true};
+    std::atomic<bool> dbScale_{false};
 
     // 上屏的 dB 直接取本帧实测值，不做任何时域滤波：画面/数值就是这一帧
     // 传感器读到的数据。想让画面稳，唯一正确的方向是把「读」做稳（不丢包、

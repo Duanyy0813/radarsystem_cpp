@@ -711,6 +711,22 @@ bool SkyRelyWorker::configureAndStart()
         }
     }
 
+    // 静目标（角反标定）开关：AT+MEAN=00 不减当前帧静态目标，=01 恢复默认。
+    // 只写 RAM，和 PROG 一样立即生效；老固件不支持时返回非 AT+OK，不阻断启动。
+    {
+        const QByteArray meanCmd = QByteArray("AT+MEAN=")
+            + (keepStatic_ ? QByteArray("00") : QByteArray("01")) + QByteArray("\n");
+        if (!sendAndWait(meanCmd, QByteArray("AT+OK"), 1200)) {
+            emit info(QStringLiteral("[SkyRely] AT+MEAN 无应答：固件可能不支持静目标开关"
+                                     "（标定模式下角反可能仍被扣除）"));
+        } else {
+            emit info(QStringLiteral("[SkyRely] 静目标：%1")
+                          .arg(keepStatic_ ? QStringLiteral("不减（标定）")
+                                           : QStringLiteral("减（默认）")));
+        }
+        QThread::msleep(250);
+    }
+
     // START 前留一段空闲：USB-UART 里可能还压着上一条命令的字节，若在进入
     // 工作模式后才送到 MCU，会立刻触发看门狗复位（流刚起来就断）。
     QThread::msleep(300);
@@ -919,6 +935,8 @@ void SkyRelyWorker::openPort(const QString &portName, int baud)
         emit stateChanged(false);
         return;
     }
+    lastPort_ = portName;
+    lastBaud_ = baud;
     port_ = new QSerialPort(this);
     port_->setPortName(portName);
     const bool baudOk = port_->setBaudRate(baud);
@@ -972,6 +990,27 @@ void SkyRelyWorker::openPort(const QString &portName, int baud)
     suppressFrames_ = false;
     emit stateChanged(true);
     emit info(QStringLiteral("[SkyRely] 已开始推流（点云模式，约 25 fps）"));
+}
+
+void SkyRelyWorker::setKeepStaticTargets(bool on)
+{
+    if (keepStatic_ == on) {
+        return;
+    }
+    keepStatic_ = on;
+    if (!port_ || !port_->isOpen()) {
+        emit info(QStringLiteral("[SkyRely] 静目标设置已记录：%1（下次打开点云生效）")
+                      .arg(on ? QStringLiteral("不减（标定）")
+                              : QStringLiteral("减（默认）")));
+        return;
+    }
+    // 工作模式下收到任何字节都会触发固件复位；改 AT+MEAN 只能回到命令模式，
+    // 所以这里直接复位重开一次串口（断流 2~4 s）。
+    emit info(QStringLiteral("[SkyRely] 切换静目标设置，重新打开串口…"));
+    const QString port = lastPort_;
+    const int baud = lastBaud_;
+    releasePort(false, true);
+    openPort(port, baud);
 }
 
 void SkyRelyWorker::closePort()
@@ -1044,6 +1083,12 @@ void SkyRelyRadar::stop()
         return;
     }
     QMetaObject::invokeMethod(worker_, "closePort", Qt::QueuedConnection);
+}
+
+void SkyRelyRadar::setKeepStaticTargets(bool on)
+{
+    QMetaObject::invokeMethod(worker_, "setKeepStaticTargets", Qt::QueuedConnection,
+                              Q_ARG(bool, on));
 }
 
 QString SkyRelyRadar::autoPortName()

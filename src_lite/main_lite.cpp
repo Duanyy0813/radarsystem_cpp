@@ -46,6 +46,11 @@ void logMessageHandler(QtMsgType type, const QMessageLogContext &, const QString
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    // QSettings 需要组织名：只设 applicationName 时 Qt 拒绝落盘（status=AccessError、
+    // fileName 为空），界面设置（窗口几何、端口、RD 显示范围）全都记不住。
+    // 组织名与程序名相同，落到 HKCU\Software\RadarSystemLite\RadarSystemLite，
+    // 与旧版本留下的注册表键同一条路径。
+    QCoreApplication::setOrganizationName(QStringLiteral("RadarSystemLite"));
     QCoreApplication::setApplicationName(QStringLiteral("RadarSystemLite"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
 

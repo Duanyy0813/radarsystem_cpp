@@ -3,6 +3,9 @@
 本仓库当前开发分支为 `lite`，交付物是 **RadarSystemLite**：一个 Qt6/C++ 桌面程序，
 在同一时间轴下同步采集、落盘、回放六路传感器数据，供毫米波雷达 + 视觉的研究与数据采集使用。
 
+最新发布：**v0.2.0**（2026-12-03），下载 `RadarSystemLite-0.2.0-win64.zip`：
+[GitHub Release](https://github.com/Duanyy0813/radarsystem_cpp/releases/tag/v0.2.0)。
+
 | 通道 | 传感器 | 接口 | 采集产物 |
 | --- | --- | --- | --- |
 | ① RGB 视频 | RealSense（或普通 UVC 相机） | USB 3.0 | `video.avi`（MJPEG，原始分辨率） |
@@ -14,6 +17,12 @@
 
 界面左侧是可滚动的全部控制，右侧是 3×2 六路预览；每一路都有独立的连接/开始开关，
 互不依赖。现场操作步骤见 [docs/使用说明-Lite.txt](docs/使用说明-Lite.txt)。
+
+## 界面演示
+
+[![RadarSystem Lite 采集界面](docs/assets/capture-ui.gif)](docs/assets/capture-ui.mp4)
+
+点击动图查看完整视频：[docs/assets/capture-ui.mp4](docs/assets/capture-ui.mp4)。
 
 ## 构建
 

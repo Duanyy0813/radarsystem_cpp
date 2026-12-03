@@ -22,9 +22,14 @@
 
 输出（默认 <采集目录>/pose3d/）：
   pose3d.csv        逐帧逐关节长表：像素坐标、可见度、深度、米制 XYZ、相对 XYZ
-  pose3d.json       逐帧结构：是否检出、覆盖率、33 关节
+  pose3d.json       逐帧结构：是否检出、覆盖率、关节列表
   run_info.json     本次参数 + 使用的标定快照（可复现）
   pose_overlay.avi  2D 骨架叠加视频（--no-overlay 关闭）
+
+默认只输出 15 个雷达级大关节（head/neck/肩/肘/腕/骨盆/髋/膝/踝），
+去掉眼、耳、嘴、手指、脚跟/脚尖；需要 MediaPipe 原始 33 关节时加
+--joint-set full。所有 3D 关节默认做「中值 + One-Euro」时序平滑，
+--smooth none 可关闭。
 
 用法（Python 3.10~3.12；3.13 还没有 mediapipe 轮子）：
   pip install -r tools/pose/requirements-pose3d.txt
@@ -69,7 +74,50 @@ JOINTS = [
     "left_ankle", "right_ankle", "left_heel", "right_heel",
     "left_foot_index", "right_foot_index",
 ]
-L_HIP, R_HIP = 23, 24
+
+# 雷达级骨骼：只保留大关节，去掉眼、耳、嘴、手指、脚跟/脚尖。
+# head 取 MediaPipe nose；neck/pelvis 由肩/髋中点派生。
+BODY_JOINTS = [
+    "head", "neck",
+    "left_shoulder", "right_shoulder",
+    "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist",
+    "pelvis",
+    "left_hip", "right_hip",
+    "left_knee", "right_knee",
+    "left_ankle", "right_ankle",
+]
+BODY_SOURCE = {
+    "head": "nose",
+    "left_shoulder": "left_shoulder",
+    "right_shoulder": "right_shoulder",
+    "left_elbow": "left_elbow",
+    "right_elbow": "right_elbow",
+    "left_wrist": "left_wrist",
+    "right_wrist": "right_wrist",
+    "left_hip": "left_hip",
+    "right_hip": "right_hip",
+    "left_knee": "left_knee",
+    "right_knee": "right_knee",
+    "left_ankle": "left_ankle",
+    "right_ankle": "right_ankle",
+}
+BODY_DERIVED = {
+    "neck": ("left_shoulder", "right_shoulder"),
+    "pelvis": ("left_hip", "right_hip"),
+}
+BODY_CONNECTIONS = [
+    ("head", "neck"),
+    ("neck", "left_shoulder"), ("neck", "right_shoulder"),
+    ("left_shoulder", "right_shoulder"),
+    ("neck", "pelvis"),
+    ("left_shoulder", "left_elbow"), ("left_elbow", "left_wrist"),
+    ("right_shoulder", "right_elbow"), ("right_elbow", "right_wrist"),
+    ("pelvis", "left_hip"), ("pelvis", "right_hip"),
+    ("left_hip", "right_hip"),
+    ("left_hip", "left_knee"), ("left_knee", "left_ankle"),
+    ("right_hip", "right_knee"), ("right_knee", "right_ankle"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +380,169 @@ def sample_depth(zmap, u, v, radius):
     return float(np.median(vals)), int(vals.size)
 
 
+def landmark_point(name, lm, vw, vh, zmap, aligner, min_visibility, radius):
+    """单个 MediaPipe 关键点 → 像素 + 相机系 XYZ。"""
+    u = float(lm.x) * vw
+    v = float(lm.y) * vh
+    vis = float(lm.visibility) if lm.visibility is not None else 1.0
+    z_m = x_m = y_m = None
+    n_valid = 0
+    if (zmap is not None and vis >= min_visibility
+            and 0 <= u < vw and 0 <= v < vh):
+        z, n_valid = sample_depth(zmap, int(round(u)), int(round(v)), radius)
+        if z > 0:
+            z_m = z
+            x_m = (u - aligner.ppxc) * z / aligner.fxc
+            y_m = (v - aligner.ppyc) * z / aligner.fyc
+    return {"name": name, "u": u, "v": v, "vis": vis,
+            "x": x_m, "y": y_m, "z": z_m, "mp_z": float(lm.z),
+            "n_depth": n_valid}
+
+
+def midpoint_point(name, a, b):
+    """由两个关节派生中点；XYZ 要求两点都有值，避免单侧深度造成偏移。"""
+    def mean(key):
+        va, vb = a.get(key), b.get(key)
+        return None if va is None or vb is None else (va + vb) / 2.0
+    return {
+        "name": name,
+        "u": (a["u"] + b["u"]) / 2.0,
+        "v": (a["v"] + b["v"]) / 2.0,
+        "vis": min(a["vis"], b["vis"]),
+        "x": mean("x"), "y": mean("y"), "z": mean("z"),
+        "mp_z": (a["mp_z"] + b["mp_z"]) / 2.0,
+        "n_depth": int(a.get("n_depth", 0)) + int(b.get("n_depth", 0)),
+    }
+
+
+def body_points(by_name):
+    """按 BODY_JOINTS 顺序组装精简骨骼，缺失的派生关节现场计算。"""
+    out = []
+    for name in BODY_JOINTS:
+        if name in by_name:
+            out.append(by_name[name])
+            continue
+        a, b = BODY_DERIVED[name]
+        out.append(midpoint_point(name, by_name[a], by_name[b]))
+    return out
+
+
+def _median_filter_nan(values, window=3):
+    """对含 None 的序列做滑动中值，保留 None 空洞。"""
+    if window < 3:
+        return list(values)
+    half = window // 2
+    out = list(values)
+    for i, v in enumerate(values):
+        if v is None:
+            continue
+        vals = [x for x in values[max(0, i - half):i + half + 1]
+                if x is not None]
+        if len(vals) >= 2:
+            out[i] = float(np.median(vals))
+    return out
+
+
+def _alpha(cutoff, dt):
+    if cutoff <= 0:
+        return 1.0
+    tau = 1.0 / (2.0 * math.pi * cutoff)
+    return 1.0 / (1.0 + tau / dt)
+
+
+def _one_euro(values, times, min_cutoff=1.0, beta=0.5, d_cutoff=1.0):
+    """One-Euro 低通：静止时强平滑，快速运动时自动放宽截止频率。"""
+    out = [None] * len(values)
+    x_prev = None
+    dx_prev = 0.0
+    t_prev = None
+    for i, (v, t) in enumerate(zip(values, times)):
+        if v is None:
+            continue
+        if x_prev is None or t_prev is None:
+            x_prev, dx_prev, t_prev = float(v), 0.0, float(t)
+            out[i] = float(v)
+            continue
+        dt = (float(t) - t_prev) / 1000.0
+        if dt <= 0:
+            dt = 1e-3
+        if dt > 0.5:  # 长时间缺帧后重新起步，避免拖尾
+            x_prev, dx_prev, t_prev = float(v), 0.0, float(t)
+            out[i] = float(v)
+            continue
+        dx = (float(v) - x_prev) / dt
+        a_d = _alpha(d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * dx_prev
+        cutoff = min_cutoff + beta * abs(dx_hat)
+        a = _alpha(cutoff, dt)
+        x_hat = a * float(v) + (1.0 - a) * x_prev
+        out[i] = x_hat
+        x_prev, dx_prev, t_prev = x_hat, dx_hat, float(t)
+    return out
+
+
+def smooth_frame_records(frames, names, joint_set, min_cutoff=1.0,
+                         beta=0.5, d_cutoff=1.0, median=3):
+    """按关节做中值 + One-Euro 平滑，再重建派生关节/骨盆相对坐标。"""
+    times = [f.get("tsMs") or 0 for f in frames]
+    measured = [n for n in names
+                if not (joint_set == "body" and n in BODY_DERIVED)]
+    for name in measured:
+        xs, ys, zs = [], [], []
+        for f in frames:
+            j = next((p for p in (f.get("joints") or [])
+                      if p.get("name") == name), None)
+            if j is None or any(j.get(k) is None for k in ("x", "y", "z")):
+                xs.append(None)
+                ys.append(None)
+                zs.append(None)
+            else:
+                xs.append(float(j["x"]))
+                ys.append(float(j["y"]))
+                zs.append(float(j["z"]))
+        if median and median >= 3:
+            xs = _median_filter_nan(xs, median)
+            ys = _median_filter_nan(ys, median)
+            zs = _median_filter_nan(zs, median)
+        xs = _one_euro(xs, times, min_cutoff, beta, d_cutoff)
+        ys = _one_euro(ys, times, min_cutoff, beta, d_cutoff)
+        zs = _one_euro(zs, times, min_cutoff, beta, d_cutoff)
+        for f, x, y, z in zip(frames, xs, ys, zs):
+            j = next((p for p in (f.get("joints") or [])
+                      if p.get("name") == name), None)
+            if j is not None:
+                j["x"], j["y"], j["z"] = x, y, z
+
+    for f in frames:
+        if not f.get("detected"):
+            continue
+        by_name = {j["name"]: j for j in f.get("joints") or []}
+        if joint_set == "body":
+            by_name["neck"] = midpoint_point(
+                "neck", by_name["left_shoulder"], by_name["right_shoulder"])
+            by_name["pelvis"] = midpoint_point(
+                "pelvis", by_name["left_hip"], by_name["right_hip"])
+            f["joints"] = [by_name[n] for n in names]
+            p = by_name["pelvis"]
+            root = (np.array([p["x"], p["y"], p["z"]])
+                    if p["z"] is not None else None)
+        else:
+            l, r = by_name["left_hip"], by_name["right_hip"]
+            root = (np.array([(l["x"] + r["x"]) / 2,
+                              (l["y"] + r["y"]) / 2,
+                              (l["z"] + r["z"]) / 2])
+                    if l["z"] is not None and r["z"] is not None else None)
+        f["root"] = (None if root is None else
+                     [round(float(x), 4) for x in root])
+        for p in f["joints"]:
+            if p["z"] is not None and root is not None:
+                p["xr"] = p["x"] - root[0]
+                p["yr"] = p["y"] - root[1]
+                p["zr"] = p["z"] - root[2]
+            else:
+                p["xr"] = p["yr"] = p["zr"] = None
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -357,6 +568,19 @@ def main():
     ap.add_argument("--out", default=None, help="输出目录，默认 <采集目录>/pose3d")
     ap.add_argument("--model-complexity", type=int, default=1, choices=(0, 1, 2),
                     help="MediaPipe 模型：0 最快 1 默认 2 最准（默认 1）")
+    ap.add_argument("--joint-set", choices=("body", "full"), default="body",
+                    help="输出关节集：body=15 个雷达级大关节（默认），"
+                         "full=MediaPipe 33 关节")
+    ap.add_argument("--smooth", choices=("oneeuro", "none"), default="oneeuro",
+                    help="时序平滑：oneeuro=中值+One-Euro（默认），none=不平滑")
+    ap.add_argument("--smooth-median", type=int, default=3,
+                    help="平滑前的中值窗口（0/1=不做，默认 3）")
+    ap.add_argument("--smooth-min-cutoff", type=float, default=1.0,
+                    help="One-Euro 最低截止频率 Hz（默认 1.0；越小越稳、越滞后）")
+    ap.add_argument("--smooth-beta", type=float, default=0.5,
+                    help="One-Euro 速度系数（默认 0.5；越大越跟手）")
+    ap.add_argument("--smooth-d-cutoff", type=float, default=1.0,
+                    help="One-Euro 速度低通截止 Hz（默认 1.0）")
     ap.add_argument("--min-visibility", type=float, default=0.5,
                     help="关节参与 3D/覆盖率的可见度阈值（默认 0.5）")
     ap.add_argument("--radius", type=int, default=2,
@@ -441,7 +665,13 @@ def main():
         static_image_mode=False, model_complexity=args.model_complexity,
         enable_segmentation=False, min_detection_confidence=0.5,
         min_tracking_confidence=0.5)
-    connections = list(mp_solutions.pose.POSE_CONNECTIONS)
+    out_names = BODY_JOINTS if args.joint_set == "body" else JOINTS
+    if args.joint_set == "body":
+        name_to_idx = {name: i for i, name in enumerate(out_names)}
+        connections = [(name_to_idx[a], name_to_idx[b])
+                       for a, b in BODY_CONNECTIONS]
+    else:
+        connections = [tuple(c) for c in mp_solutions.pose.POSE_CONNECTIONS]
 
     writer = None
     if not args.no_overlay:
@@ -503,39 +733,42 @@ def main():
         pts = []
         if lms is not None:
             detected_frames += 1
-            pts = []
-            for name, lm in zip(JOINTS, lms):
-                u = float(lm.x) * vw
-                v = float(lm.y) * vh
-                vis = float(lm.visibility) if lm.visibility is not None else 1.0
-                z_m = x_m = y_m = None
-                n_valid = 0
-                if (zmap is not None and vis >= args.min_visibility and 0 <= u < vw
-                        and 0 <= v < vh):
-                    z, n_valid = sample_depth(zmap, int(round(u)), int(round(v)),
-                                              args.radius)
-                    if z > 0:
-                        z_m = z
-                        x_m = (u - aligner.ppxc) * z / aligner.fxc
-                        y_m = (v - aligner.ppyc) * z / aligner.fyc
-                        depth_hits += 1
-                    else:
-                        depth_misses += 1
-                pts.append({"name": name, "u": u, "v": v, "vis": vis,
-                            "x": x_m, "y": y_m, "z": z_m, "mp_z": float(lm.z),
-                            "n_depth": n_valid})
-                if vis >= args.min_visibility:
-                    joint_total += 1
-                    if z_m is not None:
-                        joint_depth += 1
-            # 骨盆中心与相对坐标
-            hip_l, hip_r = pts[L_HIP], pts[R_HIP]
-            if hip_l["z"] is not None and hip_r["z"] is not None:
-                root = np.array([(hip_l["x"] + hip_r["x"]) / 2,
-                                 (hip_l["y"] + hip_r["y"]) / 2,
-                                 (hip_l["z"] + hip_r["z"]) / 2])
+            lm_by_name = dict(zip(JOINTS, lms))
+            if args.joint_set == "body":
+                by_name = {
+                    name: landmark_point(name, lm_by_name[src], vw, vh,
+                                         zmap, aligner, args.min_visibility,
+                                         args.radius)
+                    for name, src in BODY_SOURCE.items()
+                }
+                pts = body_points(by_name)
             else:
-                root = None
+                pts = [landmark_point(name, lm, vw, vh, zmap, aligner,
+                                      args.min_visibility, args.radius)
+                       for name, lm in zip(JOINTS, lms)]
+                by_name = {p["name"]: p for p in pts}
+            for p in pts:
+                if p["vis"] >= args.min_visibility:
+                    joint_total += 1
+                    if p["z"] is not None:
+                        joint_depth += 1
+                if p["z"] is None:
+                    depth_misses += 1
+                else:
+                    depth_hits += 1
+            # 骨盆中心与相对坐标
+            if args.joint_set == "body":
+                pelvis = pts[out_names.index("pelvis")]
+                root = (None if pelvis["z"] is None else
+                        np.array([pelvis["x"], pelvis["y"], pelvis["z"]]))
+            else:
+                hip_l, hip_r = by_name["left_hip"], by_name["right_hip"]
+                if hip_l["z"] is not None and hip_r["z"] is not None:
+                    root = np.array([(hip_l["x"] + hip_r["x"]) / 2,
+                                     (hip_l["y"] + hip_r["y"]) / 2,
+                                     (hip_l["z"] + hip_r["z"]) / 2])
+                else:
+                    root = None
             for p in pts:
                 if p["z"] is not None and root is not None:
                     p["xr"] = p["x"] - root[0]
@@ -544,17 +777,6 @@ def main():
                 else:
                     p["xr"] = p["yr"] = p["zr"] = None
             joints = pts
-            for idx, p in enumerate(pts):
-                csv_rows.append([
-                    k, ts_ms, idx, p["name"],
-                    "%.2f" % p["u"], "%.2f" % p["v"], "%.3f" % p["vis"],
-                    "" if p["z"] is None else "%.4f" % p["z"],
-                    "" if p["x"] is None else "%.4f" % p["x"],
-                    "" if p["y"] is None else "%.4f" % p["y"],
-                    "" if p["xr"] is None else "%.4f" % p["xr"],
-                    "" if p["yr"] is None else "%.4f" % p["yr"],
-                    "" if p["zr"] is None else "%.4f" % p["zr"],
-                    0 if p["z"] is None else 1, p["n_depth"]])
             frame_records.append({
                 "frame": k, "tsMs": ts_ms,
                 "depthTsMs": depth_ts_used,
@@ -568,7 +790,7 @@ def main():
                                   "detected": False, "root": None, "joints": []})
 
         if writer is not None and lms is not None:
-            frame = overlay_frame(rgb, lms, pts if lms else [], connections,
+            frame = overlay_frame(rgb, pts if lms else [], connections,
                                   vw, vh, k, ts_ms)
             writer.write(frame)
         elif writer is not None:
@@ -582,6 +804,28 @@ def main():
     if writer is not None:
         writer.release()
 
+    if args.smooth != "none":
+        smooth_frame_records(
+            frame_records, out_names, args.joint_set,
+            min_cutoff=args.smooth_min_cutoff, beta=args.smooth_beta,
+            d_cutoff=args.smooth_d_cutoff, median=args.smooth_median)
+
+    csv_rows = []
+    for f in frame_records:
+        if not f.get("detected"):
+            continue
+        for idx, p in enumerate(f.get("joints") or []):
+            csv_rows.append([
+                f["frame"], f["tsMs"], idx, p["name"],
+                "%.2f" % p["u"], "%.2f" % p["v"], "%.3f" % p["vis"],
+                "" if p.get("z") is None else "%.4f" % p["z"],
+                "" if p.get("x") is None else "%.4f" % p["x"],
+                "" if p.get("y") is None else "%.4f" % p["y"],
+                "" if p.get("xr") is None else "%.4f" % p["xr"],
+                "" if p.get("yr") is None else "%.4f" % p["yr"],
+                "" if p.get("zr") is None else "%.4f" % p["zr"],
+                0 if p.get("z") is None else 1, p.get("n_depth", 0)])
+
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["frame", "tsMs", "jointIndex", "joint",
@@ -591,7 +835,8 @@ def main():
         w.writerows(csv_rows)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"capture": cap,
-                   "joints": JOINTS,
+                   "jointSet": args.joint_set,
+                   "joints": out_names,
                    "frames": frame_records}, f, ensure_ascii=False, indent=1)
 
     align_mean = (sum(align_valid_ratio) / len(align_valid_ratio)
@@ -600,6 +845,15 @@ def main():
         "capture": cap,
         "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "args": vars(args),
+        "jointSet": args.joint_set,
+        "outputJoints": out_names,
+        "smoothing": {
+            "type": args.smooth,
+            "median": args.smooth_median,
+            "minCutoffHz": args.smooth_min_cutoff,
+            "beta": args.smooth_beta,
+            "dCutoffHz": args.smooth_d_cutoff,
+        },
         "mediapipeModelComplexity": args.model_complexity,
         "colorIntrinsics": cal["color"]["intrinsics"],
         "depthIntrinsics": cal["depth"]["intrinsics"],
@@ -625,7 +879,7 @@ def main():
         print("警告：深度对齐覆盖率偏低，检查 camera_info.json 的档位/内外参是否与该批数据一致")
 
 
-def overlay_frame(rgb, lms, pts, connections, w, h, frame_idx, ts_ms):
+def overlay_frame(rgb, pts, connections, w, h, frame_idx, ts_ms):
     import cv2
     img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     vis_min = 0.5
@@ -638,10 +892,15 @@ def overlay_frame(rgb, lms, pts, connections, w, h, frame_idx, ts_ms):
         if p["vis"] >= vis_min:
             color = (0, 200, 255) if p["z"] is None else (0, 0, 255)
             cv2.circle(img, (int(p["u"]), int(p["v"])), 3, color, -1, cv2.LINE_AA)
-    root = None
-    hip_l, hip_r = pts[L_HIP], pts[R_HIP]
-    if hip_l["z"] is not None and hip_r["z"] is not None:
-        root = (hip_l["z"] + hip_r["z"]) / 2
+    by_name = {p["name"]: p for p in pts}
+    pelvis = by_name.get("pelvis")
+    if pelvis is not None and pelvis["z"] is not None:
+        root = pelvis["z"]
+    else:
+        hip_l, hip_r = by_name.get("left_hip"), by_name.get("right_hip")
+        root = (None if (hip_l is None or hip_r is None
+                         or hip_l["z"] is None or hip_r["z"] is None)
+                else (hip_l["z"] + hip_r["z"]) / 2)
     text = "frame %d  t=%d" % (frame_idx, ts_ms)
     if root is not None:
         text += "  pelvis Z=%.2f m" % root

@@ -135,11 +135,11 @@ def main():
     print(f"已发送 {frames} 帧 / {seq} 包（{frames * FRAME_BYTES / 1e6:.1f} MB）"
           + (f"，故意丢了 {dropped} 包" if dropped else ""))
     # 上位机把 Q 取反摆正之后，距离就在第 rb 列（正值方向），多普勒在慢时间
-    # FFT 的第 db 个 bin；RD 速度维补零到 2×LOOPS 点，原 bin db 变成第 2*db 个
-    # bin，fftshift 后零速在第 LOOPS 行，所以显示行 = (2*db + LOOPS) % (2*LOOPS)。
+    # FFT 的第 db 个 bin；速度维与脉冲数同点数（LOOPS，不补零），fftshift 后
+    # 零速在第 LOOPS/2 行，所以显示行 = (db + LOOPS//2) % LOOPS。
     # IWR_EXPECT_PEAK 直接照这个填。
     print(f"预期 RD 亮点：距离像素 {args.rb}，"
-          f"多普勒行 {(2 * args.db + LOOPS) % (2 * LOOPS)}（零速在第 {LOOPS} 行）")
+          f"多普勒行 {(args.db + LOOPS // 2) % LOOPS}（零速在第 {LOOPS // 2} 行）")
     return 0
 
 

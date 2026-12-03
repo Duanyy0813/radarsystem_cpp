@@ -18,6 +18,8 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -26,6 +28,7 @@
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGroupBox>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,7 +53,9 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -151,6 +156,8 @@ public:
         placeholder_ = text;
         image_ = QImage();
         dirty_ = false;
+        imageRect_ = QRectF();
+        markedCell_ = QPoint(-1, -1);
         update();
     }
     QString text() const { return placeholder_; }
@@ -167,6 +174,41 @@ public:
         image_ = image;
         dirty_ = true;
     }
+    // RD 谱用：单击某一格时回调 (图像列, 图像行)，行 0 在图像顶部。
+    void setCellClickHandler(std::function<void(int, int)> fn)
+    {
+        cellClick_ = std::move(fn);
+        setCursor(cellClick_ ? Qt::CrossCursor : Qt::ArrowCursor);
+    }
+    // 在图上用方框标出上一次点中的单元（图像坐标；(-1,-1) = 清除）。
+    void setMarkedCell(const QPoint &cell)
+    {
+        markedCell_ = cell;
+        update();
+    }
+    // 只显示图像的某个子区域（RD 谱裁窗用）：空矩形 = 全幅。图像变尺寸时
+    // 自动与之求交，不会越界。
+    void setSourceRect(const QRect &r)
+    {
+        sourceRect_ = r;
+        update();
+    }
+    // 面板标题行归这个视图管：点选 RD 单元后把坐标追加在标题后面，
+    // 一直留在屏幕上，直到下一次点选（不依赖鼠标悬停）。
+    void setCaptionLabel(QLabel *caption)
+    {
+        caption_ = caption;
+        baseCaption_ = caption ? caption->text() : QString();
+    }
+    void setCellText(const QString &text)
+    {
+        if (!caption_) {
+            return;
+        }
+        caption_->setText(text.isEmpty()
+                              ? baseCaption_
+                              : baseCaption_ + QStringLiteral("  ·  ") + text);
+    }
     void present()
     {
         if (dirty_) {
@@ -175,6 +217,10 @@ public:
         }
     }
     void setSmooth(bool on) { smooth_ = on; }
+    // RD 谱专用：最近邻放满整个面板。以前按「物理像素整数倍」放大会为了凑整
+    // 在四周留黑边，窗口越大余量越多（全屏时尤其明显）；现在按可用区域等比
+    // 铺满，单元边界仍是硬边（不插值），只是每格占 4~5 个物理像素不再严格相等。
+    void setPixelExact(bool on) { pixelExact_ = on; }
 
 protected:
     void paintEvent(QPaintEvent *) override
@@ -187,12 +233,80 @@ protected:
                        Qt::AlignCenter | Qt::TextWordWrap, placeholder_);
             return;
         }
-        QSize target = image_.size();
+        p.setRenderHint(QPainter::SmoothPixmapTransform, smooth_ && !pixelExact_);
+        // 显示窗口：默认为整幅图；配置了子区域就只画那一块（仍按最近邻放大）
+        QRect src = sourceRect_.isNull() ? image_.rect()
+                                         : sourceRect_.intersected(image_.rect());
+        if (src.isEmpty()) {
+            src = image_.rect();
+        }
+        paintSrc_ = src;
+        if (pixelExact_) {
+            const qreal dpr = devicePixelRatioF();
+            const int dw = int(std::lround(width() * dpr));
+            const int dh = int(std::lround(height() * dpr));
+            const double s = std::min(double(dw) / double(src.width()),
+                                      double(dh) / double(src.height()));
+            const int tw = std::clamp(int(std::lround(src.width() * s)), 1, dw);
+            const int th = std::clamp(int(std::lround(src.height() * s)), 1, dh);
+            const int x0 = (dw - tw) / 2;
+            const int y0 = (dh - th) / 2;
+            // 逻辑坐标下的图像矩形：鼠标点击用它换算单元格。
+            imageRect_ = QRectF(x0 / dpr, y0 / dpr, tw / dpr, th / dpr);
+            // 目标矩形取整到物理像素（原点也是整数），最近邻采样不会产生
+            // 半像素发虚，也不会在四周留出随窗口变大的黑边。
+            p.scale(1.0 / dpr, 1.0 / dpr);
+            p.drawImage(QRect(x0, y0, tw, th), image_, src);
+            // 点选标记：在设备像素坐标系里画 1 px 白框 + 外侧黑框，任何底色都看得见。
+            if (markedCell_.x() >= 0 && markedCell_.y() >= 0 && src.contains(markedCell_)) {
+                const double sx = double(tw) / double(src.width());
+                const double sy = double(th) / double(src.height());
+                const QRect cell(x0 + int(std::lround((markedCell_.x() - src.left()) * sx)),
+                                 y0 + int(std::lround((markedCell_.y() - src.top()) * sy)),
+                                 std::max(1, int(std::lround(sx))),
+                                 std::max(1, int(std::lround(sy))));
+                p.setPen(QPen(QColor(0, 0, 0), 0));
+                p.drawRect(cell.adjusted(-1, -1, 1, 1));
+                p.setPen(QPen(QColor(255, 255, 255), 0));
+                p.drawRect(cell);
+            }
+            return;
+        }
+        QSize target = src.size();
         target.scale(size(), Qt::KeepAspectRatio);
         QRect r(QPoint(0, 0), target);
         r.moveCenter(rect().center());
-        p.setRenderHint(QPainter::SmoothPixmapTransform, smooth_);
-        p.drawImage(r, image_);
+        imageRect_ = r;
+        p.drawImage(r, image_, src);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (!cellClick_ || image_.isNull()) {
+            return;
+        }
+        // 右键：取消当前点选（清标记和标题行里的坐标），不用先点别处
+        if (event->button() == Qt::RightButton) {
+            if (markedCell_.x() >= 0 || markedCell_.y() >= 0) {
+                markedCell_ = QPoint(-1, -1);
+                setCellText(QString());
+                update();
+            }
+            return;
+        }
+        if (event->button() != Qt::LeftButton
+            || imageRect_.isEmpty() || !imageRect_.contains(event->position())) {
+            return;
+        }
+        const QPointF rel = (event->position() - imageRect_.topLeft());
+        const QRect src = paintSrc_.isEmpty() ? image_.rect() : paintSrc_;
+        int x = src.left() + int(rel.x() / imageRect_.width() * src.width());
+        int y = src.top() + int(rel.y() / imageRect_.height() * src.height());
+        x = std::clamp(x, src.left(), src.right());
+        y = std::clamp(y, src.top(), src.bottom());
+        markedCell_ = QPoint(x, y);
+        update();
+        cellClick_(x, y);
     }
 
 private:
@@ -200,6 +314,14 @@ private:
     QString placeholder_;
     bool dirty_ = false;
     bool smooth_ = false;
+    bool pixelExact_ = false;
+    QRectF imageRect_;                 // 图像在控件逻辑坐标中的位置（点击换算用）
+    QRect sourceRect_;                 // 显示窗口（图像坐标；空 = 全幅）
+    QRect paintSrc_;                   // 上一次实际绘制的源区域（点击换算用）
+    QPoint markedCell_{-1, -1};        // 点选标记（图像坐标）
+    std::function<void(int, int)> cellClick_;
+    QLabel *caption_ = nullptr;        // 面板标题（点选坐标显示在它后面）
+    QString baseCaption_;
 };
 
 namespace {
@@ -216,6 +338,7 @@ public:
             auto *cap = new QLabel(v.first, this);
             cap->setStyleSheet(QStringLiteral("color:#444; font-weight:bold;"));
             caps_.append(cap);
+            v.second->setCaptionLabel(cap);
             v.second->setParent(this);
             v.second->show();
         }
@@ -547,6 +670,7 @@ LiteMainWindow::LiteMainWindow(QWidget *parent)
             // 导出最后一帧的（IWR_RD_DUMP），这里清掉就永远是空图。
             iwrRdLabel_->setPixmap(QPixmap());
             iwrRdLabel_->setText(QStringLiteral("IWR6843 RD 谱"));
+            iwrRdLabel_->setCellText(QString());
             // 停流后别把最后一帧的读数留在状态栏上，会让人以为还在更新。
             // 峰值字段不清：自测要在停流之后才核对它（清掉就把校验结果变成 -1）
             iwrStatsText_.clear();
@@ -773,7 +897,10 @@ void LiteMainWindow::loadUiSettings()
     selectItem(iwrPortCombo_, s.value(QStringLiteral("iwrPort")).toString());
     selectItem(cameraProfileCombo_, s.value(QStringLiteral("cameraProfile")).toString());
     selectItem(cameraCombo_, s.value(QStringLiteral("cameraSource")).toString());
+    hwRdView_ = s.value(QStringLiteral("rdHuaweiView")).toRect();
+    iwrRdView_ = s.value(QStringLiteral("rdTiView")).toRect();
     s.endGroup();
+    applyRdViewCrop();
 
     // 深度依赖视频：加载顺序可能让深度先被勾上，这里统一兜一次底
     if (saveDepthCheck_ && saveDepthCheck_->isChecked() && saveVideoCheck_) {
@@ -794,6 +921,8 @@ void LiteMainWindow::saveUiSettings() const
     if (iwrPortCombo_) s.setValue(QStringLiteral("iwrPort"), iwrPortCombo_->currentText());
     if (cameraProfileCombo_) s.setValue(QStringLiteral("cameraProfile"), cameraProfileCombo_->currentData().toString());
     if (cameraCombo_) s.setValue(QStringLiteral("cameraSource"), cameraCombo_->currentData().toString());
+    s.setValue(QStringLiteral("rdHuaweiView"), hwRdView_);
+    s.setValue(QStringLiteral("rdTiView"), iwrRdView_);
     s.endGroup();
 }
 
@@ -1107,6 +1236,13 @@ void LiteMainWindow::buildUi()
     speechCheck_->setChecked(true);
     speechCheck_->setToolTip(QStringLiteral("播报「开始采集 / 采集完成」，不念倒计时。\n"
                                             "开启时点下按钮后要等这句念完才真正开录（约 1 秒）"));
+    calibModeCheck_ = new QCheckBox(QStringLiteral("标定模式"), capBox);
+    calibModeCheck_->setToolTip(QStringLiteral(
+        "TI / 华为：预览 RD 不做均值 MTI，并改按 SNR 着色（仍用 jet）\n"
+        "（0 dB = 全图噪声中值，+60 dB 饱和），静止目标（角反）留在零速行；\n"
+        "SkyRely：AT+MEAN=00，不减当前帧静目标（已连接时需复位重开，断流 2~4 s）。\n"
+        "只改预览与设备输出：huawei.dat / ti.bin 仍是原始数据；\n"
+        "skyrely.dat 记录设备当前输出，标定采集中会包含静目标。"));
     captureSecondsSpin_ = new QSpinBox(capBox);
     captureSecondsSpin_->setRange(1, 3600);
     captureSecondsSpin_->setValue(10);
@@ -1126,10 +1262,13 @@ void LiteMainWindow::buildUi()
     capGrid->setHorizontalSpacing(6);
     capGrid->setVerticalSpacing(4);
     QCheckBox *saveChecks[] = {saveVideoCheck_, saveDepthCheck_, saveRadarCheck_,
-                               iwrSaveCheck_, saveInfraredCheck_, saveSkyCheck_, speechCheck_};
-    for (int i = 0; i < 7; ++i) {
+                               iwrSaveCheck_, saveInfraredCheck_, saveSkyCheck_,
+                               speechCheck_, calibModeCheck_};
+    for (int i = 0; i < 8; ++i) {
         capGrid->addWidget(saveChecks[i], i / 2, i % 2);
     }
+    connect(calibModeCheck_, &QCheckBox::toggled,
+            this, &LiteMainWindow::applyCalibrationMode);
 
     auto *stopAllButton = new QPushButton(QStringLiteral("全部停止"), capBox);
     stopAllButton->setToolTip(QStringLiteral("停止采集并关闭全部传感器（退出程序前也会自动执行）"));
@@ -1185,10 +1324,18 @@ void LiteMainWindow::buildUi()
     depthLabel_->setToolTip(QStringLiteral("RealSense Z16 伪彩，近蓝远红"));
 
     rdMapLabel_ = makeView(QStringLiteral("华为雷达 RD 谱（等待雷达帧）"));
-    rdMapLabel_->setToolTip(QStringLiteral("华为雷达的距离-多普勒功率图"));
+    rdMapLabel_->setToolTip(QStringLiteral(
+        "华为雷达的距离-多普勒功率图。横 = 距离单元、纵 = 多普勒单元（零速居中），\n"
+        "最近邻放大铺满面板（不平滑），一格 = 一个 RD 单元。\n"
+        "单击某一格：距离/速度显示在本图标题行（保留到下次点击），右键取消点选。\n"
+        "显示窗口可用左侧「RD 显示范围...」裁剪（例如取中间 64×64 变成正方形）。"));
 
     iwrRdLabel_ = makeView(QStringLiteral("IWR6843 RD 谱"));
-    iwrRdLabel_->setToolTip(QStringLiteral("距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加"));
+    iwrRdLabel_->setToolTip(QStringLiteral(
+        "距离（横）× 多普勒（纵，零速居中），12 通道功率和非相干累加。\n"
+        "最近邻放大铺满面板（不平滑），一格 = 一个 RD 单元。\n"
+        "单击某一格：距离/速度显示在本图标题行（保留到下次点击），右键取消点选。\n"
+        "显示窗口可用左侧「RD 显示范围...」裁剪（例如取中间 64×64 变成正方形）。"));
 
     infraredLabel_ = makeView(QStringLiteral("红外热像（打开红外后显示）"));
     infraredLabel_->setToolTip(QStringLiteral("Mars 热像 256×192，180° 旋转（行倒序+左右翻转）+ 1%/99% AGC 铁红伪彩；镜像方向可用 RADAR_IR_MIRROR=0 切换"));
@@ -1201,9 +1348,16 @@ void LiteMainWindow::buildUi()
     // 视角交互只在 UI 侧重画（点数少，重绘很便宜），不动工作线程。
     skyLabel_->installEventFilter(this);
     skyLabel_->setCursor(Qt::OpenHandCursor);
-    // RD / 点云 / 红外的缩放用平滑；视频与深度保持快速缩放，省主线程时间。
-    rdMapLabel_->setSmooth(true);
-    iwrRdLabel_->setSmooth(true);
+    // RD 谱按最近邻铺满面板：128×128 的每个单元显示成硬边方块，
+// 不做平滑插值（否则相邻单元混色、看不清单个单元）。
+    // 红外 / 点云仍是平滑缩放：前者是小图放大，后者是矢量重绘，方块化没意义。
+    rdMapLabel_->setSmooth(false);
+    iwrRdLabel_->setSmooth(false);
+    rdMapLabel_->setPixelExact(true);
+    iwrRdLabel_->setPixelExact(true);
+    // 点选单元：RD 图一格 = 一个距离/多普勒 bin，换算成米和 m/s 弹提示 + 写日志
+    rdMapLabel_->setCellClickHandler([this](int x, int y) { onHuaweiRdCellClicked(x, y); });
+    iwrRdLabel_->setCellClickHandler([this](int x, int y) { onIwrRdCellClicked(x, y); });
     infraredLabel_->setSmooth(true);
     skyLabel_->setSmooth(true);
 
@@ -1238,9 +1392,16 @@ void LiteMainWindow::buildUi()
         "选择一个采集会话目录，按 sync.csv 的时间轴同步回放已保存的通道：\n"
         "video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw / skyrely.dat"
         "（有哪些放哪些）\n回放只读文件，不会改写采集数据"));
+    rdViewButton_ = new QPushButton(QStringLiteral("RD 显示范围..."), statusBox);
+    rdViewButton_->setToolTip(QStringLiteral(
+        "裁剪两张 RD 图的显示区域（只影响预览，不改数据）：\n"
+        "例如华为 64×128、TI 128×64 可以各自裁成居中的正方形，\n"
+        "也可以按距离/多普勒 bin 指定起止范围。"));
     statusCol->addLayout(statusRow);
     statusCol->addWidget(loadDataButton_);
+    statusCol->addWidget(rdViewButton_);
     sensorCol->addWidget(statusBox);
+    connect(rdViewButton_, &QPushButton::clicked, this, &LiteMainWindow::showRdViewDialog);
 
     auto *logBox = new QGroupBox(QStringLiteral("运行日志"), center);
     auto *logCol = new QVBoxLayout(logBox);
@@ -1340,7 +1501,7 @@ void LiteMainWindow::buildDataPipeline()
     // ---- 处理线程（只算 RD 谱）----
     // FFTW 的 planner 不能与 execute 并发，计划必须在启线程之前建好
     RdWorker::warmUpFft(RadarProtocol::kDopplerLoops); // 128：多普勒 FFT
-    RdWorker::warmUpFft(256);                          // 2×128：距离 FFT（补零到 256）
+    RdWorker::warmUpFft(128);                          // 距离 FFT（128 点，与采样数一致）
     rdWorker_ = new RdWorker();
     rdWorker_->moveToThread(&rdThread_);
     connect(&rdThread_, &QThread::finished, rdWorker_, &QObject::deleteLater);
@@ -1854,6 +2015,7 @@ void LiteMainWindow::loadDataFile()
     if (iwrRdLabel_) {
         iwrRdLabel_->setPixmap(QPixmap());
         iwrRdLabel_->setText(QStringLiteral("IWR6843 RD 谱"));
+        iwrRdLabel_->setCellText(QString());
     }
     lastCamImage_ = QImage();
     if (videoLabel_) {
@@ -3576,6 +3738,41 @@ void LiteMainWindow::setCaptureMode(bool on)
     }
 }
 
+void LiteMainWindow::applyCalibrationMode(bool on)
+{
+    // TI / 华为：关掉均值 MTI，RD 谱改按 dB 功率显示（0 dB = 本帧最强单元，
+    // 下限 -60 dB）。worker 只负责出预览 RD 图，落盘仍是原始 ADC / 串口整帧，
+    // 所以标定数据照样能按普通采集回放、离线处理。
+    if (rdWorker_) {
+        QMetaObject::invokeMethod(rdWorker_, "setMtiEnabled", Qt::QueuedConnection,
+                                  Q_ARG(bool, !on));
+        QMetaObject::invokeMethod(rdWorker_, "setDbScale", Qt::QueuedConnection,
+                                  Q_ARG(bool, on));
+    }
+    if (iwrRdWorker_) {
+        QMetaObject::invokeMethod(iwrRdWorker_, "setMtiEnabled", Qt::QueuedConnection,
+                                  Q_ARG(bool, !on));
+        QMetaObject::invokeMethod(iwrRdWorker_, "setDbScale", Qt::QueuedConnection,
+                                  Q_ARG(bool, on));
+    }
+    // SkyRely 的静目标扣减在设备端（AT+MEAN），工作模式下改配置必须复位重开：
+    // 串口会断 2~4 s（先等停流确认，再重开+复位）。采集中切换也没拦：标定本来
+    // 就不要求帧连续，但断流期间 skyrely.dat 会缺帧，sync.csv 对应行留空。
+    if (skyRely_) {
+        if (on && recorder_ && recorder_->isRecording()) {
+            logMessage(QStringLiteral("[标定] 采集中切换 SkyRely 会复位串口（断流 2~4 s），"
+                                      "这几秒的点云帧不会落盘"));
+        }
+        skyRely_->setKeepStaticTargets(on);
+    }
+    logMessage(QStringLiteral("[标定] 模式%1：TI/华为预览%2均值 MTI、%3SNR 色标（jet）；"
+                              "SkyRely %4当前帧静目标")
+                   .arg(on ? QStringLiteral("开") : QStringLiteral("关"))
+                   .arg(on ? QStringLiteral("不做") : QStringLiteral("做"))
+                   .arg(on ? QStringLiteral("显示") : QStringLiteral("线性"))
+                   .arg(on ? QStringLiteral("不减") : QStringLiteral("减")));
+}
+
 void LiteMainWindow::onRecordClicked()
 {
     if (replay_ && replay_->isPlaying()) {
@@ -3865,7 +4062,190 @@ void LiteMainWindow::clearHuaweiRd()
     if (rdMapLabel_) {
         rdMapLabel_->setPixmap(QPixmap());
         rdMapLabel_->setText(QStringLiteral("华为雷达 RD 谱（等待雷达帧）"));
+        rdMapLabel_->setCellText(QString());
     }
+}
+
+void LiteMainWindow::applyRdViewCrop()
+{
+    // 空矩形 = 全幅；LiveView 会与实际图像尺寸求交，不会越界。
+    if (rdMapLabel_) {
+        rdMapLabel_->setSourceRect(hwRdView_);
+    }
+    if (iwrRdLabel_) {
+        iwrRdLabel_->setSourceRect(iwrRdView_);
+    }
+}
+
+void LiteMainWindow::showRdViewDialog()
+{
+    // 图像尺寸以当前帧为准；还没出图时用已知几何（华为 64×128，TI 128×64）
+    Iwr6843Params ti;
+    QString err;
+    if (!parseIwr6843Config(iwrConfigPath_, &ti, &err)) {
+        ti = Iwr6843Params();
+    }
+    const QSize hwSize = lastRdImage_.isNull()
+                             ? QSize(64, RadarProtocol::kDopplerLoops)
+                             : lastRdImage_.size();
+    const QSize tiSize = lastIwrRdImage_.isNull()
+                             ? QSize(ti.numAdcSamples, ti.rdVelocityBins())
+                             : lastIwrRdImage_.size();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("RD 显示范围"));
+    auto *grid = new QGridLayout(&dlg);
+    grid->setHorizontalSpacing(8);
+    grid->setVerticalSpacing(6);
+    int row = 0;
+
+    auto makeSpin = [&dlg](int maxExclusive, int value) {
+        auto *sp = new QSpinBox(&dlg);
+        sp->setRange(0, std::max(0, maxExclusive - 1));
+        sp->setValue(std::clamp(value, 0, std::max(0, maxExclusive - 1)));
+        return sp;
+    };
+    // 返回 {距离起, 距离止, 多普勒起, 多普勒止} 的四个 spin
+    auto addSection = [&](const QString &name, const QSize &sz, const QRect &cur) {
+        auto *title = new QLabel(QStringLiteral("%1：%2 距离 × %3 多普勒")
+                                     .arg(name)
+                                     .arg(sz.width())
+                                     .arg(sz.height()),
+                                 &dlg);
+        title->setStyleSheet(QStringLiteral("font-weight:bold;"));
+        grid->addWidget(title, row++, 0, 1, 5);
+        const QRect full(0, 0, sz.width(), sz.height());
+        const QRect c = cur.isNull() ? full : cur.intersected(full);
+        auto *x0 = makeSpin(sz.width(), c.isNull() ? 0 : c.left());
+        auto *x1 = makeSpin(sz.width(), c.isNull() ? sz.width() - 1 : c.right());
+        auto *y0 = makeSpin(sz.height(), c.isNull() ? 0 : c.top());
+        auto *y1 = makeSpin(sz.height(), c.isNull() ? sz.height() - 1 : c.bottom());
+        grid->addWidget(new QLabel(QStringLiteral("距离 bin"), &dlg), row, 0);
+        grid->addWidget(x0, row, 1);
+        grid->addWidget(new QLabel(QStringLiteral("–"), &dlg), row, 2);
+        grid->addWidget(x1, row, 3);
+        ++row;
+        grid->addWidget(new QLabel(QStringLiteral("多普勒行"), &dlg), row, 0);
+        grid->addWidget(y0, row, 1);
+        grid->addWidget(new QLabel(QStringLiteral("–"), &dlg), row, 2);
+        grid->addWidget(y1, row, 3);
+        ++row;
+        auto *btnSquare = new QPushButton(QStringLiteral("居中方形"), &dlg);
+        auto *btnFull = new QPushButton(QStringLiteral("全幅"), &dlg);
+        auto *btnRow = new QHBoxLayout();
+        btnRow->addWidget(btnSquare);
+        btnRow->addWidget(btnFull);
+        btnRow->addStretch(1);
+        grid->addLayout(btnRow, row++, 0, 1, 4);
+        connect(btnSquare, &QPushButton::clicked, &dlg, [=]() {
+            const int side = std::min(sz.width(), sz.height());
+            x0->setValue((sz.width() - side) / 2);
+            x1->setValue((sz.width() - side) / 2 + side - 1);
+            y0->setValue((sz.height() - side) / 2);
+            y1->setValue((sz.height() - side) / 2 + side - 1);
+        });
+        connect(btnFull, &QPushButton::clicked, &dlg, [=]() {
+            x0->setValue(0);
+            x1->setValue(sz.width() - 1);
+            y0->setValue(0);
+            y1->setValue(sz.height() - 1);
+        });
+        return std::array<QSpinBox *, 4>{x0, x1, y0, y1};
+    };
+
+    const auto hwSpins = addSection(QStringLiteral("华为 RD"), hwSize, hwRdView_);
+    const auto tiSpins = addSection(QStringLiteral("TI RD"), tiSize, iwrRdView_);
+    auto *note = new QLabel(QStringLiteral(
+        "只裁剪显示窗口，不改数据处理与落盘。\n"
+        "裁出的区域会等比放大铺满面板：不是正方形时，每个单元会被拉成矩形。"), &dlg);
+    note->setStyleSheet(QStringLiteral("color:#555;"));
+    grid->addWidget(note, row++, 0, 1, 5);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    grid->addWidget(buttons, row, 0, 1, 5);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+    const auto toRect = [](const std::array<QSpinBox *, 4> &sp) {
+        int x0 = sp[0]->value();
+        int x1 = sp[1]->value();
+        int y0 = sp[2]->value();
+        int y1 = sp[3]->value();
+        if (x0 > x1) std::swap(x0, x1);
+        if (y0 > y1) std::swap(y0, y1);
+        return QRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    };
+    hwRdView_ = toRect(hwSpins);
+    iwrRdView_ = toRect(tiSpins);
+    applyRdViewCrop();
+    saveUiSettings();
+    logMessage(QStringLiteral("[RD] 显示范围：华为 %1×%2（距离 %3–%4、多普勒 %5–%6），"
+                              "TI %7×%8（距离 %9–%10、多普勒 %11–%12）")
+                   .arg(hwRdView_.width()).arg(hwRdView_.height())
+                   .arg(hwRdView_.left()).arg(hwRdView_.right())
+                   .arg(hwRdView_.top()).arg(hwRdView_.bottom())
+                   .arg(iwrRdView_.width()).arg(iwrRdView_.height())
+                   .arg(iwrRdView_.left()).arg(iwrRdView_.right())
+                   .arg(iwrRdView_.top()).arg(iwrRdView_.bottom()));
+}
+
+void LiteMainWindow::onHuaweiRdCellClicked(int rangeBin, int dopplerRow)
+{
+    // 华为：64 距离 bin × 128 多普勒行；实信号 128 点 FFT 只取前一半，
+    // ΔR 0.16 m（不再用 256 点补零的 0.08 m 超分）、Δv 0.07 m/s，
+    // fftshift 后零速在第 64 行（与 RdWorker 的显示行一一对应）。
+    constexpr double kRangeResM = 0.16;
+    constexpr double kVelResMps = 0.07;
+    const int zeroRow = RadarProtocol::kDopplerLoops / 2;
+    const double rangeM = rangeBin * kRangeResM;
+    const double velMps = (dopplerRow - zeroRow) * kVelResMps;
+    const QString text =
+        QStringLiteral("华为 RD 单元 r=%1 d=%2：距离 %3 m，速度 %4 m/s")
+            .arg(rangeBin)
+            .arg(dopplerRow)
+            .arg(rangeM, 0, 'f', 2)
+            .arg(velMps, 0, 'f', 2);
+    if (rdMapLabel_) {
+        // 点一次就一直显示在面板标题行（不依赖鼠标悬停/按住），直到下一次点选
+        rdMapLabel_->setMarkedCell(QPoint(rangeBin, dopplerRow));
+        rdMapLabel_->setCellText(QStringLiteral("r=%1 d=%2  %3 m  %4 m/s")
+                                     .arg(rangeBin)
+                                     .arg(dopplerRow)
+                                     .arg(rangeM, 0, 'f', 2)
+                                     .arg(velMps, 0, 'f', 2));
+    }
+    logMessage(QStringLiteral("[RD] ") + text);
+}
+
+void LiteMainWindow::onIwrRdCellClicked(int rangeBin, int dopplerRow)
+{
+    // TI：分辨率全部从当前配置推出来（换 2 GHz 配置后点击读数会跟着变）。
+    Iwr6843Params p;
+    QString err;
+    if (!parseIwr6843Config(iwrConfigPath_, &p, &err)) {
+        p = Iwr6843Params();   // 配置读不到时用默认波形，与 worker 的兜底一致
+    }
+    const int rows = p.rdVelocityBins();
+    const double rangeM = rangeBin * p.rangeResolutionM();
+    const double velMps = (dopplerRow - rows / 2) * p.rdVelocityResolutionMps();
+    const QString text =
+        QStringLiteral("TI RD 单元 r=%1 d=%2：距离 %3 m，速度 %4 m/s")
+            .arg(rangeBin)
+            .arg(dopplerRow)
+            .arg(rangeM, 0, 'f', 2)
+            .arg(velMps, 0, 'f', 2);
+    if (iwrRdLabel_) {
+        // 点一次就一直显示在面板标题行（不依赖鼠标悬停/按住），直到下一次点选
+        iwrRdLabel_->setMarkedCell(QPoint(rangeBin, dopplerRow));
+        iwrRdLabel_->setCellText(QStringLiteral("r=%1 d=%2  %3 m  %4 m/s")
+                                     .arg(rangeBin)
+                                     .arg(dopplerRow)
+                                     .arg(rangeM, 0, 'f', 2)
+                                     .arg(velMps, 0, 'f', 2));
+    }
+    logMessage(QStringLiteral("[RD] ") + text);
 }
 
 void LiteMainWindow::paintRd()
@@ -4171,7 +4551,7 @@ void LiteMainWindow::refreshIwrStatusLabel()
     }
     if (iwrPeakX_ >= 0) {
         if (iwrPeakDetected_) {
-            // 速度维补零到 2×loops：一列 = 一个更细的多普勒 bin，零速在第 loops 行
+            // 速度维与多普勒 FFT 点数一致（loops），零速在第 loops/2 行
             const Iwr6843Params &ip = iwr_->params();
             const int zeroRow = ip.rdVelocityBins() / 2;
             const double v = (iwrPeakY_ - zeroRow) * ip.rdVelocityResolutionMps();

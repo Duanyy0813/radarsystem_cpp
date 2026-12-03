@@ -114,6 +114,9 @@ public:
 public slots:
     void openPort(const QString &portName, int baud);
     void closePort();
+    // 标定模式：AT+MEAN=00 让设备「不减当前帧静态目标」。设备只在命令模式
+    // 收 AT 指令，工作模式下改配置必须复位重开，这里自动处理（断流 2~4 s）。
+    void setKeepStaticTargets(bool on);
 
 signals:
     void frameReady(const SkyRelyFrame &frame);
@@ -154,6 +157,10 @@ private:
     // 启动探测期间读到的帧只用于判断"是否真的在推流"，不投给 UI/录制：
     // 探测失败会复位设备，提前投递会让上层误以为已启动并开始采集。
     bool suppressFrames_ = true;
+    // 标定模式：true = 不扣当前帧静目标（AT+MEAN=00）
+    bool keepStatic_ = false;
+    QString lastPort_;
+    int lastBaud_ = SkyRelyProtocol::kDefaultBaud;
 };
 
 // 门面：与主界面同线程，线程/串口生命周期在内部管理。
@@ -169,6 +176,9 @@ public:
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     bool isOpening() const { return requested_.load(std::memory_order_acquire) && !isRunning(); }
     qint64 framesEmitted() const { return frames_.load(std::memory_order_relaxed); }
+    // 标定模式：不扣当前帧静目标（角反定位）。未连接时记住，下次打开生效；
+    // 已连接时自动复位重开设备以应用 AT+MEAN。
+    void setKeepStaticTargets(bool on);
 
     // 自动找 CP210x（VID_10C4&PID_EA60），找不到返回空
     static QString autoPortName();

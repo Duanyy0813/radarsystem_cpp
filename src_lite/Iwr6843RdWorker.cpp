@@ -32,6 +32,13 @@ inline QRgb jet(float v)
     const int b = static_cast<int>(255.0f * std::clamp(std::min(four + 0.5f, -four + 2.5f), 0.0f, 1.0f));
     return qRgb(r, g, b);
 }
+
+// 标定模式的显示口径与华为一致：0 dB = 全图噪声中值，+60 dB 以上饱和，
+// 仍用与常规预览相同的 jet 色图。实测（capture_2026-11-19）：关 MTI 时
+// 0.15 m 静止泄漏最高（+67 dB），2.55 m 的人约 +38~46 dB、3.3 m 约 +50 dB，
+// 背景多数在 0~10 dB。若以本帧最大值为满量程，目标会被泄漏压到 -30 dB
+// 附近，jet 上就是深蓝/近黑，几乎看不见。
+constexpr double kCalibSnrDb = 60.0;
 } // namespace
 
 Iwr6843RdWorker::Iwr6843RdWorker(QObject *parent)
@@ -52,10 +59,10 @@ void Iwr6843RdWorker::setParams(const Iwr6843Params &params)
     QMutexLocker lock(&mutex_);
     params_ = params;
     rangeFft_.reset(params_.numAdcSamples);
-    // 距离维保持 128 点 FFT（不补零）；速度维补零到 2×loops（64→128），
-    // 只加密频率采样，零速位置与最大不模糊速度都不变。
+    // 距离维 N 点 FFT（N = 采样数）、速度维 loops 点 FFT（loops = 脉冲数），
+    // 两个维度都不补零：FFT 点数与采样数一致。
     dopplerFft_.reset(params_.rdVelocityBins());
-    // Hann：快时间 N 点、慢时间 loops 点（补零部分不参与加窗）
+    // Hann：快时间 N 点、慢时间 loops 点
     hannFast_.resize(size_t(params_.numAdcSamples));
     for (int i = 0; i < params_.numAdcSamples; ++i) {
         hannFast_[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * M_PI * i / params_.numAdcSamples));
@@ -100,6 +107,16 @@ void Iwr6843RdWorker::setCaptureMode(bool on)
     captureMode_ = on;
     // 切换后第一帧立刻出图：否则进入采集后可能还要等满一个间隔
     lastAcceptedTsMs_ = 0;
+}
+
+void Iwr6843RdWorker::setMtiEnabled(bool on)
+{
+    mtiEnabled_.store(on, std::memory_order_relaxed);
+}
+
+void Iwr6843RdWorker::setDbScale(bool on)
+{
+    dbScale_.store(on, std::memory_order_relaxed);
 }
 
 void Iwr6843RdWorker::enqueueFrame(const QByteArray &frame, qint64 tsMs, bool gapFilled)
@@ -194,7 +211,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     }
     const int n = p.numAdcSamples;
     const int loops = p.numLoops;
-    const int dbins = p.rdVelocityBins(); // 速度维 FFT 点数（补零到 2×loops）
+    const int dbins = p.rdVelocityBins(); // 速度维 FFT 点数（= loops，不补零）
     const int rx = p.numRx;
     const int tx = p.numTx;
     const int chirps = p.chirpsPerFrame();
@@ -234,7 +251,7 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         }
     }
 
-    // ---- 3/4/5/6. 慢时间：均值 MTI → Hann → 补零 → dopplerFFT → fftshift → 非相干累加 ----
+    // ---- 3/4/5/6. 慢时间：均值 MTI → Hann → loops 点 dopplerFFT → fftshift → 非相干累加 ----
     //
     // TDM MIMO 下 TX 轮流发，每个 TX 各自是一条慢时间序列（chirp 序 c = k*tx+t），
     // 所以按 TX 分别做多普勒 FFT，再把 numTx×numRx 个虚拟通道的功率直接相加。
@@ -244,15 +261,15 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // 剩下的起伏量做变迹，不会把"窗函数的直流"混进来 —— 顺序反过来的话，
     // 减掉的是加窗后序列的加权均值，会多留一层窗引起的肩部。
     //
-    // 补零只在 FFT 输入缓冲的后半段写 0：Hann 与均值都只用真实的 loops 个样本。
-    // FFT 点数翻倍只是把频率采样加密一倍，零速从第 loops/2 行移到第 loops 行，
-    // 最大不模糊速度不变（观测时长没变）。
+    // 多普勒 FFT 点数与脉冲数一致（loops 点，不补零）：每个 bin 就是真实
+    // 速度分辨率对应的间隔，零速在 dbins/2 行。
     //
     // fftshift 在写回时就做掉：第 k 个 FFT bin 落到 (k + dbins/2) % dbins 行，
     // 零速正好在中间行。不做 shift 的话零速在第 0 行，卷到图的上下两侧，
     // 看起来就像"总有一个速度不为 0 的亮点"。
     auto &power = power_;
     std::fill(power.begin(), power.end(), 0.0);
+    const bool mti = mtiEnabled_.load(std::memory_order_relaxed);
     for (int t = 0; t < tx; ++t) {
         for (int r = 0; r < rx; ++r) {
             for (int rb = 0; rb < n; ++rb) {
@@ -261,15 +278,20 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
                     const int c = k * tx + t;
                     const std::complex<float> v = cube[size_t((qint64(c) * rx + r) * n + rb)];
                     buf[size_t(k)] = v;
-                    mean += v;
+                    if (mti) {
+                        mean += v;
+                    }
                 }
-                mean /= float(loops);
-                for (int k = 0; k < loops; ++k) {
-                    buf[size_t(k)] = (buf[size_t(k)] - mean) * hs[size_t(k)];
-                }
-                // 上一轮 FFT 写过 buf，补零段必须每帧显式清掉
-                for (int k = loops; k < dbins; ++k) {
-                    buf[size_t(k)] = std::complex<float>(0.0f, 0.0f);
+                if (mti) {
+                    mean /= float(loops);
+                    for (int k = 0; k < loops; ++k) {
+                        buf[size_t(k)] = (buf[size_t(k)] - mean) * hs[size_t(k)];
+                    }
+                } else {
+                    // 标定模式：不去零速，只加慢时间窗
+                    for (int k = 0; k < loops; ++k) {
+                        buf[size_t(k)] *= hs[size_t(k)];
+                    }
                 }
                 dopplerFft_.forward(buf.data());
                 double *dst = power.data() + size_t(rb) * size_t(dbins);
@@ -299,6 +321,9 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
     // 以及峰值坐标（bestX=距离、bestY=速度行）都不变。
     QImage img(n, dbins, QImage::Format_RGB32);
     img.fill(Qt::black);
+    // 标定模式按 SNR 着色：10·log10(p / 噪声中值) 映射到同一张 jet 色图
+    // （0..60 dB）；常规预览仍是线性功率 / 本帧最大值。
+    const bool dbScale = dbScale_.load(std::memory_order_relaxed);
     double bestLinear = -1.0;
     int bestX = -1;
     int bestY = -1;
@@ -306,8 +331,12 @@ QImage Iwr6843RdWorker::buildRd(const QByteArray &frame, int *peakX, int *peakY,
         QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(k));
         for (int rb = 0; rb < n; ++rb) {
             const double val = power.data()[size_t(rb) * size_t(dbins) + size_t(k)];
-            const float v = static_cast<float>(std::clamp(val / maxVal, 0.0, 1.0));
-            dst[rb] = jet(v);
+            if (!dbScale) {
+                dst[rb] = jet(static_cast<float>(std::clamp(val / maxVal, 0.0, 1.0)));
+            } else {
+                const double snrDb = 10.0 * std::log10(std::max(val, 1e-300) / noise);
+                dst[rb] = jet(static_cast<float>(std::clamp(snrDb / kCalibSnrDb, 0.0, 1.0)));
+            }
             // 单调函数：线性最大值就是 dB 最大值。原来每格一次 log10
             // （16384 次/帧）纯属浪费，笔记本上这块能省下可观的 CPU。
             if (val > bestLinear) {

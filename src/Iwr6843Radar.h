@@ -61,37 +61,42 @@ struct Iwr6843Params
         return slopeMHzPerUs * (double(numAdcSamples) / (adcRateKsps / 1000.0)) / 1000.0;
     }
     double rangeResolutionM() const { return 0.299792458 / (2.0 * bandwidthGHz()); }
+    // 与 TI mmwdemo_rfparser.c 相同的中心频率：
+    // start + bandwidth/2 + adcStart × slope
+    double centerFreqGHz() const
+    {
+        return startFreqGHz + bandwidthGHz() * 0.5
+               + adcStartTimeUs * slopeMHzPerUs / 1000.0;
+    }
     // 不模糊距离 = N × 距离分辨率（等价于 c·Fs/(2S)，这里用已在米制下的
     // rangeResolutionM 相乘，避免再混一次单位）
     double maxRangeM() const { return double(numAdcSamples) * rangeResolutionM(); }
     double velocityResolutionMps() const
     {
         // 波长必须用 c=299792458 或 GHz 版的 0.2998——写成 0.2998/(f_GHz*1e9)
-        // 会得到 1e-12 m 量级的假波长，速度刻度整体错 1e9 倍
-        const double lambda = 0.299792458 / startFreqGHz;
+        // 会得到 1e-12 m 量级的假波长，速度刻度整体错 1e9 倍。
+        // 中心频率要含 bandwidth/2 与 ADC 起始的斜坡偏移（与 TI RF parser 一致）。
+        const double lambda = 0.299792458 / centerFreqGHz();
         // T_obs = numLoops × 同一 TX 的慢时间间隔。TDM MIMO 下三个 TX 轮流发，
         // 所以同一 TX 的相邻 chirp 隔了 numTx 个 chirp 周期。
         return lambda / (2.0 * numLoops * slowTimeIntervalUs() * 1e-6);
     }
-    // 一个 chirp 从开始到下一个 chirp 开始的时间：idle + adc 起始 + 采样 + ramp 尾。
-    // 这里少算 adcStartTime 与采样时长会让速度刻度整体偏大 —— 31 µs 与真实的
-    // 44.24 µs 差 43%，13.4 m/s 其实应该是 9.4 m/s。
-    double chirpTimeUs() const
-    {
-        const double sampleUs = double(numAdcSamples) / (adcRateKsps / 1000.0);
-        return idleTimeUs + adcStartTimeUs + sampleUs + rampEndUs;
-    }
+    // 一个 chirp 的重复周期 = idle + ramp。rampEndTime 是斜坡的总时长
+    // （ADC 采样在斜坡内完成：adcStartTime + numAdcSamples/Fs < rampEndTime），
+    // 与 TI mmwdemo_rfparser.c 的 chirpInterval 定义一致；不能再把
+    // adcStartTime 和采样时长加一遍，否则速度刻度整体偏小 43%。
+    double chirpTimeUs() const { return idleTimeUs + rampEndUs; }
     // 同一 TX 的慢时间采样间隔（TDM：三个 TX 轮流，所以要乘 numTx）
     double slowTimeIntervalUs() const { return double(numTx) * chirpTimeUs(); }
     double maxVelocityMps() const
     {
-        const double lambda = 0.299792458 / startFreqGHz;
+        const double lambda = 0.299792458 / centerFreqGHz();
         return lambda / (4.0 * slowTimeIntervalUs() * 1e-6);
     }
-    // RD 谱的速度维补零到 2×numLoops（当前 64→128）点：频率 bin 间距减半，
-    // 但观测时长不变，所以最大不模糊速度仍是 maxVelocityMps()。
-    int rdVelocityBins() const { return numLoops * 2; }
-    double rdVelocityResolutionMps() const { return velocityResolutionMps() / 2.0; }
+    // RD 谱的速度维点数 = numLoops（当前 64），与采样数一致、不补零。
+    // 每个 bin 的速度间隔就是真实分辨率 velocityResolutionMps()。
+    int rdVelocityBins() const { return numLoops; }
+    double rdVelocityResolutionMps() const { return velocityResolutionMps(); }
     double dataRateMBps() const
     {
         return double(frameBytes()) / (framePeriodMs / 1000.0) / 1e6;

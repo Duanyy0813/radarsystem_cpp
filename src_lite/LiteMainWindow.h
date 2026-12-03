@@ -187,6 +187,8 @@ private:
     void setSerialLowLatency(bool on);
     // 采集开始/结束时要切换的两件事：摄像头是否编原始 JPEG、处理队列是否允许丢帧
     void setCaptureMode(bool on);
+    // 标定模式开关：只影响预览与点云设备输出，不改已落盘的原始数据
+    void applyCalibrationMode(bool on);
     QString sourceDescription() const;
     // 摄像头对齐等待队列：把 RD 结果压一小会儿，等雷达帧之后的那一帧
     // 摄像头画面上库后再配对（详见 .cpp 里的说明）
@@ -201,6 +203,14 @@ private:
     void paintDepth();
     void paintIwrRd();
     void paintSky();
+    // 在 RD 谱上点选一个单元：换算出距离/速度，弹提示并写日志，
+    // 同时在图上用方框标出该单元（图像坐标 x=距离列、y=多普勒行）。
+    void onHuaweiRdCellClicked(int rangeBin, int dopplerRow);
+    void onIwrRdCellClicked(int rangeBin, int dopplerRow);
+    // RD 显示区域：允许只显示图像的一块（例如把华为的中间 64×64 裁成正方形），
+    // 只影响预览，不改变计算与落盘。
+    void showRdViewDialog();
+    void applyRdViewCrop();
     // 打开下拉框选中的 RealSense（返回 false 表示 SDK/设备不可用）
     bool startRealSense();
 
@@ -397,11 +407,17 @@ private:
     QCheckBox *saveRadarCheck_ = nullptr;
     QCheckBox *saveDepthCheck_ = nullptr;
     QCheckBox *speechCheck_ = nullptr;
+    // 标定模式：TI/华为预览不做均值 MTI，SkyRely 走 AT+MEAN=00 不扣静目标
+    QCheckBox *calibModeCheck_ = nullptr;
     QSpinBox *captureSecondsSpin_ = nullptr;
     QPushButton *recordButton_ = nullptr;
     QLabel *recStatusLabel_ = nullptr;
     QLabel *recCountdownLabel_ = nullptr;
 
+    // RD 预览的显示窗口（图像坐标；空 = 全幅），与 QSettings 同步
+    QRect hwRdView_;
+    QRect iwrRdView_;
+    QPushButton *rdViewButton_ = nullptr;
     LiveView *videoLabel_ = nullptr;
     LiveView *rdMapLabel_ = nullptr;
     LiveView *depthLabel_ = nullptr;

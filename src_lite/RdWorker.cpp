@@ -25,6 +25,15 @@ constexpr double kPi = 3.14159265358979323846;
 // 在低配机上要占掉一个核的两三成。
 constexpr int kCapturePreviewIntervalMs = 100;
 
+// 标定模式的显示口径：以「全图的噪声中值」为 0 dB，+60 dB 以上饱和。
+// 取噪声中值而不是本帧最大值，是因为关掉 MTI 后 0 m 的静止泄漏（ADC 直流 +
+// 本振泄漏）比真正的目标高 20~30 dB，一旦以它为满量程，2~3 m 的角反就落在
+// -30 dB 附近、几乎全黑。实测（capture_2026-11-19）：噪声中值 0 dB，各距离
+// 列最大 SNR 的中位数约 39 dB、90% 分位约 50 dB，2~3 m 的目标约 +35~55 dB。
+// 量程取 40 dB 时一半的距离列都会撞满量程，整幅图发白；60 dB 只让最强的
+// 几个回波接近白色，背景压在黑色，目标更容易挑出来。
+constexpr double kCalibSnrDb = 60.0;
+
 // ---------------------------------------------------------------------------
 // FFT 基础设施（与完整版同一套约束，见 src/ProcessingWorker.cpp 的说明）：
 //   * 计划进程级共享，每个长度只建一次；
@@ -143,8 +152,8 @@ struct FrameGeometry
     int dopplerBins = RadarProtocol::kDopplerLoops;
     int virtualRx = RadarProtocol::kVirtualRx;
     int rangeSamples = 128;
-    int rangeFft = 256;
-    int rangeBins = 128;
+    int rangeFft = 128;
+    int rangeBins = 64;
     bool valid = false;
 };
 
@@ -155,8 +164,11 @@ FrameGeometry geometryFor(const RadarFrame &frame)
         return geo;
     }
     geo.rangeSamples = frame.sampleCount;
-    geo.rangeFft = 2 * geo.rangeSamples;
-    geo.rangeBins = geo.rangeSamples;
+    // 实信号采样：128 点 FFT 的前一半（0..Fs/2）才是有意义的正频率，
+    // 后一半是镜像。以前补零到 256 再取前 128，等于把每个距离 bin 插值成
+    // 两个（0.08 m 的"超分"分辨率）；现在按真实分辨率取 64 个 bin（0.16 m）。
+    geo.rangeFft = geo.rangeSamples;
+    geo.rangeBins = geo.rangeSamples / 2;
     geo.valid = geo.dopplerBins >= 8 && geo.rangeBins >= 8;
     return geo;
 }
@@ -191,6 +203,16 @@ void RdWorker::setKeepAllFrames(bool on)
     // 只写一个 bool：真正的裁剪发生在 processPending 里（同一线程读）
     QMutexLocker locker(&mutex_);
     keepAll_ = on;
+}
+
+void RdWorker::setMtiEnabled(bool on)
+{
+    mtiEnabled_.store(on, std::memory_order_relaxed);
+}
+
+void RdWorker::setDbScale(bool on)
+{
+    dbScale_.store(on, std::memory_order_relaxed);
 }
 
 void RdWorker::enqueueFrame(const RadarFrame &frame)
@@ -286,11 +308,14 @@ QImage RdWorker::buildRd(const RadarFrame &frame) const
     const int kDoppler = geo.dopplerBins;      // 128
     const int kVirtualRx = geo.virtualRx;      // 24
     const int kRangeSamples = geo.rangeSamples; // 128
-    const int kRangeFft = geo.rangeFft;         // 256
-    const int kRangeBins = geo.rangeBins;       // 128
+    const int kRangeFft = geo.rangeFft;         // 128（与采样数一致，不补零）
+    const int kRangeBins = geo.rangeBins;       // 64（实信号只取前一半）
 
     // ---- 1) 距离 FFT ----
-    // Python 等价：chirps.reshape(d, vr, s) * range_win → fft(n=256)[:128]
+    // Python 等价：chirps.reshape(d, vr, s) * range_win → fft(n=128)[:64]
+    //
+    // 实信号采样的频谱前后对称，只有前一半（0..Fs/2）是有意义的正频率；
+    // 取 128 点 FFT 的前 64 个 bin，每个 bin 对应真实分辨率，不做补零超分。
     //
     // 缓冲布局是 [vr][r][d]（多普勒维连续）而不是自然顺序的 [d][vr][r]：
     // 后面最热的一步是沿多普勒轴做 3072 次 128 点 FFT，自然布局下每次要按
@@ -312,14 +337,10 @@ QImage RdWorker::buildRd(const RadarFrame &frame) const
         const int d = c / kVirtualRx;
         const int vr = c % kVirtualRx;
         const qsizetype base = qsizetype(c) * kRangeSamples;
-        // 加窗 + 补零都直接写进 FFTW 的输入缓冲（省掉两次 vector 往返）
+        // 加窗直接写进 FFTW 的输入缓冲（省掉两次 vector 往返）
         for (int s = 0; s < kRangeSamples; ++s) {
             const qsizetype idx = base + s;
             rbuf.in[s][0] = (idx < sampleTotal) ? samples[idx] * rangeWin[s] : 0.0;
-            rbuf.in[s][1] = 0.0;
-        }
-        for (int s = kRangeSamples; s < kRangeFft; ++s) {
-            rbuf.in[s][0] = 0.0;
             rbuf.in[s][1] = 0.0;
         }
         executeForward(kRangeFft, rbuf.in, rbuf.out);
@@ -329,11 +350,20 @@ QImage RdWorker::buildRd(const RadarFrame &frame) const
         }
     }
 
-    // ---- 2) 慢时间去均值 + 多普勒加窗 ----
+    // ---- 2) 慢时间（可选去均值 MTI）+ 多普勒加窗 ----
+    // 标定模式关闭 MTI：静止目标（角反）必须留在零速行；huawei.dat 落盘的是
+    // 原始整帧，与这里是否做 MTI 无关。
     const std::vector<double> &dopplerWin = cachedHann(kDoppler);
+    const bool mti = mtiEnabled_.load(std::memory_order_relaxed);
     for (int vr = 0; vr < kVirtualRx; ++vr) {
         for (int r = 0; r < kRangeBins; ++r) {
             Complex *line = cube.data() + cubeIndex(vr, r, 0);
+            if (!mti) {
+                for (int d = 0; d < kDoppler; ++d) {
+                    line[d] *= dopplerWin[d];
+                }
+                continue;
+            }
             Complex mean(0.0, 0.0);
             for (int d = 0; d < kDoppler; ++d) {
                 mean += line[d];
@@ -381,13 +411,30 @@ QImage RdWorker::buildRd(const RadarFrame &frame) const
     // ---- 4) 归一化 + 着色，合成一遍直写 scanLine ----
     // 除法而不是乘倒数：与完整版 rdMap/maxVal 逐位相同，避免最后一位 ulp
     // 差异让个别像素换一档颜色
+    //
+    // 常规预览按线性功率 / 本帧最大值着色；标定模式改按 SNR：
+    // 10·log10(p / 噪声中值)，0 dB..+60 dB 映射到同一张 jet 色图。角反这类
+    // 强静止回波比背景高 30 dB 以上，会落在红/黄段；线性刻度下它们会被
+    // 0 m 的静止泄漏压成近黑。log10 与中值统计只发生在标定模式。
+    const bool dbScale = dbScale_.load(std::memory_order_relaxed);
+    double noise = 1.0;
+    if (dbScale) {
+        std::vector<double> samples(rdMap);
+        const auto mid = samples.begin() + samples.size() / 2;
+        std::nth_element(samples.begin(), mid, samples.end());
+        noise = std::max(*mid, 1e-12);
+    }
     QImage img(kRangeBins, kDoppler, QImage::Format_RGB32);
     for (int d = 0; d < kDoppler; ++d) {
         auto *line = reinterpret_cast<QRgb *>(img.scanLine(d));
         const double *row = rdMap.data() + size_t(d) * kRangeBins;
         for (int r = 0; r < kRangeBins; ++r) {
-            const float v = static_cast<float>(std::clamp(row[r] / maxVal, 0.0, 1.0));
-            line[r] = jetColor(v);
+            if (!dbScale) {
+                line[r] = jetColor(static_cast<float>(std::clamp(row[r] / maxVal, 0.0, 1.0)));
+                continue;
+            }
+            const double snrDb = 10.0 * std::log10(std::max(row[r], 1e-300) / noise);
+            line[r] = jetColor(static_cast<float>(std::clamp(snrDb / kCalibSnrDb, 0.0, 1.0)));
         }
     }
     return img;

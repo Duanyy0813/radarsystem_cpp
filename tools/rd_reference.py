@@ -8,12 +8,12 @@
   2. 快时间维 rangeFFT
   3. 脉冲维均值 MTI（--no-mti 可关）
   4. 脉冲（chirp）维度加 Hann 窗
-  5. 慢时间维补零到 2×loops（64→128）后 dopplerFFT
-  6. 多普勒维 fftshift（零速移到中间第 loops 行）
+  5. 慢时间维 loops 点 dopplerFFT（与脉冲数一致，不补零）
+  6. 多普勒维 fftshift（零速移到中间第 loops/2 行）
   7. 所有虚拟通道（TX×RX）的功率非相干累加
 
 不做去直流、不做多普勒插值、不置 guard、不做时域平滑 —— 这些都会改变 RD 谱
-本身的形状。补零只加密频率采样，不延长观测时长，最大不模糊速度不变。
+本身的形状。距离/多普勒两个 FFT 都用采样点数，不补零。
 
 用法：
     python tools/rd_reference.py captures/capture_2026-11-16_15-00-38 [--frame 0]
@@ -78,14 +78,14 @@ def hann(n):
 
 
 def rd_of_frame(cube, loops, tx, mti=True):
-    """按标准链路算 (range, doppler) 功率图，返回 (n, 2*loops)。"""
+    """按标准链路算 (range, doppler) 功率图，返回 (n, loops)。"""
     chirps, rx, n = cube.shape
-    dbins = 2 * loops                              # 速度维补零到 2×loops
+    dbins = loops                                  # 速度维 = 脉冲数，不补零
     wf = hann(n)                                   # 1. 快时间窗
     x = cube * wf[None, None, :]
     x = np.fft.fft(x, axis=2)                      # 2. rangeFFT（128 点，不补零）
 
-    ws = hann(loops)                               # 4. 脉冲维窗（补零段不加窗）
+    ws = hann(loops)                               # 4. 脉冲维窗
     # 每个 TX 各自一条慢时间序列：chirp 序 c = k*tx + t
     acc = np.zeros((n, dbins), dtype=np.float64)
     for t in range(tx):
@@ -93,8 +93,8 @@ def rd_of_frame(cube, loops, tx, mti=True):
         if mti:                                    # 3. 脉冲维均值 MTI（加窗之前）
             slow = slow - np.mean(slow, axis=0, keepdims=True)
         slow = slow * ws[:, None, None]            # 4. 脉冲维窗
-        dop = np.fft.fft(slow, n=dbins, axis=0)    # 5. dopplerFFT（补零到 2×loops）
-        dop = np.fft.fftshift(dop, axes=0)         # 6. fftshift（零速在第 loops 行）
+        dop = np.fft.fft(slow, n=dbins, axis=0)    # 5. dopplerFFT（loops 点）
+        dop = np.fft.fftshift(dop, axes=0)         # 6. fftshift（零速在第 loops/2 行）
         acc += np.sum(np.abs(dop) ** 2, axis=1).T   # 7. 通道非相干累加 → (range, doppler)
     return acc
 
@@ -153,9 +153,9 @@ def main():
             cube = read_frame(fp, k, n, rx, loops * tx)
             acc = rd_of_frame(cube, loops, tx, mti=not args.no_mti)
             rb, db, snr = peak_of(acc)
-            # 补零到 2×loops 后零速在第 loops 行，bin 间距 = 2*maxV/(2*loops)
-            dbins = 2 * loops
-            v = (db - loops) * (2.0 * float(meta["maxVelocityMps"]) / dbins)
+            # 不补零：零速在第 loops/2 行，bin 间距 = 2*maxV/loops
+            dbins = loops
+            v = (db - loops // 2) * (2.0 * float(meta["maxVelocityMps"]) / dbins)
             print("帧 %3d  峰值 range=%3d  doppler=%2d (零速=%d)  v=%+6.2f m/s  SNR=%5.1f dB"
                   % (k, rb, db, loops, v, snr))
             if args.dump and k == args.frame:
