@@ -10,15 +10,17 @@
 
 【新结构（优先）】在线对齐后只写对齐帧，sync.csv 是唯一的时间记录：
     video.avi / depth.raw / huawei.dat / ti.bin / infrared.raw / skyrely.dat（按启用情况）
-    sync.csv   17 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
+    sync.csv   18 列：pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,
                depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
-               infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
+               infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs,label
+               （label = 本次采集的数据标签，每行重复；旧采集可能只有前 17 列）
     目录里只有上述数据文件 + sync.csv，不再有 metadata.json / session.json /
     ti_metadata.json 或任何 *_timestamps.csv（出现即 WARN）；RealSense 采集会多
     一个 camera_info.json（内参/外参/深度单位），有则校验内容完整。
     各数据文件帧数 = sync.csv 该列非空的行数；锚（雷达）每行都有，其余各路缺帧
     时该列留空、数据文件里少对应帧；未启用通道两列全程留空。
     检查项：无说明文件；表头/pairIdx/tsMs/offsetMs/*ErrMs/maxAbsErrMs 逐项回算；
+    label 列全表一致；
     通道列成对填写或留空；t0 由 tsMs - offsetMs 反推；各路帧数=该列有效行数、字节数从文件
     本身核对；AVI 结构、ICLH/ICLT 完整帧扫描、深度非零抽样、红外原始动态照常检查。
 
@@ -70,14 +72,16 @@ CHIRP_TAIL = 4
 
 OK, WARN = "  ok  ", " WARN "
 
-# 新结构（在线对齐后只写对齐帧）：sync.csv 当前 17 列，一行 = 一个对齐单元。
-# 15 列是加入 SkyRely 之前的历史结构（只有前五路），回放/检查仍要能读。
-SYNC_NEW_HEADER_17 = [
+# 新结构（在线对齐后只写对齐帧）：sync.csv 当前 18 列，一行 = 一个对齐单元。
+# 末尾 label = 本次采集的数据标签（每行重复同一个值，可为空）。
+# 17 列 = 加标签之前的结构，15 列 = 加 SkyRely 之前的结构，回放/检查仍要能读。
+SYNC_NEW_HEADER_18 = [
     "pairIdx", "refModality", "tsMs", "offsetMs",
     "videoTsMs", "videoErrMs", "depthTsMs", "depthErrMs",
     "huaweiTsMs", "huaweiErrMs", "tiTsMs", "tiErrMs",
-    "infraredTsMs", "infraredErrMs", "skyTsMs", "skyErrMs", "maxAbsErrMs",
+    "infraredTsMs", "infraredErrMs", "skyTsMs", "skyErrMs", "maxAbsErrMs", "label",
 ]
+SYNC_NEW_HEADER_17 = SYNC_NEW_HEADER_18[:-1]
 SYNC_NEW_HEADER_15 = [c for c in SYNC_NEW_HEADER_17 if c not in ("skyTsMs", "skyErrMs")]
 NEW_MODS = ("video", "depth", "huawei", "ti", "infrared", "sky")
 TS_TABLES = ("video_timestamps.csv", "depth_timestamps.csv",
@@ -85,10 +89,14 @@ TS_TABLES = ("video_timestamps.csv", "depth_timestamps.csv",
 
 
 def sync_header(path):
-    """只读 sync.csv 的表头（用于新旧结构识别）。"""
+    """只读 sync.csv 的表头（用于新旧结构识别）。
+
+    采集端写的 sync.csv 带 UTF-8 BOM（让 Excel 双击能认出中文 label 列），
+    所以统一用 utf-8-sig 读，BOM 会被自动去掉；不带 BOM 的旧采集同样能读。
+    """
     if not path or not os.path.isfile(path):
         return []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         return next(csv.reader(f), [])
 
 
@@ -442,7 +450,7 @@ def check_sync(report, dirpath, t0, hw_rows, video_rows, depth_rows, ti_rows):
     if not os.path.isfile(path):
         return
     print("\n-- sync.csv（帧同步表）--")
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         all_rows = list(csv.DictReader(f))
     if not all_rows:
         report(WARN, "sync.csv 只有表头")
@@ -534,8 +542,9 @@ def check_sync(report, dirpath, t0, hw_rows, video_rows, depth_rows, ti_rows):
 
 
 def check_new(report, dirpath):
-    """新结构核查：目录里只有数据文件 + sync.csv，帧数/尺寸从文件本身推算。"""
-    print("\n== 新结构：对齐后落盘（只有数据文件 + sync.csv）==")
+    """新结构核查：目录里只有数据文件 + sync.csv，
+    帧数/尺寸从文件本身推算。数据标签是 sync.csv 的 label 列，不再单独落文件。"""
+    print("\n== 新结构：对齐后落盘（数据文件 + sync.csv，标签在 label 列）==")
 
     # 1. 采集目录只留数据文件 + 对齐表：任何说明文件都不该出现
     docs = [n for n in ("metadata.json", "session.json", "ti_metadata.json")
@@ -545,6 +554,11 @@ def check_new(report, dirpath):
     report(OK if not extra else WARN,
            "只有数据文件 + sync.csv（无 metadata/session/ti_metadata/时间戳表）"
            if not extra else f"出现说明文件：{', '.join(extra)}（应删除）")
+
+    # 1b. 旧版本的独立标签文件：现在标签已并入 sync.csv 的 label 列，
+    #     再出现 label.txt 说明是加列之前的采集，提示一下即可（不影响数据）。
+    if os.path.isfile(os.path.join(dirpath, "label.txt")):
+        report(WARN, "存在旧版 label.txt（现应写在 sync.csv 的 label 列，此文件可忽略）")
 
     # 相机标定（只有 RealSense 采集才写）：内参/深度单位/外参必须齐全。
     # 姿态估计、点云反投影都要用；没有这个文件时不做要求（UVC 采集没有）。
@@ -569,20 +583,32 @@ def check_new(report, dirpath):
 
     # 2. sync.csv 表头与逐项回算
     print("\n-- sync.csv（对齐单元表，新结构）--")
-    with open(os.path.join(dirpath, "sync.csv"), encoding="utf-8") as f:
+    with open(os.path.join(dirpath, "sync.csv"), encoding="utf-8-sig") as f:
         reader = csv.reader(f)
         header = next(reader, [])
         raw_rows = list(reader)
-    header_ok = header in (SYNC_NEW_HEADER_17, SYNC_NEW_HEADER_15)
+    header_ok = header in (SYNC_NEW_HEADER_18, SYNC_NEW_HEADER_17, SYNC_NEW_HEADER_15)
     report(OK if header_ok else WARN,
-           f"表头为已知的新结构（{len(header)} 列，pairIdx..maxAbsErrMs）" if header_ok
-           else f"表头不符：期望 {SYNC_NEW_HEADER_17}，实际 {header}")
+           f"表头为已知的新结构（{len(header)} 列，pairIdx..maxAbsErrMs"
+           f"{' + label' if 'label' in header else ''}）" if header_ok
+           else f"表头不符：期望 {SYNC_NEW_HEADER_18}，实际 {header}")
     mods = tuple(m for m in NEW_MODS if m + "TsMs" in header)
     rows = [dict(zip(header, r)) for r in raw_rows if any(x.strip() for x in r)]
     if not rows:
         report(WARN, "sync.csv 只有表头")
         return
     print(f"  {len(rows)} 行 | 基准 {rows[0].get('refModality')} | 列 {len(header)} 个")
+
+    # 数据标签：label 列每行应重复同一个值；空标签 = 本次没选标签。
+    if "label" in header:
+        labels = {r.get("label", "").strip() for r in rows}
+        labels.discard("")
+        if not labels:
+            report(OK, "label 列存在但为空（本次未选标签）")
+        elif len(labels) == 1:
+            report(OK, f"label 列 = {labels.pop()!r}（全表一致）")
+        else:
+            report(WARN, f"label 列出现多个值（同一会话应只有一个）：{sorted(labels)}")
 
     # t0 不再单独落盘：每行 offsetMs = tsMs - t0，任一行都能反推 t0
     t0 = intv(rows[0].get("tsMs")) - intv(rows[0].get("offsetMs"))

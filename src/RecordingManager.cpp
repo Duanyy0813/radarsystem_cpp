@@ -278,6 +278,8 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
         return false;
     }
 
+    // 数据标签不单独建文件：写在 sync.csv 的 label 列（见 openSyncCsv）。
+
     // 相机标定随采集一起落盘：内参/外参/深度单位只跟这次打开的相机有关，
     // 事后做姿态估计、点云反投影都要用，丢了就没法从场景反推标定。
     if (!cfg_.cameraInfoJson.isEmpty()) {
@@ -361,6 +363,24 @@ bool RecordingWriter::start(const RecordWriterConfig &cfg)
     return true;
 }
 
+// sync.csv 用的是最朴素的逗号分隔（Qt/脚本两边都用 split(',') 读），
+// 所以标签里不能出现逗号、双引号、换行 —— 一律换成下划线，宁可标签变丑，
+// 也不能让一行的列数对不上。标签来源是 config/labels.txt，界面侧也会拦一道。
+static QString csvSafeLabel(const QString &raw)
+{
+    QString s = raw.trimmed();
+    if (s.isEmpty()) {
+        return QString();
+    }
+    for (QChar &c : s) {
+        if (c == QLatin1Char(',') || c == QLatin1Char('"') || c == QLatin1Char('\n')
+            || c == QLatin1Char('\r') || c == QLatin1Char('\t')) {
+            c = QLatin1Char('_');
+        }
+    }
+    return s;
+}
+
 void RecordingWriter::openSyncCsv()
 {
     if (syncCsv_.isOpen() || syncHeaderWritten_) {
@@ -376,10 +396,16 @@ void RecordingWriter::openSyncCsv()
     // 某一路这一组有对齐帧时写时刻，数据文件里就有对应的一帧；留空表示该组
     // 缺这一路，数据文件里没有对应帧 —— 下游按「该列非空的行」顺序取第 k 帧。
     // 未启用的通道两列同样留空（留空 ≠ 0，避免被读成"第 0 毫秒"）。
+    // 最后一列 label = 本次采集的数据标签，每行重复，空标签留空。
+    //
+    // 开头写 UTF-8 BOM：label 是中文，而 Excel/WPS 双击打开 CSV 时按本地代码页
+    // （简体中文 Windows = GBK）解释，没有 BOM 就会显示成"绔欑珛"这类乱码。
+    // 读取端（Qt 的 CaptureReplay、各 Python/viz 工具）都已按带 BOM 处理，勿删。
+    syncCsv_.write("\xEF\xBB\xBF", 3);
     syncCsv_.write("pairIdx,refModality,tsMs,offsetMs,"
                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                    "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
-                   "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs\n");
+                   "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs,label\n");
     syncHeaderWritten_ = true;
 }
 
@@ -406,7 +432,8 @@ void RecordingWriter::writeSyncRow(const SessionAligner::Group &g)
         }
         row << QString::number(g.frames[c].tsMs) << QString::number(g.errMs[c]);
     }
-    row << QString::number(g.maxAbsErrMs);
+    row << QString::number(g.maxAbsErrMs)
+        << csvSafeLabel(cfg_.label);  // 末列 label：每行重复本次采集标签
     syncCsv_.write(row.join(QLatin1Char(',')).toUtf8());
     syncCsv_.write("\n");
 }
@@ -953,6 +980,7 @@ bool RecordingManager::start(int durationSec, const QStringList &metaNotes,
     wcfg.videoPeriodHintMs = options_.videoPeriodHintMs;
     wcfg.tiParams = tiParams_;
     wcfg.cameraInfoJson = options_.cameraInfoJson;
+    wcfg.label = options_.label;
     bool writerOk = false;
     QMetaObject::invokeMethod(
         writer_,

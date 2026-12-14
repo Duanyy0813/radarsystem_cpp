@@ -128,6 +128,9 @@ DATA_FILES = [
     # IWR6843 那条链路的 mmwDemo CLI 配置，程序按
     # 包根/config/ → 包根/ → exe 目录 的顺序找
     ("config/iwr6843_config.txt", "config/iwr6843_config.txt"),
+    # 采集标签：每行一个，界面下拉框读取。用户现场可以直接改这个文件，
+    # 不需要重新打包；程序只在文件不存在时自动生成模板。
+    ("config/labels.txt", "config/labels.txt"),
     ("docs/使用说明-Lite.txt", "使用说明.txt"),
     # 骨骼工具（估计 + 3D 查看）：只处理已采集目录，不需要相机在线；
     # 依赖见同目录 requirements-pose3d.txt（Python 3.10~3.12，mediapipe 0.10.x）
@@ -177,6 +180,7 @@ def verify_package(out, media_backend):
     problems = []
     for rel in ["RadarSystemLite.exe", "使用说明.txt",
                 "config/commond_official.txt", "config/iwr6843_config.txt",
+                "config/labels.txt",
                 "tools/DcaNetworkSetup.exe",
                 "tools/pose/pose3d_offline.py", "tools/pose/pose3d_view.py",
                 "tools/pose/requirements-pose3d.txt",

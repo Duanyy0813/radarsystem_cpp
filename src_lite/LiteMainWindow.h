@@ -102,13 +102,13 @@ public:
     // 用来验证"界面卡顿不影响三路采集"——TI 那一路的帧间隔应当纹丝不动。
     void startSessionSelfTest(int seconds, int stallMs = 0);
     // 红外单路自测（--ir-selftest <秒>）：需要 Mars 真机，开流出帧后录 infrared.raw，
-    // 核对字节数/帧数与 sync.csv 17 列表头，然后退出。
+    // 核对字节数/帧数与 sync.csv 18 列表头，然后退出。
     void startInfraredSelfTest(int seconds);
     // 红外重复开关自测（--ir-reopen-selftest <秒>）：同一进程内 开->关->开，
     // 验证长驻会话方案下第二次开启能恢复出图、关闭期间不再转发帧。
     void startInfraredReopenSelfTest(int seconds);
     // SkyRely 单路自测（--sky-selftest <秒> [COMx]）：真机开点云 -> 只保存点云
-    // 采一段 -> 核对 skyrely.dat 记录数、sync.csv 17 列表头与 sky 两列。
+    // 采一段 -> 核对 skyrely.dat 记录数、sync.csv 18 列表头与 sky 两列。
     void startSkyRelySelfTest(int seconds, const QString &portName = QString());
     // 采集文件夹回放自测（--replay-selftest <目录> [秒]）：按真实时间轴回放
     // 会话目录里的全部已保存通道，核对各路确实投递了帧后退出（不需要真机）。
@@ -173,6 +173,11 @@ private:
     // 记住上次的端口/档位/采集选项，下次启动直接恢复；避免每次重插设备都要重选。
     void loadUiSettings();
     void saveUiSettings() const;
+    // 数据标签：config/labels.txt 每行一个，界面下拉框选择，采集时写进 sync.csv 的 label 列。
+    // reloadLabels() 在启动和每次开始采集前调用，文件改动无需重启程序。
+    void reloadLabels();
+    QString captureLabel() const;
+    QString labelsFilePath() const;
     // 同一个物理串口不能被两路同时打开：华为 / SkyRely / IWR6843 三路共用
     // COM 命名空间。who 填 "huawei" / "sky" / "iwr"，返回占用者描述。
     bool portInUseElsewhere(const QString &port, const QString &who, QString *detail) const;
@@ -413,6 +418,8 @@ private:
     QPushButton *recordButton_ = nullptr;
     QLabel *recStatusLabel_ = nullptr;
     QLabel *recCountdownLabel_ = nullptr;
+    // 本次采集的数据标签（来自 config/labels.txt）
+    QComboBox *labelCombo_ = nullptr;
 
     // RD 预览的显示窗口（图像坐标；空 = 全幅），与 QSettings 同步
     QRect hwRdView_;

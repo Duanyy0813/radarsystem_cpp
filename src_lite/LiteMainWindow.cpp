@@ -71,6 +71,16 @@ bool isRadarCommandFrame(const QByteArray &bytes)
     return bytes.size() >= 10 && bytes.startsWith(kCmdHeader) && bytes.endsWith(kCmdTrailer);
 }
 
+// sync.csv 开头带 UTF-8 BOM（让 Excel/WPS 双击能认出中文标签）。
+// 自检里比对表头字符串时必须先去掉，否则第一列会变成 "\xEF\xBB\xBFpairIdx"。
+QByteArray stripBom(QByteArray s)
+{
+    if (s.startsWith("\xEF\xBB\xBF")) {
+        s.remove(0, 3);
+    }
+    return s;
+}
+
 // 采集目录只留数据文件 + sync.csv，自检要的帧数/尺寸直接从 AVI 头读，
 // 不再依赖 metadata.json。偏移与 MjpegAviWriter 写头时一致（dwTotalFrames
 // 在 avih+16，即文件 48；dwWidth/dwHeight 在 64/68）。
@@ -860,6 +870,124 @@ bool LiteMainWindow::portInUseElsewhere(const QString &port, const QString &who,
     return false;
 }
 
+QString LiteMainWindow::labelsFilePath() const
+{
+    // 发布包：包根/config/labels.txt；源码构建：build_lite/config 或仓库根 config。
+    // 启动器会把包根写进 RADAR_APP_ROOT，所以 AppPaths::rootDir() 优先。
+    const QString rel = QStringLiteral("config/labels.txt");
+    const QStringList roots = {
+        AppPaths::rootDir(),
+        QCoreApplication::applicationDirPath(),
+        QDir::currentPath(),
+    };
+    for (const QString &root : roots) {
+        const QString path = QDir(root).filePath(rel);
+        if (QFileInfo::exists(path)) {
+            return path;
+        }
+    }
+    return QDir(AppPaths::rootDir()).filePath(rel);
+}
+
+void LiteMainWindow::reloadLabels()
+{
+    if (!labelCombo_) {
+        return;
+    }
+    const QString path = labelsFilePath();
+    const QString previous = labelCombo_->currentText().trimmed();
+
+    QFile file(path);
+    if (!file.exists()) {
+        // 首次运行生成模板，之后用户直接编辑这个外部文件即可。
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+            file.write(QStringLiteral(
+                "# 采集标签：每行一个；空行和 # 开头的行会被忽略。\n"
+                "# 修改后下次点「开始采集」自动生效；不更改则沿用上一次的标签。\n"
+                "站立\n行走\n坐下\n跌倒\n无人\n").toUtf8());
+            file.close();
+            logMessage(QStringLiteral("[标签] 已生成模板 %1")
+                           .arg(QDir::toNativeSeparators(path)));
+        }
+    }
+
+    QStringList labels;
+    int commaFixed = 0;
+    if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+        file.close();
+        for (QString line : lines) {
+            if (line.startsWith(QChar(0xFEFF))) {
+                line.remove(0, 1); // 兼容记事本保存的 UTF-8 BOM
+            }
+            line = line.trimmed();
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+                continue;
+            }
+            // 标签要落到 sync.csv 的最后一列，逗号会把列数搞乱：
+            // 直接在加载时换成下划线，用户不用去记这条限制。
+            if (line.contains(QLatin1Char(','))) {
+                line.replace(QLatin1Char(','), QLatin1Char('_'));
+                ++commaFixed;
+            }
+            if (line.size() > 64) {
+                line = line.left(64);
+            }
+            if (!labels.contains(line)) {
+                labels.append(line);
+            }
+            if (labels.size() >= 200) {
+                break;
+            }
+        }
+    }
+    if (commaFixed > 0) {
+        logMessage(QStringLiteral("[标签] %1 个标签含逗号，已自动替换为下划线"
+                                  "（sync.csv 用逗号分隔，标签里不能带逗号）")
+                       .arg(commaFixed));
+    }
+
+    QSignalBlocker blocker(labelCombo_);
+    labelCombo_->clear();
+    if (labels.isEmpty()) {
+        labelCombo_->addItem(QStringLiteral("（未配置标签）"));
+        labelCombo_->setEnabled(false);
+        labelCombo_->setToolTip(QStringLiteral(
+            "没有可用的标签。请编辑 %1，每行写一个标签。")
+            .arg(QDir::toNativeSeparators(path)));
+        logMessage(QStringLiteral("[标签] 未读取到有效标签：%1")
+                       .arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    labelCombo_->addItems(labels);
+    labelCombo_->setEnabled(true);
+    labelCombo_->setToolTip(QStringLiteral(
+        "采集标签，来自 %1（每行一个）。\n"
+        "修改文件后下次点「开始采集」自动重新加载；不更改则沿用上一次的标签。")
+        .arg(QDir::toNativeSeparators(path)));
+
+    // 优先保留当前选择（文件可能刚改过），其次恢复上一次采集用的标签。
+    const QString last = QSettings().value(QStringLiteral("ui/captureLabel"))
+                             .toString().trimmed();
+    int index = labels.indexOf(previous);
+    if (index < 0) {
+        index = labels.indexOf(last);
+    }
+    if (index < 0) {
+        index = 0;
+    }
+    labelCombo_->setCurrentIndex(index);
+}
+
+QString LiteMainWindow::captureLabel() const
+{
+    if (!labelCombo_ || !labelCombo_->isEnabled() || labelCombo_->count() == 0) {
+        return QString();
+    }
+    return labelCombo_->currentText().trimmed();
+}
+
 void LiteMainWindow::loadUiSettings()
 {
     QSettings s;
@@ -901,6 +1029,9 @@ void LiteMainWindow::loadUiSettings()
     iwrRdView_ = s.value(QStringLiteral("rdTiView")).toRect();
     s.endGroup();
     applyRdViewCrop();
+    // 标签文件可能被用户直接编辑过，启动时按文件内容重建下拉框，
+    // 并恢复上一次采集用的标签（见 QSettings 的 ui/captureLabel）。
+    reloadLabels();
 
     // 深度依赖视频：加载顺序可能让深度先被勾上，这里统一兜一次底
     if (saveDepthCheck_ && saveDepthCheck_->isChecked() && saveVideoCheck_) {
@@ -921,6 +1052,7 @@ void LiteMainWindow::saveUiSettings() const
     if (iwrPortCombo_) s.setValue(QStringLiteral("iwrPort"), iwrPortCombo_->currentText());
     if (cameraProfileCombo_) s.setValue(QStringLiteral("cameraProfile"), cameraProfileCombo_->currentData().toString());
     if (cameraCombo_) s.setValue(QStringLiteral("cameraSource"), cameraCombo_->currentData().toString());
+    s.setValue(QStringLiteral("captureLabel"), captureLabel());
     s.setValue(QStringLiteral("rdHuaweiView"), hwRdView_);
     s.setValue(QStringLiteral("rdTiView"), iwrRdView_);
     s.endGroup();
@@ -1280,6 +1412,21 @@ void LiteMainWindow::buildUi()
     capRow3->addWidget(recStatusLabel_, 1);
     capRow3->addWidget(stopAllButton);
     capCol->addLayout(capGrid);
+
+    // 数据标签：从 config/labels.txt 读取，采集前可随时切换。
+    // 单独占一行，避免和「时长 + 开始采集 + 倒计时」挤在一起被裁掉。
+    auto *labelRow = new QHBoxLayout();
+    labelRow->setSpacing(6);
+    labelRow->addWidget(new QLabel(QStringLiteral("标签:"), capBox));
+    labelCombo_ = new QComboBox(capBox);
+    compactCombo(labelCombo_, 16);
+    labelCombo_->setToolTip(QStringLiteral(
+        "采集标签，来自 config/labels.txt（每行一个，空行和 # 注释会被忽略）。\n"
+        "标签写进本次 sync.csv 的 label 列（每行重复同一个值）。\n"
+        "修改文件后下次点「开始采集」自动重新加载；不更改则沿用上一次的标签。"));
+    labelRow->addWidget(labelCombo_, 1);
+    capCol->addLayout(labelRow);
+
     capCol->addLayout(capRow2);
     capCol->addLayout(capRow3);
     // 采集是最常用的操作，固定放在左侧控制栏最上面。
@@ -2317,6 +2464,7 @@ void LiteMainWindow::startSelfTest(const QString &datPath, int captureSeconds)
 
         RecordSaveOptions opt;
         opt.savePoints = false;
+        opt.label = captureLabel();
         opt.saveVideo = false;
         opt.saveRadar = true;
         recorder_->setTiParams(tiParamsIfJoining());
@@ -2425,6 +2573,7 @@ void LiteMainWindow::startAlignSelfTest(const QString &datPath, int captureSecon
                 });
         RecordSaveOptions opt;
         opt.savePoints = false;
+        opt.label = captureLabel();
         opt.saveVideo = true;
         opt.saveDepth = true;
         opt.saveRadar = true;
@@ -2490,11 +2639,11 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
         const QList<QByteArray> lines = csv.readAll().split('\n');
         csv.close();
         if (!lines.isEmpty()) {
-            headerOk = lines.first().trimmed()
+            headerOk = stripBom(lines.first()).trimmed()
                        == "pairIdx,refModality,tsMs,offsetMs,videoTsMs,videoErrMs,"
                           "depthTsMs,depthErrMs,huaweiTsMs,huaweiErrMs,tiTsMs,"
                           "tiErrMs,infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
-                          "maxAbsErrMs";
+                          "maxAbsErrMs,label";
         }
         qint64 prevTs = 0;
         for (int li = 1; li < lines.size(); ++li) {
@@ -2503,7 +2652,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
                 continue;
             }
             const QList<QByteArray> p = line.split(',');
-            if (p.size() < 13) {
+            if (p.size() < 18) {
                 colsOk = false;
                 continue;
             }
@@ -2512,7 +2661,7 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             r.ref = p.at(1);
             r.ts = p.at(2).toLongLong();
             r.off = p.at(3).toLongLong();
-            r.maxErr = p.last().toLongLong();  // maxAbsErrMs 恒为最后一列
+            r.maxErr = p.at(16).toLongLong();  // maxAbsErrMs = 第 17 列（label 之后才是末列）
             for (int c = 0; c < 4; ++c) {
                 const int base = 4 + 2 * c;
                 r.has[c] = !p.at(base).isEmpty();
@@ -2541,8 +2690,8 @@ void LiteMainWindow::verifyAlignSelfTest(const QString &sessionDir)
             rows.append(r);
         }
     }
-    check(headerOk, "sync.csv 表头 = 17 列（对齐单元时刻 + 六路时刻/误差）");
-    check(colsOk && !rows.isEmpty(), "sync.csv 每行 ≥13 列且有数据行");
+    check(headerOk, "sync.csv 表头 = 18 列（对齐单元时刻 + 六路时刻/误差 + label）");
+    check(colsOk && !rows.isEmpty(), "sync.csv 每行 ≥18 列且有数据行");
     const int units = rows.size();
     if (units == 0) {
         std::printf("ALIGN-SELFTEST: FAIL —— sync.csv 没有任何对齐行\n");
@@ -2752,14 +2901,14 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                         continue;
                     }
                     const QList<QByteArray> p = line.split(',');
-                    if (p.size() < 17) {
+                    if (p.size() < 18) {
                         colsOk = false;
                         break;
                     }
                     // 列序：pairIdx,refModality,tsMs,offsetMs,
                     //       videoTsMs,videoErrMs,depthTsMs,depthErrMs,
                     //       huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
-                    //       infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
+                    //       infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs,label
                     // 本次只启用视频+深度，其余四组列必须留空
                     const qint64 ts = p.at(2).toLongLong();
                     const qint64 off = p.at(3).toLongLong();
@@ -2791,7 +2940,7 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
                         || (dHas && dErr != p.at(6).toLongLong() - ts)) {
                         errOk = false;
                     }
-                    maxErrMs = qMax(maxErrMs, p.last().toLongLong());
+                    maxErrMs = qMax(maxErrMs, p.at(16).toLongLong());  // label 之前一列
                     if (rows == 0) {
                         firstTs = ts;
                     }
@@ -2865,6 +3014,7 @@ void LiteMainWindow::startRealSenseSelfTest(int captureSeconds)
 
         RecordSaveOptions opt;
         opt.savePoints = false;
+        opt.label = captureLabel();
         opt.saveVideo = true;
         opt.saveRadar = false; // 没有雷达，只验证视频 + 深度链路
         opt.videoFromCameraFrames = true;
@@ -3793,6 +3943,10 @@ void LiteMainWindow::onRecordClicked()
         return;
     }
 
+    // 每次开始采集前重读标签文件：用户可能刚编辑过 config/labels.txt，
+    // 不需要重启程序。当前选中的标签会尽量保留。
+    reloadLabels();
+
     // 点击时刻：整条采集延迟链的起点。后面每一步都跟它比，日志里能直接看出
     // "点了按钮之后到底等了多久才开始真正落盘"。
     captureClickMs_ = QDateTime::currentMSecsSinceEpoch();
@@ -3829,6 +3983,15 @@ void LiteMainWindow::onRecordClicked()
 
     RecordSaveOptions opt;
     opt.savePoints = false;               // 精简版不做点云
+    opt.label = captureLabel();
+    if (opt.label.isEmpty()) {
+        logMessage(QStringLiteral("[采集] 注意：标签为空（config/labels.txt 未配置），"
+                                  "本次 sync.csv 的 label 列留空"));
+    } else {
+        // 立即记住这次的选择：下次启动/下次采集默认沿用，直到用户主动改。
+        QSettings().setValue(QStringLiteral("ui/captureLabel"), opt.label);
+        logMessage(QStringLiteral("[采集] 标签: %1").arg(opt.label));
+    }
     opt.saveVideo = camWanted && camRunning;
     opt.saveRadar = radarWanted && serialReady;
     // 视频按相机自己的帧流写：相机 30fps 就存 30fps，播放时长与真实时间 1:1。
@@ -4767,6 +4930,7 @@ void LiteMainWindow::tickSessionSelfTest()
         // 这样对齐引擎只启用 TI 一个通道，不会被"启用但没数据"的通道拖超时。
         RecordSaveOptions opt;
         opt.savePoints = false;
+        opt.label = captureLabel();
         opt.saveVideo = false;
         opt.saveRadar = false;
         opt.saveDepth = false;
@@ -4869,15 +5033,15 @@ void LiteMainWindow::verifySessionSelfTest(const QString &sessionDir)
                               "pairIdx,refModality,tsMs,offsetMs,"
                               "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                               "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
-                              "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs"),
-                          "sync.csv 表头 = 对齐单元时刻 + 六路各自的时刻与误差");
+                              "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs,label"),
+                          "sync.csv 表头 = 对齐单元时刻 + 六路各自的时刻与误差 + label");
                     continue;
                 }
                 const QStringList c = line.split(QLatin1Char(','));
                 // 列序（0 起）：pairIdx(0) refModality(1) tsMs(2) offsetMs(3)
                 //   video 4-5 / depth 6-7 / huawei 8-9 / ti 10-11 /
-                //   infrared 12-13 / maxAbsErrMs(14)
-                if (c.size() < 13) {
+                //   infrared 12-13 / sky 14-15 / maxAbsErrMs(16) / label(17)
+                if (c.size() < 18) {
                     continue;
                 }
                 ++syncRows;
@@ -5011,7 +5175,7 @@ void LiteMainWindow::startInfraredReopenSelfTest(int seconds)
 // 红外热像单路自测（--ir-selftest [秒]）
 // 需要真机（GUIDE mini212 / Mars，驱动已装）。验证：
 //   开流 -> 出帧 -> 开一次只保存红外 -> 到时收尾 -> infrared.raw 字节数 =
-//   sync.csv 行数 × 98304，17 列表头、infrared 列非空、maxAbsErrMs 自洽。
+//   sync.csv 行数 × 98304，18 列表头、infrared 列非空、maxAbsErrMs 自洽。
 // ---------------------------------------------------------------------------
 void LiteMainWindow::startInfraredSelfTest(int seconds)
 {
@@ -5055,6 +5219,7 @@ void LiteMainWindow::tickInfraredSelfTest()
     irSelfTestStarted_ = true;
     RecordSaveOptions opt;
     opt.savePoints = false;
+    opt.label = captureLabel();
     opt.saveVideo = false;
     opt.saveRadar = false;
     opt.saveDepth = false;
@@ -5114,14 +5279,14 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
         }
     }
 
-    // sync.csv：17 列表头、行数 = infrared 帧数、infrared 列非空、maxAbsErrMs 自洽
+    // sync.csv：18 列表头、行数 = infrared 帧数、infrared 列非空、maxAbsErrMs 自洽
     int rows = 0, irFilled = 0, errOk = 0;
     bool headerOk = false;
     QFile csv(d.filePath(QStringLiteral("sync.csv")));
     if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
         int li = 0;
         while (!csv.atEnd()) {
-            const QByteArray line = csv.readLine().trimmed();
+            const QByteArray line = stripBom(csv.readLine()).trimmed();
             if (line.isEmpty()) {
                 continue;
             }
@@ -5130,27 +5295,27 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
                                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                                    "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
                                    "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
-                                   "maxAbsErrMs";
+                                   "maxAbsErrMs,label";
                 continue;
             }
             const QList<QByteArray> p = line.split(',');
-            if (p.size() < 15) {
+            if (p.size() < 18) {
                 continue;
             }
             ++rows;
             if (!p.at(12).isEmpty()) {
                 ++irFilled;
             }
-            // 本次只启用红外：误差绝对值的最大值应等于 maxAbsErrMs（最后一列）
+            // 本次只启用红外：误差绝对值的最大值应等于 maxAbsErrMs（label 前一列）
             const qint64 err = p.at(13).toLongLong();
-            const qint64 maxErr = p.last().toLongLong();
+            const qint64 maxErr = p.at(16).toLongLong();
             if (std::llabs(err) <= maxErr) {
                 ++errOk;
             }
         }
         csv.close();
     }
-    check(headerOk, "sync.csv 表头 = 17 列（含 infrared/sky 各两列）");
+    check(headerOk, "sync.csv 表头 = 18 列（六路各两列 + maxAbsErrMs + label）");
     check(rows > 0 && qint64(rows) == irFrames, "sync.csv 行数 = infrared.raw 帧数");
     check(irFilled == rows, "每行 infraredTsMs 都非空（本次只启用红外）");
     check(errOk == rows, "每行 |infraredErrMs| ≤ maxAbsErrMs");
@@ -5164,7 +5329,7 @@ void LiteMainWindow::verifyInfraredSelfTest(const QString &sessionDir)
 
 // ---------------------------------------------------------------------------
 // SkyRely 单路自测（--sky-selftest [秒] [COMx]）：真机开点云 -> 只保存点云
-// 采一段 -> 核对 skyrely.dat 记录数 = sync.csv 行数、17 列表头、sky 两列非空。
+// 采一段 -> 核对 skyrely.dat 记录数 = sync.csv 行数、18 列表头、sky 两列非空。
 // ---------------------------------------------------------------------------
 void LiteMainWindow::startSkyRelySelfTest(int seconds, const QString &portName)
 {
@@ -5216,6 +5381,7 @@ void LiteMainWindow::tickSkySelfTest()
     skySelfTestStarted_ = true;
     RecordSaveOptions opt;
     opt.savePoints = false;
+    opt.label = captureLabel();
     opt.saveVideo = false;
     opt.saveRadar = false;
     opt.saveDepth = false;
@@ -5284,7 +5450,7 @@ void LiteMainWindow::verifySkySelfTest(const QString &sessionDir)
     std::printf("SKY-SELFTEST: 本段最多 %d 个目标点（0 = 视野内无目标，帧结构本身仍有效）\n",
                 parsedPoints);
 
-    // 2) sync.csv：17 列表头、行数 = 记录数、sky 两列非空且误差自洽
+    // 2) sync.csv：18 列表头、行数 = 记录数、sky 两列非空且误差自洽
     int rows = 0;
     int skyFilled = 0;
     int errOk = 0;
@@ -5293,7 +5459,7 @@ void LiteMainWindow::verifySkySelfTest(const QString &sessionDir)
     if (csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
         int li = 0;
         while (!csv.atEnd()) {
-            const QByteArray line = csv.readLine().trimmed();
+            const QByteArray line = stripBom(csv.readLine()).trimmed();
             if (line.isEmpty()) {
                 continue;
             }
@@ -5302,24 +5468,24 @@ void LiteMainWindow::verifySkySelfTest(const QString &sessionDir)
                                    "videoTsMs,videoErrMs,depthTsMs,depthErrMs,"
                                    "huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,"
                                    "infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,"
-                                   "maxAbsErrMs";
+                                   "maxAbsErrMs,label";
                 continue;
             }
             const QList<QByteArray> p = line.split(',');
-            if (p.size() < 17) {
+            if (p.size() < 18) {
                 continue;
             }
             ++rows;
             if (!p.at(14).isEmpty()) {
                 ++skyFilled;
             }
-            if (std::llabs(p.at(15).toLongLong()) <= p.last().toLongLong()) {
+            if (std::llabs(p.at(15).toLongLong()) <= p.at(16).toLongLong()) {
                 ++errOk;
             }
         }
         csv.close();
     }
-    check(headerOk, "sync.csv 表头 = 17 列（含 sky 两列）");
+    check(headerOk, "sync.csv 表头 = 18 列（sky 两列 + maxAbsErrMs + label）");
     check(rows > 0 && rows == records, "sync.csv 行数 = skyrely.dat 记录数");
     check(skyFilled == rows, "每行 skyTsMs 都非空（本次只启用点云）");
     check(errOk == rows, "每行 |skyErrMs| ≤ maxAbsErrMs");

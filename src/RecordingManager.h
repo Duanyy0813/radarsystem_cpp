@@ -111,6 +111,10 @@ struct RecordSaveOptions
     // RealSense 标定 JSON（内参/外参/深度单位），非空时写 camera_info.json。
     // 姿态估计/点云反投影需要它；UVC 摄像头没有，留空即可。
     QString cameraInfoJson;
+    // 本次采集的数据标签（由界面从 config/labels.txt 选择）。
+    // 写进 sync.csv 最后一列 label（每行重复同一个值，行级自包含，
+    // 事后按行过滤/切片不用再去别处找标签）。空标签写空列。
+    QString label;
 };
 
 // 写线程的一次性配置。参数多了用一个结构传，免得位置参数越排越长。
@@ -128,6 +132,7 @@ struct RecordWriterConfig
     double videoPeriodHintMs = 0.0;  // 见 RecordSaveOptions::videoPeriodHintMs
     QJsonObject tiParams;           // 空 = 本次没有 TI 那一路
     QString cameraInfoJson;         // 见 RecordSaveOptions::cameraInfoJson
+    QString label;                  // 见 RecordSaveOptions::label
 };
 
 // 写线程工作对象：四路帧先在对齐引擎里配对，配上了才写文件。

@@ -3,8 +3,8 @@
 本仓库当前开发分支为 `lite`，交付物是 **RadarSystemLite**：一个 Qt6/C++ 桌面程序，
 在同一时间轴下同步采集、落盘、回放六路传感器数据，供毫米波雷达 + 视觉的研究与数据采集使用。
 
-最新发布：**v0.2.0**（2026-12-03），下载 `RadarSystemLite-0.2.0-win64.zip`：
-[GitHub Release](https://github.com/Duanyy0813/radarsystem_cpp/releases/tag/v0.2.0)。
+最新发布：**v0.3.0**（2026-12-14），下载 `RadarSystemLite-0.3.0-win64.zip`：
+[GitHub Release](https://github.com/Duanyy0813/radarsystem_cpp/releases/tag/v0.3.0)。
 
 | 通道 | 传感器 | 接口 | 采集产物 |
 | --- | --- | --- | --- |
@@ -55,7 +55,7 @@ infrared.raw   ③ 每帧 98304 B（256×192 int16）
 huawei.dat     ④ 华为雷达整帧字节（只含完整帧）
 ti.bin         ⑤ 每帧 393216 B，无文件头
 skyrely.dat    ⑥ 'SKYR' + 帧长 + RangeRes + VelRes + 设备帧
-sync.csv       17 列对齐表（见下）
+sync.csv       18 列对齐表（见下；末列 label = 本次采集标签）
 camera_info.json  RealSense 采集时自动生成
 ```
 
@@ -65,7 +65,7 @@ camera_info.json  RealSense 采集时自动生成
 pairIdx,refModality,tsMs,offsetMs,
 videoTsMs,videoErrMs,depthTsMs,depthErrMs,
 huaweiTsMs,huaweiErrMs,tiTsMs,tiErrMs,
-infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
+infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs,label
 ```
 
 - 某一路这一组有对齐帧就写时刻，数据文件里就有对应的一帧；留空表示这一组缺这一路，
@@ -73,6 +73,12 @@ infraredTsMs,infraredErrMs,skyTsMs,skyErrMs,maxAbsErrMs
   `tools/check_capture.py` 都按这个口径。
 - 某路已出过帧但连续 2 s 无新帧（红外/点云松动、串口掉线）时，之后的组在该列留空，
   恢复后继续写入；锚自己断流时自动换到仍活着的最慢一路。
+- 末列 `label` 是本次采集的数据标签，每行重复同一个值（空标签写空列）。放在行内是
+  为了让「按标签筛帧」不用再去别处找；标签里不能带逗号，界面加载时会自动换成下划线。
+- 文件是 **UTF-8 带 BOM**：Excel / WPS 双击打开时按本地代码页（GBK）解释中文，
+  没有 BOM 会把 `站立` 显示成 `绔欑珛`。读取端（Qt 回放、`tools/` 各脚本）都已按
+  带 BOM 处理；自己写脚本请用 `utf-8-sig`（Python）读。加 BOM 之前采的旧目录没有它，
+  内容仍是正确的 UTF-8，只是 Excel 里中文会花。
 
 ### 对齐规则（`src/SessionAlign.*`）
 
@@ -106,6 +112,13 @@ PATH=/c/msys64/ucrt64/bin:$PATH g++ -std=c++17 -O2 tools/align_anchor_test.cpp \
 
 未打开的模态在本次自动跳过，不拖住其他路。采集期间只对预览限速（RD 约 10 fps、
 点云 20~25 fps），原始数据仍全速逐帧落盘。
+
+**数据标签**：`config/labels.txt` 定义可选标签，每行一个，空行和 `#` 开头的行忽略。
+界面「数据采集」里的「标签」下拉框在启动时和每次点「开始采集」前重新读取该文件，
+所以现场改完标签文件不用重启程序。选中的标签写进本次 `sync.csv` 的 `label` 列
+（每行重复，不额外生成文件）；不主动更改时自动沿用上一次采集的标签（`QSettings` 的
+`ui/captureLabel`）。标签文件不存在时程序会在包根 `config/` 下生成一份模板。
+标签只随对齐表落盘，不影响任何数据文件的格式与回放。
 
 `camera_info.json` 记录彩色/深度内参（fx/fy/ppx/ppy/畸变模型与系数）、深度单位
 （`depthScaleMPerUnit`）以及彩色↔深度外参（旋转 + 平移），供离线姿态估计、
